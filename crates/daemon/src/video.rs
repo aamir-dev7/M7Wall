@@ -1,0 +1,448 @@
+use std::{
+    os::windows::ffi::OsStrExt,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail};
+use m7wall_shared::{Config, Scaling, Wallpaper};
+use windows::{
+    Win32::{
+        Foundation::{HMODULE, HWND, RECT},
+        Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+            Direct3D11::*,
+            Dxgi::{Common::*, *},
+        },
+        Media::MediaFoundation::*,
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+            CoUninitialize,
+        },
+        UI::Shell::UrlCreateFromPathW,
+    },
+    core::{BSTR, Interface, PCWSTR, PWSTR, implement},
+};
+
+pub struct MediaRuntime;
+
+impl MediaRuntime {
+    pub fn start() -> Result<Self> {
+        // SAFETY: Called on the render thread before creating Media Foundation objects.
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            if let Err(error) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
+                CoUninitialize();
+                return Err(error.into());
+            }
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for MediaRuntime {
+    fn drop(&mut self) {
+        // SAFETY: This guard drops after the same-thread media engines.
+        unsafe {
+            let _ = MFShutdown();
+            CoUninitialize();
+        }
+    }
+}
+
+#[implement(IMFMediaEngineNotify)]
+struct Notify(Arc<AtomicU32>);
+
+impl IMFMediaEngineNotify_Impl for Notify_Impl {
+    fn EventNotify(&self, event: u32, _: usize, error: u32) -> windows::core::Result<()> {
+        if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32 {
+            self.0.store(error.max(1), Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+struct Source {
+    engine: IMFMediaEngine,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    error: Arc<AtomicU32>,
+}
+
+impl Source {
+    fn new(path: &Path, muted: bool, volume: u8, looping: bool) -> Result<Self> {
+        // SAFETY: COM/MF, output pointers, and the DXGI device reference stay live for the call.
+        unsafe {
+            let (mut device, mut context) = (None, None);
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .context("Create Media Foundation Direct3D 11 device")?;
+            let device = device.context("Missing Direct3D device")?;
+            let context = context.context("Missing Direct3D context")?;
+            let lock: ID3D11Multithread = device.cast()?;
+            let _ = lock.SetMultithreadProtected(true);
+            let (mut token, mut manager) = (0, None);
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let manager = manager.context("Missing DXGI device manager")?;
+            manager.ResetDevice(&device, token)?;
+            let mut attributes = None;
+            MFCreateAttributes(&mut attributes, 4)?;
+            let attributes = attributes.context("Missing Media Foundation attributes")?;
+            let error = Arc::new(AtomicU32::new(0));
+            let notify: IMFMediaEngineNotify = Notify(error.clone()).into();
+            attributes.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
+            attributes.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &manager)?;
+            attributes.SetUINT32(
+                &MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT,
+                DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32,
+            )?;
+            let factory: IMFMediaEngineClassFactory =
+                CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
+            let engine = factory.CreateInstance(0, &attributes)?;
+            let source = Self {
+                engine,
+                device,
+                context,
+                error,
+            };
+            source.engine.SetMuted(muted)?;
+            source.engine.SetVolume(f64::from(volume) / 100.0)?;
+            source.engine.SetLoop(looping)?;
+            source.engine.SetSource(&file_url(path)?)?;
+            source.engine.Play()?;
+            Ok(source)
+        }
+    }
+
+    fn check(&self) -> Result<()> {
+        let error = self.error.load(Ordering::Acquire);
+        if error != 0 {
+            bail!(
+                "Windows Media Foundation could not play this file (0x{error:08X}). Check the file and its codec."
+            );
+        }
+        Ok(())
+    }
+
+    fn dimensions(&self) -> Result<(u32, u32)> {
+        let (mut w, mut h) = (0, 0);
+        // SAFETY: Both output fields are writable for this call.
+        unsafe {
+            self.engine.GetNativeVideoSize(Some(&mut w), Some(&mut h))?;
+        }
+        if w == 0 || h == 0 {
+            bail!("The file does not contain usable video.");
+        }
+        Ok((w, h))
+    }
+
+    fn tick(&self) -> Result<Option<i64>> {
+        self.check()?;
+        // SAFETY: The engine is live; S_FALSE means there is no new frame.
+        let mut timestamp = 0;
+        let status = unsafe {
+            (Interface::vtable(&self.engine).OnVideoStreamTick)(
+                Interface::as_raw(&self.engine),
+                &mut timestamp,
+            )
+        };
+        status.ok()?;
+        Ok((status.0 == 0).then_some(timestamp))
+    }
+
+    fn transfer(
+        &self,
+        texture: &ID3D11Texture2D,
+        src: &MFVideoNormalizedRect,
+        dst: &RECT,
+    ) -> Result<()> {
+        // SAFETY: Rectangles and texture match the engine target.
+        unsafe {
+            self.engine.TransferVideoFrame(
+                texture,
+                Some(src),
+                dst,
+                Some(&MFARGB {
+                    rgbAlpha: 255,
+                    ..Default::default()
+                }),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn file_url(path: &Path) -> Result<BSTR> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut url = vec![0; wide.len() * 4 + 16];
+    let mut len = url.len() as u32;
+    // SAFETY: The input is terminated and the UTF-16 output buffer includes its terminator.
+    unsafe {
+        UrlCreateFromPathW(PCWSTR(wide.as_ptr()), PWSTR(url.as_mut_ptr()), &mut len, 0)?;
+    }
+    let end = url.iter().position(|&ch| ch == 0).unwrap_or(url.len());
+    Ok(BSTR::from_wide(&url[..end]))
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        // SAFETY: This is the last owner; no engine calls follow Shutdown.
+        let _ = unsafe { self.engine.Shutdown() };
+    }
+}
+
+pub struct DesktopVideo {
+    source: Source,
+    swapchain: IDXGISwapChain1,
+    target_width: u32,
+    target_height: u32,
+    last_timestamp: Option<i64>,
+    sound: (bool, u8),
+    scaling: Option<Scaling>,
+    audio_output: bool,
+}
+
+impl DesktopVideo {
+    pub fn new(
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        item: &Wallpaper,
+        playback_path: &Path,
+        config: &Config,
+        audio_output: bool,
+    ) -> Result<Self> {
+        let sound = (config.muted || !audio_output, config.volume);
+        item.path.as_deref().context("Video has no file path")?;
+        let source = Source::new(playback_path, sound.0, sound.1, true)?;
+        // SAFETY: The device and window outlive the swapchain.
+        let swapchain = unsafe {
+            let dxgi: IDXGIDevice = source.device.cast()?;
+            let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+            factory.CreateSwapChainForHwnd(
+                &source.device,
+                hwnd,
+                &DXGI_SWAP_CHAIN_DESC1 {
+                    Width: width,
+                    Height: height,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    Scaling: DXGI_SCALING_STRETCH,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )?
+        };
+        Ok(Self {
+            source,
+            swapchain,
+            target_width: width,
+            target_height: height,
+            last_timestamp: None,
+            sound,
+            scaling: None,
+            audio_output,
+        })
+    }
+
+    pub fn draw(&mut self, config: &Config) -> Result<()> {
+        let sound = (config.muted || !self.audio_output, config.volume);
+        if self.sound != sound {
+            // SAFETY: The engine is live on this thread.
+            unsafe {
+                self.source.engine.SetMuted(sound.0)?;
+                self.source.engine.SetVolume(f64::from(sound.1) / 100.0)?;
+            }
+            self.sound = sound;
+        }
+        let Some(timestamp) = self.source.tick()? else {
+            return Ok(());
+        };
+        if self.last_timestamp == Some(timestamp) && self.scaling == Some(config.scaling) {
+            return Ok(());
+        }
+        let (w, h) = self.source.dimensions()?;
+        let (src, dst) = rectangles(w, h, self.target_width, self.target_height, config.scaling);
+        // SAFETY: The back buffer drops before resize or teardown.
+        unsafe {
+            let texture: ID3D11Texture2D = self.swapchain.GetBuffer(0)?;
+            let mut view = None;
+            self.source
+                .device
+                .CreateRenderTargetView(&texture, None, Some(&mut view))?;
+            if let Some(view) = view {
+                self.source
+                    .context
+                    .ClearRenderTargetView(&view, &[0.0, 0.0, 0.0, 1.0]);
+            }
+            self.source.transfer(&texture, &src, &dst)?;
+            self.swapchain.Present(1, DXGI_PRESENT(0)).ok()?;
+        }
+        self.last_timestamp = Some(timestamp);
+        self.scaling = Some(config.scaling);
+        Ok(())
+    }
+}
+
+fn rectangles(
+    w: u32,
+    h: u32,
+    target_w: u32,
+    target_h: u32,
+    scaling: Scaling,
+) -> (MFVideoNormalizedRect, RECT) {
+    let mut src = MFVideoNormalizedRect {
+        left: 0.0,
+        top: 0.0,
+        right: 1.0,
+        bottom: 1.0,
+    };
+    let mut dst = RECT {
+        left: 0,
+        top: 0,
+        right: target_w as i32,
+        bottom: target_h as i32,
+    };
+    let original = w as f32 / h as f32;
+    let ratio = target_w as f32 / target_h as f32 / original;
+    match scaling {
+        Scaling::Fill | Scaling::Span => {
+            src.left = (1.0 - ratio.min(1.0)) * 0.5;
+            src.right = 1.0 - src.left;
+            src.top = (1.0 - ratio.recip().min(1.0)) * 0.5;
+            src.bottom = 1.0 - src.top;
+        }
+        Scaling::Fit => {
+            dst.left = (target_w as f32 * (1.0 - ratio.recip().min(1.0)) * 0.5).round() as i32;
+            dst.right -= dst.left;
+            dst.top = (target_h as f32 * (1.0 - ratio.min(1.0)) * 0.5).round() as i32;
+            dst.bottom -= dst.top;
+        }
+        Scaling::Stretch => {}
+    }
+    (src, dst)
+}
+
+pub fn thumbnail(path: &Path, output: &Path) -> Result<(u32, u32, Option<f32>)> {
+    let source = Source::new(path, true, 0, false)?;
+    let until = Instant::now() + Duration::from_secs(5);
+    while source.tick()?.is_none() {
+        if Instant::now() >= until {
+            bail!("Timed out while waiting for the first video frame.");
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    let (w, h) = source.dimensions()?;
+    let width = w.min(640);
+    let height = (u64::from(width) * u64::from(h) / u64::from(w)).clamp(1, 640) as u32;
+    let mut desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        ..Default::default()
+    };
+    // SAFETY: Mapped rows stay within texture bounds and row pitch; unmap before release.
+    let pixels = unsafe {
+        let mut texture = None;
+        source
+            .device
+            .CreateTexture2D(&desc, None, Some(&mut texture))?;
+        let texture = texture.context("Missing thumbnail texture")?;
+        let (src, dst) = rectangles(w, h, width, height, Scaling::Stretch);
+        source.transfer(&texture, &src, &dst)?;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut staging = None;
+        source
+            .device
+            .CreateTexture2D(&desc, None, Some(&mut staging))?;
+        let staging = staging.context("Missing thumbnail staging texture")?;
+        source.context.CopyResource(&staging, &texture);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        source
+            .context
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let data = std::slice::from_raw_parts(
+            mapped.pData.cast::<u8>(),
+            mapped.RowPitch as usize * height as usize,
+        );
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for row in data.chunks_exact(mapped.RowPitch as usize) {
+            for color in row[..(width * 4) as usize].chunks_exact(4) {
+                pixels.extend_from_slice(&[color[2], color[1], color[0], 255]);
+            }
+        }
+        source.context.Unmap(&staging, 0);
+        pixels
+    };
+    crate::shader::save_png(output, width, height, &pixels)?;
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: The path stays live; this reader only queries metadata.
+    let fps = unsafe {
+        MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None)
+            .ok()
+            .and_then(|reader| {
+                reader
+                    .GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0)
+                    .ok()
+            })
+            .and_then(|media_type| media_type.GetUINT64(&MF_MT_FRAME_RATE).ok())
+            .filter(|&rate| rate as u32 != 0 && rate >> 32 != 0)
+            .map(|rate| (rate >> 32) as f32 / (rate as u32) as f32)
+    };
+    Ok((w, h, fps))
+}
+
+pub(crate) fn validate_proxy_with_runtime(path: &Path, expected: (u32, u32)) -> Result<()> {
+    let source = Source::new(path, true, 0, false)?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if source.tick()?.is_some() {
+            let actual = source.dimensions()?;
+            if actual != expected {
+                bail!(
+                    "The encoded proxy is {}x{}, expected {}x{}.",
+                    actual.0,
+                    actual.1,
+                    expected.0,
+                    expected.1
+                );
+            }
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!("Media Foundation did not decode a frame from the encoded proxy.");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
