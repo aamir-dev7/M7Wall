@@ -6,7 +6,8 @@
   <p>A native live wallpaper app for Windows, built with Rust.</p>
   <p>
     <a href="https://github.com/aamir-dev7">GitHub</a> ·
-    <a href="https://www.youtube.com/@Minatodev7">YouTube</a>
+    <a href="https://www.youtube.com/@Minatodev7">YouTube</a> ·
+    <a href="https://discord.gg/wKncq53GpF"><img src="assets/icons/discord-blurple.svg" width="18" alt=""> Discord</a>
   </p>
   <p>
     <a href="https://github.com/aamir-dev7/M7Wall/actions/workflows/windows-build.yml">
@@ -40,7 +41,7 @@ Windows ARM64, macOS, and Linux are not supported. The app has not been checked 
 
 ## Run from a build
 
-Start `m7wall-studio.exe` from the release folder. Keep `m7wall-daemon.exe` beside it. Studio starts the daemon if needed. Closing Studio does not stop the daemon; choose **Exit** from the tray menu to stop playback. At login the scheduled task starts the daemon as soon as Windows provides the interactive user session. Windows does not allow this app to draw on the protected lock screen.
+Start `m7wall-studio.exe` from the release folder. Keep `m7wall-daemon.exe` beside it. Studio starts the daemon if needed. Closing Studio leaves playback running. Use **Exit** in the tray menu to stop it. The installer schedules the daemon to start at sign-in without a configured delay.
 
 Settings and the thumbnail cache are stored under `%APPDATA%\M7Wall`. Oversized videos may be converted to a display-sized H.264 proxy in the background. The original stays in the library, and playback switches only after the proxy passes a first-frame decode check. The first conversion can temporarily use more CPU and memory; see [Verification](docs/VERIFICATION.md) for the available measurements.
 

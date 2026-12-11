@@ -1,6 +1,8 @@
 M7Wallpaper's source code is licensed under MIT. This file lists licenses for the Rust dependencies recorded in Cargo.lock; it does not relicense those dependencies.
 
-The installer also bundles Microsoft's DirectX Shader Compiler. Its license files and notices are shipped beside DXC under tools/dxc. The Discord logo is Discord's brand asset and is not covered by M7Wallpaper's MIT license.
+The installer also bundles Microsoft's DirectX Shader Compiler. Its license files and notices are shipped beside DXC under tools/dxc.
+
+The white and blurple Clyde symbols used in Studio and the README come from Discord's official brand assets at https://discord.com/branding. They remain Discord's brand assets and are excluded from M7Wallpaper's MIT license.
 
 ---
 
