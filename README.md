@@ -25,7 +25,7 @@ M7Wallpaper plays your own videos and shaders as desktop wallpapers. The daemon 
 - Imports WGSL and HLSL shaders. HLSL needs the DirectX Shader Compiler (DXC).
 - Supports per-display assignments, scaling controls, pause and resume, and a system tray menu.
 - Can pause rendering for qualifying full-screen apps or while on battery.
-- Starts with Windows by default when installed. You can change this in Settings.
+- Registers a no-delay, current-user logon task by default when installed. You can change this in Settings.
 
 M7Wallpaper is an early Windows x64 project. Its low-resource goal is still being measured; current requirements and known gaps are listed in [Verification](docs/VERIFICATION.md).
 
@@ -40,7 +40,7 @@ Windows ARM64, macOS, and Linux are not supported. The app has not been checked 
 
 ## Run from a build
 
-Start `m7wall-studio.exe` from the release folder. Keep `m7wall-daemon.exe` beside it. Studio starts the daemon if needed. Closing Studio does not stop the daemon; choose **Exit** from the tray menu to stop playback.
+Start `m7wall-studio.exe` from the release folder. Keep `m7wall-daemon.exe` beside it. Studio starts the daemon if needed. Closing Studio does not stop the daemon; choose **Exit** from the tray menu to stop playback. At login the scheduled task starts the daemon as soon as Windows provides the interactive user session. Windows does not allow this app to draw on the protected lock screen.
 
 Settings and the thumbnail cache are stored under `%APPDATA%\M7Wall`. Oversized videos may be converted to a display-sized H.264 proxy in the background. The original stays in the library, and playback switches only after the proxy passes a first-frame decode check. The first conversion can temporarily use more CPU and memory; see [Verification](docs/VERIFICATION.md) for the available measurements.
 

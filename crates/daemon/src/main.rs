@@ -52,6 +52,14 @@ fn main() {
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     match args.next().as_deref().and_then(|arg| arg.to_str()) {
+        Some("--enable-startup") => {
+            set_startup(Some(std::env::current_exe()?.as_path()))?;
+            return Ok(());
+        }
+        Some("--disable-startup") => {
+            set_startup(None)?;
+            return Ok(());
+        }
         Some("--status") => {
             println!(
                 "{}",
@@ -407,7 +415,14 @@ impl Daemon {
                         log_error(&detail);
                     }
                     self.error = Some(detail);
-                    self.retry = Some(Instant::now() + Duration::from_secs(3));
+                    let delay = if error.to_string().contains("Explorer")
+                        || error.to_string().contains("Windows Explorer")
+                    {
+                        Duration::from_millis(250)
+                    } else {
+                        Duration::from_secs(3)
+                    };
+                    self.retry = Some(Instant::now() + delay);
                 }
             }
         }

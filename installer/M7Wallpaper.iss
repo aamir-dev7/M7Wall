@@ -40,9 +40,9 @@ Source: "..\dist\M7Wallpaper-Release\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}";
 [Icons]
 Name: "{autoprograms}\M7Wallpaper"; Filename: "{app}\m7wall-studio.exe"; WorkingDir: "{app}"
 
-[Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "M7Wallpaper"; ValueType: string; ValueData: """{app}\m7wall-daemon.exe"""; Flags: uninsdeletevalue
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "M7Wall"; Flags: deletevalue
-
 [Run]
+Filename: "{app}\m7wall-daemon.exe"; Parameters: "--enable-startup"; Flags: runhidden waituntilterminated
 Filename: "{app}\m7wall-studio.exe"; Description: "Launch M7Wallpaper"; WorkingDir: "{app}"; Flags: postinstall nowait skipifsilent
+
+[UninstallRun]
+Filename: "{app}\m7wall-daemon.exe"; Parameters: "--disable-startup"; RunOnceId: "RemoveM7WallpaperStartup"; Flags: runhidden waituntilterminated

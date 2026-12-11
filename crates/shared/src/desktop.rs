@@ -1,14 +1,16 @@
-use std::{mem::size_of, path::Path};
+use std::{
+    mem::size_of,
+    os::windows::process::CommandExt,
+    path::Path,
+    process::{Command, Stdio},
+};
 
 use serde::{Deserialize, Serialize};
 use windows::{
     Win32::{
         Foundation::{LPARAM, RECT, WIN32_ERROR},
         Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW},
-        System::Registry::{
-            HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
-            RegSetKeyValueW,
-        },
+        System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyValueW},
         UI::HiDpi::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
             SetProcessDpiAwarenessContext,
@@ -18,6 +20,7 @@ use windows::{
 };
 
 const RUN_KEY: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const TASK_NAME: &str = "\\M7Wallpaper";
 const APP_NAME: windows::core::PCWSTR = w!("M7Wallpaper");
 const LEGACY_APP_NAME: windows::core::PCWSTR = w!("M7Wall");
 
@@ -89,49 +92,45 @@ pub fn displays() -> Vec<Display> {
 }
 
 pub fn startup_enabled() -> bool {
-    [APP_NAME, LEGACY_APP_NAME].into_iter().any(|name| {
-        let mut bytes = 0;
-        // SAFETY: This query only asks for the registry value size.
-        (unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                RUN_KEY,
-                name,
-                RRF_RT_REG_SZ,
-                None,
-                None,
-                Some(&mut bytes),
-            )
-        }) == WIN32_ERROR(0)
-    })
+    task_command(["/Query", "/TN", TASK_NAME]).is_ok_and(|output| output.status.success())
 }
 
 pub fn set_startup(exe: Option<&Path>) -> anyhow::Result<()> {
     if let Some(exe) = exe {
-        let command = format!("\"{}\"", exe.display());
-        let bytes: Vec<u8> = command
-            .encode_utf16()
-            .chain([0])
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        // SAFETY: The null-terminated UTF-16 buffer stays live for the call.
-        unsafe {
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                RUN_KEY,
-                APP_NAME,
-                REG_SZ.0,
-                Some(bytes.as_ptr().cast()),
-                bytes.len() as u32,
-            )
+        let run = format!("\"{}\"", exe.display());
+        let output = task_command([
+            "/Create", "/SC", "ONLOGON", "/TN", TASK_NAME, "/TR", &run, "/IT", "/F",
+        ])?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "Could not register the M7Wallpaper logon task: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
         }
-        .ok()?;
         delete_startup_value(LEGACY_APP_NAME)?;
+        delete_startup_value(APP_NAME)?;
     } else {
+        if startup_enabled() {
+            let output = task_command(["/Delete", "/TN", TASK_NAME, "/F"])?;
+            if !output.status.success() {
+                anyhow::bail!(
+                    "Could not remove the M7Wallpaper logon task: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+        }
         delete_startup_value(APP_NAME)?;
         delete_startup_value(LEGACY_APP_NAME)?;
     }
     Ok(())
+}
+
+fn task_command<const N: usize>(args: [&str; N]) -> std::io::Result<std::process::Output> {
+    Command::new("schtasks.exe")
+        .args(args)
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null())
+        .output()
 }
 
 fn delete_startup_value(name: windows::core::PCWSTR) -> anyhow::Result<()> {
