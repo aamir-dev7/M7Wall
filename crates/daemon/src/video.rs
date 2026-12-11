@@ -225,7 +225,7 @@ impl DesktopVideo {
         config: &Config,
         audio_output: bool,
     ) -> Result<Self> {
-        let sound = (config.muted || !audio_output, config.volume);
+        let sound = (true, config.volume);
         item.path.as_deref().context("Video has no file path")?;
         let source = Source::new(playback_path, sound.0, sound.1, true)?;
         // SAFETY: The device and window outlive the swapchain.
@@ -254,7 +254,7 @@ impl DesktopVideo {
                 None,
             )?
         };
-        Ok(Self {
+        let mut video = Self {
             source,
             swapchain,
             target_width: width,
@@ -262,8 +262,20 @@ impl DesktopVideo {
             last_timestamp: None,
             sound,
             scaling: None,
-            audio_output,
-        })
+            audio_output: false,
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            video.draw(config)?;
+            if video.last_timestamp.is_some() {
+                video.audio_output = audio_output;
+                return Ok(video);
+            }
+            if Instant::now() >= deadline {
+                bail!("Timed out waiting for the first video frame.");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     pub fn draw(&mut self, config: &Config) -> Result<()> {
@@ -398,7 +410,7 @@ pub fn thumbnail(path: &Path, output: &Path) -> Result<(u32, u32, Option<f32>)> 
         );
         let mut pixels = Vec::with_capacity((width * height * 4) as usize);
         for row in data.chunks_exact(mapped.RowPitch as usize) {
-            for color in row[..(width * 4) as usize].chunks_exact(4) {
+            for color in row[..(width * 4) as usize].as_chunks::<4>().0 {
                 pixels.extend_from_slice(&[color[2], color[1], color[0], 255]);
             }
         }

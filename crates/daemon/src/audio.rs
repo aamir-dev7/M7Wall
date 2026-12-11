@@ -108,7 +108,7 @@ fn capture(stop: &AtomicBool, levels: &Mutex<[f32; 4]>) -> Result<()> {
         }
         while reader.get_next_packet_size()?.unwrap_or(0) > 0 {
             let (count, info) = reader.read_from_device(&mut data)?;
-            for frame in data[..count as usize * 8].chunks_exact(8) {
+            for frame in data[..count as usize * 8].as_chunks::<8>().0 {
                 let sample = if info.flags.silent {
                     0.0
                 } else {

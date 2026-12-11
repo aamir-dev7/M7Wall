@@ -380,7 +380,7 @@ fn copy_frame(
         );
         let mut rgba = Vec::with_capacity((PREVIEW_WIDTH * PREVIEW_HEIGHT * 4) as usize);
         for row in data.chunks_exact(mapped.RowPitch as usize) {
-            for bgra in row[..(PREVIEW_WIDTH * 4) as usize].chunks_exact(4) {
+            for bgra in row[..(PREVIEW_WIDTH * 4) as usize].as_chunks::<4>().0 {
                 rgba.extend_from_slice(&[bgra[2], bgra[1], bgra[0], 255]);
             }
         }

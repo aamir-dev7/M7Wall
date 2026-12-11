@@ -105,6 +105,7 @@ fn run() -> Result<()> {
     let mut daemon = Daemon::new(config, hwnd, proxy_tx);
     daemon.update_hotkey();
     daemon.refresh();
+    daemon.startup = startup_enabled();
     let mut running = true;
     let mut tray_paused = false;
     let mut tray_has_wallpapers = !daemon.config.library.is_empty();
@@ -364,7 +365,7 @@ impl Daemon {
             retry: None,
             hwnd,
             hotkey_registered: false,
-            startup: startup_enabled(),
+            startup: false,
             proxy_tx,
             proxy_pending: HashSet::new(),
             proxy_failed: HashSet::new(),
@@ -386,7 +387,7 @@ impl Daemon {
         };
         let changed = self.status != status;
         self.status = status;
-        if status != RESUME_MESSAGE || self.config.current.is_empty() {
+        if status != RESUME_MESSAGE || !self.config.has_selection(&self.display_list) {
             self.engine.take();
             self.audio.take();
             self.retry = None;
@@ -548,8 +549,10 @@ impl Daemon {
 
     fn reply(&mut self, result: Result<Option<String>>) -> Reply {
         let mut telemetry = self.sampler.update().clone();
-        telemetry.status = if self.config.current.is_empty() {
+        telemetry.status = if !self.config.has_selection(&self.display_list) {
             "No wallpaper selected"
+        } else if self.error.is_some() && self.engine.is_none() {
+            "Playback unavailable"
         } else {
             self.status
         }
@@ -587,9 +590,20 @@ impl Daemon {
             Command::Status | Command::Exit => return Ok(None),
             Command::Import(_) => bail!("Import must be prepared by the media worker"),
             Command::Apply { id, display } => {
-                config
+                let item = config
                     .wallpaper(&id)
                     .context("Wallpaper no longer exists")?;
+                if shell::gaming(&config) || (config.battery_guard && shell::on_battery()) {
+                    let preview = tempfile::NamedTempFile::new()?.into_temp_path();
+                    if item.kind.shader() {
+                        shader::thumbnail(item, &preview)?;
+                    } else {
+                        video::thumbnail(
+                            item.path.as_deref().context("Missing video path")?,
+                            &preview,
+                        )?;
+                    }
+                }
                 if display == ALL_DISPLAYS {
                     config.current = id;
                     config.assignments.clear();
@@ -664,6 +678,15 @@ impl Daemon {
             }
             Command::SetScaling(value) => {
                 rebuild = (config.scaling == Scaling::Span) != (value == Scaling::Span);
+                if value == Scaling::Span
+                    && config.current.is_empty()
+                    && let Some(id) = self
+                        .display_list
+                        .iter()
+                        .find_map(|d| config.assignments.get(&d.id))
+                {
+                    config.current.clone_from(id);
+                }
                 config.scaling = value;
                 None
             }
@@ -745,7 +768,7 @@ impl Daemon {
         let mut replacement_jobs = Vec::new();
         let replacement = if rebuild
             && !config.paused
-            && !config.current.is_empty()
+            && config.has_selection(&self.display_list)
             && !shell::gaming(&config)
             && !(config.battery_guard && shell::on_battery())
         {
@@ -925,7 +948,7 @@ enum LayerKind {
 
 struct Layer {
     kind: LayerKind,
-    _window: shell::Window,
+    window: shell::Window,
     next_frame: Instant,
 }
 
@@ -962,6 +985,10 @@ impl Engine {
         }
         if layers.is_empty() {
             bail!("No wallpaper or display is available");
+        }
+        for layer in &layers {
+            // SAFETY: All layers are ready and own their child windows.
+            let _ = unsafe { ShowWindow(layer.window.0, SW_SHOWNOACTIVATE) };
         }
         Ok(Self {
             parent,
@@ -1003,26 +1030,27 @@ impl Engine {
                 || (source.to_owned(), None),
                 |plan| (plan.playback_path, plan.job),
             );
-            (
-                LayerKind::Video(
-                    Box::new(video::DesktopVideo::new(
-                        window.0,
-                        bounds.width,
-                        bounds.height,
-                        item,
-                        &playback_path,
-                        config,
-                        audio,
-                    )?),
-                    item.fps,
-                ),
-                proxy_job,
-            )
+            let open = |path: &Path| {
+                video::DesktopVideo::new(
+                    window.0,
+                    bounds.width,
+                    bounds.height,
+                    item,
+                    path,
+                    config,
+                    audio,
+                )
+            };
+            let video = match open(&playback_path) {
+                Err(_) if playback_path != source => open(source)?,
+                result => result?,
+            };
+            (LayerKind::Video(Box::new(video), item.fps), proxy_job)
         };
         Ok((
             Layer {
                 kind,
-                _window: window,
+                window,
                 next_frame: Instant::now(),
             },
             proxy_job,

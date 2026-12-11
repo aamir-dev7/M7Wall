@@ -24,58 +24,52 @@ if (-not $InnoCompiler) {
     }
 }
 
-if (-not (Test-Path -LiteralPath (Join-Path $DxcDirectory "dxc.exe") -PathType Leaf)) {
-    throw "DXC was not found. Pass -DxcDirectory or set M7WALL_DXC_DIR to a folder containing dxc.exe."
-}
-
-if (-not (Test-Path -LiteralPath (Join-Path $DxcDirectory "dxcompiler.dll") -PathType Leaf)) {
-    throw "dxcompiler.dll was not found in $DxcDirectory."
-}
-
-foreach ($notice in @("LICENCE-MIT.txt", "LICENSE-LLVM.txt", "LICENSE.TXT", "ThirdPartyNotices.txt")) {
-    if (-not (Test-Path -LiteralPath (Join-Path $DxcDirectory $notice) -PathType Leaf)) {
-        throw "DXC license file is missing: $notice"
-    }
-}
-
 if (-not $InnoCompiler -or -not (Test-Path -LiteralPath $InnoCompiler -PathType Leaf)) {
     throw "ISCC.exe was not found. Pass -InnoCompiler or set M7WALL_ISCC."
 }
 
-foreach ($file in @((Join-Path $root "LICENSE"), (Join-Path $root "THIRD-PARTY-NOTICES.txt"))) {
-    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
-        throw "Required release file is missing: $file"
-    }
+$files = [ordered]@{}
+foreach ($name in @("dxc.exe", "dxcompiler.dll", "LICENCE-MIT.txt", "LICENSE-LLVM.txt", "LICENSE.TXT", "ThirdPartyNotices.txt")) {
+    $files["tools\dxc\$name"] = (Resolve-Path -LiteralPath (Join-Path $DxcDirectory $name)).Path
+}
+foreach ($name in @("LICENSE", "THIRD-PARTY-NOTICES.txt")) {
+    $files[$name] = (Resolve-Path -LiteralPath (Join-Path $root $name)).Path
 }
 
-$distPrefix = $dist.TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
-if (-not $stage.StartsWith($distPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw "Refusing to prepare a release outside the dist folder: $stage"
+# Keep local source paths out of Rust panic messages in shipped executables.
+$originalFlags = $env:CARGO_ENCODED_RUSTFLAGS
+$flags = if ($originalFlags) { $originalFlags } else { $env:RUSTFLAGS -split '\s+' }
+try {
+    $env:CARGO_ENCODED_RUSTFLAGS = (@($flags) + @(
+        "--remap-path-prefix=$HOME=/home",
+        "--remap-path-prefix=$root=/M7Wall"
+    ) | Where-Object { $_ }) -join [char]31
+    & cargo build --manifest-path (Join-Path $root "Cargo.toml") --target-dir (Join-Path $root "target") --workspace --release --locked --target $target
+} finally {
+    $env:CARGO_ENCODED_RUSTFLAGS = $originalFlags
 }
-
-& cargo build --workspace --release --locked --target $target
 if ($LASTEXITCODE -ne 0) {
     throw "Cargo release build failed with exit code $LASTEXITCODE"
 }
 
 foreach ($exe in @("m7wall-daemon.exe", "m7wall-studio.exe")) {
-    if (-not (Test-Path -LiteralPath (Join-Path $release $exe) -PathType Leaf)) {
-        throw "Release executable is missing: $exe"
+    $files[$exe] = (Resolve-Path -LiteralPath (Join-Path $release $exe)).Path
+}
+
+# Check for locked files before changing the existing release.
+foreach ($name in $files.Keys) {
+    $dest = Join-Path $stage $name
+    if ($files[$name] -ne $dest -and (Test-Path -LiteralPath $dest)) {
+        [IO.File]::Open($dest, 'Open', 'Write', 'None').Dispose()
     }
 }
-
-if (Test-Path -LiteralPath $stage) {
-    Get-ChildItem -LiteralPath $stage -Force | Remove-Item -Force -Recurse
-} else {
-    New-Item -ItemType Directory -Path $stage | Out-Null
-}
-
 New-Item -ItemType Directory -Force -Path (Join-Path $stage "tools\dxc") | Out-Null
-Copy-Item -LiteralPath (Join-Path $release "m7wall-daemon.exe") -Destination $stage
-Copy-Item -LiteralPath (Join-Path $release "m7wall-studio.exe") -Destination $stage
-Copy-Item -Path (Join-Path $DxcDirectory "*") -Destination (Join-Path $stage "tools\dxc") -Recurse -Force
-Copy-Item -LiteralPath (Join-Path $root "LICENSE") -Destination $stage
-Copy-Item -LiteralPath (Join-Path $root "THIRD-PARTY-NOTICES.txt") -Destination $stage
+foreach ($name in $files.Keys) {
+    $dest = Join-Path $stage $name
+    if ($files[$name] -ne $dest) {
+        Copy-Item -LiteralPath $files[$name] -Destination $dest
+    }
+}
 
 & $InnoCompiler $script
 if ($LASTEXITCODE -ne 0) {

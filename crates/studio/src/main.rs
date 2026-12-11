@@ -213,7 +213,7 @@ struct Studio {
 
 impl Studio {
     fn new(ctx: &Context, render: Option<eframe::egui_wgpu::RenderState>) -> Self {
-        let config = Config::load().unwrap_or_default();
+        let config = Config::default();
         let (requests, input) = mpsc::channel();
         let (output, replies) = mpsc::channel();
         let ctx = ctx.clone();
@@ -288,15 +288,28 @@ impl Studio {
         }
     }
 
-    fn receive(&mut self, ui_active: bool) {
+    fn receive(&mut self, ctx: &Context, ui_active: bool) {
         while let Ok((import, reply)) = self.replies.try_recv() {
             if import {
                 self.importing = false;
             }
             match reply {
                 Ok(reply) => {
-                    self.connected = true;
                     let config = &reply.snapshot.config;
+                    if config.library.len() < self.snapshot.config.library.len() {
+                        self.previews.retain(|id, _| {
+                            if config.wallpaper(id).is_some() {
+                                return true;
+                            }
+                            ctx.forget_image(&format!("bytes://m7-preview-{id}.png"));
+                            false
+                        });
+                        if config.library.is_empty()
+                            && let Some(live) = &mut self.live
+                        {
+                            live.clear();
+                        }
+                    }
                     if config.wallpaper(&self.selected).is_none() {
                         self.selected = if config.wallpaper(&config.current).is_some() {
                             config.current.clone()
@@ -316,13 +329,14 @@ impl Studio {
                     {
                         self.target.clear();
                     }
-                    if !ui_active {
+                    if !self.connected || !ui_active {
                         self.volume = config.volume;
                         self.gain = config.audio_gain;
                         self.speed = config.shader_speed;
                         self.threshold = config.game_threshold;
                         self.color = config.shader_color;
                     }
+                    self.connected = true;
                     self.snapshot = reply.snapshot;
                     if let Some(error) = reply.error {
                         self.notice = Some((error, true, Instant::now()));
@@ -492,7 +506,7 @@ impl eframe::App for Studio {
     }
 
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        self.receive(ctx.input(|i| i.pointer.any_down()));
+        self.receive(ctx, ctx.input(|i| i.pointer.any_down()));
         let drops = ctx.input(|i| {
             i.raw
                 .dropped_files

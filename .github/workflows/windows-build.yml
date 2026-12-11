@@ -27,5 +27,8 @@ jobs:
       - name: Check workspace
         run: cargo check --workspace --locked --target x86_64-pc-windows-msvc
 
+      - name: Test shared settings
+        run: cargo test -p m7wall-shared --locked --target x86_64-pc-windows-msvc
+
       - name: Build release executables
         run: cargo build --workspace --release --locked --target x86_64-pc-windows-msvc

@@ -98,8 +98,11 @@ fn compile_hlsl(path: &Path) -> Result<Vec<u32>> {
         bail!("{}", String::from_utf8_lossy(&result.stderr).trim());
     }
     Ok(fs::read(output)?
-        .chunks_exact(4)
-        .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
         .collect())
 }
 

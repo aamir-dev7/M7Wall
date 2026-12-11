@@ -273,7 +273,7 @@ pub fn wallpaper_window(parent: HWND, bounds: Bounds) -> Result<Window> {
             WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
             SURFACE_CLASS,
             w!("M7Wall wallpaper"),
-            WS_CHILD | WS_VISIBLE,
+            WS_CHILD,
             bounds.x - origin.x,
             bounds.y - origin.y,
             bounds.width as i32,

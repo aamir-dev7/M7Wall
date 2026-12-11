@@ -39,6 +39,12 @@ impl Preview {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.selected.clear();
+        self.pipeline = None;
+        self.video = None;
+    }
+
     pub fn paint(
         &mut self,
         ui: &Ui,
@@ -48,9 +54,8 @@ impl Preview {
         snapshot: &Snapshot,
     ) -> bool {
         if item.id != self.selected {
+            self.clear();
             self.selected.clone_from(&item.id);
-            self.pipeline = None;
-            self.video = None;
             self.start = Instant::now();
             if item.kind.shader()
                 && let Some(path) = &item.path
@@ -233,8 +238,11 @@ fn compile_hlsl(path: &Path) -> Option<Vec<u32>> {
     Some(
         fs::read(output)
             .ok()?
-            .chunks_exact(4)
-            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
             .collect(),
     )
 }

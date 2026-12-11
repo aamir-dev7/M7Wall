@@ -211,6 +211,10 @@ impl Config {
         &self.current
     }
 
+    pub fn has_selection(&self, displays: &[Display]) -> bool {
+        displays.iter().any(|d| !self.assigned(&d.id).is_empty())
+    }
+
     pub fn next(&self) -> Option<String> {
         if self.library.is_empty() {
             return None;

@@ -7,10 +7,15 @@ M7Wallpaper targets Windows x64 with Direct3D 12. Current coverage is one Window
 - `cargo fmt --all -- --check` passed.
 - `cargo check --workspace --locked --target x86_64-pc-windows-msvc` passed.
 - `cargo build --workspace --release --locked --target x86_64-pc-windows-msvc` passed.
+- Strict workspace Clippy and the monitor selection regression test passed.
+- The release daemon restored a monitor-only wallpaper after restart. Pause, resume, clearing the assignment, and switching to Span worked on one physical display.
+- Corrupting an imported MP4, WGSL, or HLSL file before applying it left the previous wallpaper selected. A corrupt 1080p playback cache fell back to the original video. Restoring a missing source file allowed playback to resume on retry.
+- A build with the Studio executable locked stopped before overwriting the previous release. All staged file hashes were unchanged.
 - Task Scheduler accepted an `ONLOGON`, interactive-only task using an executable path with spaces. The temporary verification task was removed afterward.
 - The release daemon imported a 320 × 180, 24 FPS MP4 through the named pipe and applied it. It reported `Wallpaper playing`.
 - Five one-second samples on a 1920 × 1080 display reported 0.39–1.05% CPU, 28.51 MiB dedicated VRAM, and 93.88–98.88 MiB daemon working set. Studio was closed. This short run measures one small fixture on one PC.
-- The new installer compiled successfully. It is about 13.3 MiB and unsigned. The compiler reported Inno Setup 7.1.1 non-commercial use. A clean install/uninstall was not run because the existing user installation is active.
+- A second Studio launch reused the existing window. Closing Studio left the daemon playing. Removing a library entry deleted its thumbnail and kept the original video.
+- The new installer compiled successfully. It is about 12.7 MiB and unsigned. The compiler reported Inno Setup 7.1.1 non-commercial use. A clean install/uninstall was not run because the existing user installation is active.
 
 The default startup task has no configured delay and runs in the current user's interactive session at logon. Windows does not let a normal wallpaper app draw on the protected lock screen or start before the user session exists. The daemon retries Explorer's wallpaper layer every 250 ms while that layer is unavailable.
 
