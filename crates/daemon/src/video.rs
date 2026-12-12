@@ -299,14 +299,15 @@ impl DesktopVideo {
         // SAFETY: The back buffer drops before resize or teardown.
         unsafe {
             let texture: ID3D11Texture2D = self.swapchain.GetBuffer(0)?;
-            let mut view = None;
-            self.source
-                .device
-                .CreateRenderTargetView(&texture, None, Some(&mut view))?;
-            if let Some(view) = view {
+            if config.scaling == Scaling::Fit {
+                let mut view = None;
                 self.source
-                    .context
-                    .ClearRenderTargetView(&view, &[0.0, 0.0, 0.0, 1.0]);
+                    .device
+                    .CreateRenderTargetView(&texture, None, Some(&mut view))?;
+                self.source.context.ClearRenderTargetView(
+                    &view.context("Missing video render target")?,
+                    &[0.0, 0.0, 0.0, 1.0],
+                );
             }
             self.source.transfer(&texture, &src, &dst)?;
             self.swapchain.Present(1, DXGI_PRESENT(0)).ok()?;

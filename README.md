@@ -21,7 +21,7 @@ M7Wallpaper plays your own videos and shaders as desktop wallpapers. The daemon 
 ## What it does
 
 - Starts with an empty library. No wallpaper videos, shader presets, or sample scenes are bundled.
-- Applies a wallpaper when you select its card.
+- Hover over a library card for a muted live preview. Move the pointer away to stop it, or click the card to apply the wallpaper.
 - Plays local MP4, WebM, and MKV files through Windows Media Foundation.
 - Imports WGSL and HLSL shaders. HLSL needs the DirectX Shader Compiler (DXC).
 - Supports per-display assignments, scaling controls, pause and resume, and a system tray menu.

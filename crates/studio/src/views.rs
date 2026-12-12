@@ -237,16 +237,14 @@ impl Studio {
         target.widget_info(|| {
             egui::WidgetInfo::selected(egui::Role::Button, true, selected, &item.title)
         });
-        if target.hovered() {
-            self.selected = item.id.clone();
-        }
         let radius = CornerRadius {
             nw: 9,
             ne: 9,
             sw: 0,
             se: 0,
         };
-        let live = (target.hovered() || selected)
+        let live = ui.rect_contains_pointer(r)
+            && self.dialog.is_none()
             && self
                 .live
                 .as_mut()
@@ -378,12 +376,7 @@ impl Studio {
             .show(&mut scroll, |ui| {
                 let w = bounds.width();
                 let item = self.snapshot.config.wallpaper(&self.selected).cloned();
-                let preview_height = w * 0.54;
-                let preview_space = if item.is_some() {
-                    preview_height + 73.0
-                } else {
-                    0.0
-                };
+                let preview_space = if item.is_some() { 64.0 } else { 0.0 };
                 let content_height = if item.is_some() {
                     preview_space + 314.0
                 } else {
@@ -393,15 +386,7 @@ impl Studio {
                 let ui = &mut child(ui, stack, "sections");
                 if let Some(item) = item {
                     let r = rect(stack.left(), stack.top(), w, preview_space);
-                    let image = rect(r.left(), r.top(), w, preview_height);
-                    if !self.live.as_mut().is_some_and(|preview| {
-                        preview.paint(ui, image.shrink(1.0), 9.into(), &item, &self.snapshot)
-                    }) {
-                        self.preview(ui, image, &item, 9.into());
-                    }
-                    ui.painter()
-                        .rect_stroke(image, 9, Stroke::new(1.0, EDGE), StrokeKind::Inside);
-                    let title_y = image.bottom() + 9.0;
+                    let title_y = r.top();
                     let active = self.snapshot.config.assigned(&self.target) == item.id
                         && self.snapshot.telemetry.status == m7wall_shared::RESUME_MESSAGE;
                     style::clipped_text(

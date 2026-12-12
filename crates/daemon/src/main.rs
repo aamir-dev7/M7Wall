@@ -1082,7 +1082,14 @@ impl Engine {
                     LayerKind::Video(_, fps) => f64::from(fps.unwrap_or(30.0).clamp(1.0, 240.0)),
                 },
             };
-            let period = Duration::from_secs_f64(fps.recip());
+            // Poll between source frames so a slightly late decoder frame gets presented promptly.
+            let poll_hz = match layer.kind {
+                LayerKind::Video(_, Some(source)) if f64::from(source) <= fps + 0.01 => {
+                    (2.0 * f64::from(source)).clamp(1.0, 240.0)
+                }
+                _ => fps,
+            };
+            let period = Duration::from_secs_f64(poll_hz.recip());
             layer.next_frame = (layer.next_frame + period).max(now + Duration::from_millis(1));
             match &mut layer.kind {
                 LayerKind::Shader(shader) => shader.draw(config, audio)?,

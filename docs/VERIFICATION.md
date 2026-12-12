@@ -2,6 +2,14 @@
 
 M7Wallpaper targets Windows x64 with Direct3D 12. Current coverage is one Windows PC; this is not a universal hardware certification.
 
+## Final build and hover preview, December 12, 2026
+
+- Release build, strict Clippy, formatting, and the monitor selection regression test passed.
+- The selected 4K, 30 FPS wallpaper ran through its cached 1080p proxy for 32 seconds. PresentMon measured 29.9 FPS, 0.52% average CPU, 114.26 MiB daemon working set, and 91.43 MiB dedicated VRAM. Three of 952 frame intervals exceeded 50 ms, with an 83.59 ms maximum.
+- The live video and shader previews played inside their hovered cards, stopped when the pointer left, and did not apply a desktop wallpaper. Preview idle CPU was below 0.2% in the short check.
+- ClamAV 1.5.5 with signature database 28209 scanned the release folder and found zero infected files. Microsoft Defender was disabled on this PC, so its scan could not run. The installer remains unsigned.
+- The installer updated the existing installation. Every installed release file matched the packaged SHA-256, user settings were preserved, and the startup task was enabled.
+
 ## Checks on December 11, 2026
 
 - `cargo fmt --all -- --check` passed.

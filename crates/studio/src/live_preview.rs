@@ -4,7 +4,8 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{Arc, mpsc},
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -26,6 +27,10 @@ pub struct Preview {
     pipeline: Option<Arc<Pipeline>>,
     video: Option<VideoPreview>,
     start: Instant,
+    hovered: bool,
+    started: bool,
+    worker: Option<JoinHandle<()>>,
+    shader_result: Option<mpsc::Receiver<Option<Arc<Pipeline>>>>,
 }
 
 impl Preview {
@@ -36,6 +41,10 @@ impl Preview {
             pipeline: None,
             video: None,
             start: Instant::now(),
+            hovered: false,
+            started: false,
+            worker: None,
+            shader_result: None,
         }
     }
 
@@ -43,6 +52,15 @@ impl Preview {
         self.selected.clear();
         self.pipeline = None;
         self.video = None;
+        self.shader_result = None;
+        self.started = false;
+    }
+
+    pub fn finish_frame(&mut self) {
+        if !self.hovered && !self.selected.is_empty() {
+            self.clear();
+        }
+        self.hovered = false;
     }
 
     pub fn paint(
@@ -57,31 +75,59 @@ impl Preview {
             self.clear();
             self.selected.clone_from(&item.id);
             self.start = Instant::now();
-            if item.kind.shader()
-                && let Some(path) = &item.path
+        }
+        self.hovered = true;
+        if !self.started {
+            if self.start.elapsed() < Duration::from_millis(85)
+                || self.worker.as_ref().is_some_and(|w| !w.is_finished())
             {
-                if item.kind == Kind::Wgsl {
-                    let source = fs::metadata(path)
-                        .ok()
-                        .filter(|info| info.len() <= 512 * 1024)
-                        .and_then(|_| fs::read_to_string(path).ok());
-                    self.pipeline = source
-                        .and_then(|code| {
-                            Pipeline::new(&self.gpu, ShaderSource::Wgsl(Cow::Owned(code)))
-                        })
-                        .map(Arc::new);
-                } else if item.kind == Kind::Hlsl {
-                    self.pipeline = compile_hlsl(path)
-                        .and_then(|code| {
-                            Pipeline::new(&self.gpu, ShaderSource::SpirV(Cow::Owned(code)))
-                        })
-                        .map(Arc::new);
-                }
-            } else if item.kind.video()
-                && let Some(path) = &item.path
-            {
-                self.video = Some(VideoPreview::new(path.clone(), ui.ctx().clone()));
+                ui.ctx().request_repaint_after(Duration::from_millis(25));
+                return false;
             }
+            self.started = true;
+            let Some(path) = item.path.clone() else {
+                return false;
+            };
+            let ctx = ui.ctx().clone();
+            if item.kind.video() {
+                let (video, worker) = VideoPreview::new(
+                    path,
+                    [item.width, item.height],
+                    snapshot.displays.first().map(|d| [d.width, d.height]),
+                    ctx,
+                );
+                self.video = Some(video);
+                self.worker = Some(worker);
+            } else {
+                let gpu = self.gpu.clone();
+                let kind = item.kind;
+                let (tx, rx) = mpsc::channel();
+                self.shader_result = Some(rx);
+                self.worker = Some(thread::spawn(move || {
+                    let code = if kind == Kind::Wgsl {
+                        fs::metadata(&path)
+                            .ok()
+                            .filter(|m| m.len() <= 512 * 1024)
+                            .and_then(|_| fs::read_to_string(path).ok())
+                            .map(|s| ShaderSource::Wgsl(Cow::Owned(s)))
+                    } else {
+                        compile_hlsl(&path).map(|s| ShaderSource::SpirV(Cow::Owned(s)))
+                    };
+                    let pipeline = code
+                        .and_then(|code| Pipeline::new(&gpu, code))
+                        .map(Arc::new);
+                    let _ = tx.send(pipeline);
+                    ctx.request_repaint();
+                }));
+            }
+        }
+        if let Some(result) = self
+            .shader_result
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            self.pipeline = result;
+            self.shader_result = None;
         }
         if item.kind.video() {
             return self

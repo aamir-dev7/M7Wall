@@ -39,22 +39,41 @@ struct Frame {
 pub struct VideoPreview {
     frames: Receiver<Frame>,
     stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
     texture: Option<TextureHandle>,
 }
 
 impl VideoPreview {
-    pub fn new(path: std::path::PathBuf, ctx: Context) -> Self {
+    pub fn new(
+        path: std::path::PathBuf,
+        size: [u32; 2],
+        display: Option<[u32; 2]>,
+        ctx: Context,
+    ) -> (Self, JoinHandle<()>) {
         let (send, frames) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
-        let worker = thread::spawn(move || run_preview(path, send, worker_stop, ctx));
-        Self {
-            frames,
-            stop,
-            worker: Some(worker),
-            texture: None,
-        }
+        let worker = thread::spawn(move || {
+            let Ok(_runtime) = MediaRuntime::start() else {
+                return;
+            };
+            if let Some((cache, _, _)) =
+                display.and_then(|d| m7wall_shared::playback_cache::proxy_path(&path, size, d))
+                && cache.is_file()
+            {
+                let _ = run_preview(&cache, size, &send, &worker_stop, &ctx);
+            }
+            if !worker_stop.load(Ordering::Acquire) {
+                let _ = run_preview(&path, size, &send, &worker_stop, &ctx);
+            }
+        });
+        (
+            Self {
+                frames,
+                stop,
+                texture: None,
+            },
+            worker,
+        )
     }
 
     pub fn paint(&mut self, ui: &Ui, rect: Rect, radius: CornerRadius) -> bool {
@@ -74,14 +93,6 @@ impl VideoPreview {
             }
         }
         let Some(texture) = &self.texture else {
-            if self
-                .worker
-                .as_ref()
-                .is_some_and(|worker| worker.is_finished())
-            {
-                return false;
-            }
-            ui.ctx().request_repaint_after(Duration::from_millis(80));
             return false;
         };
         let factor =
@@ -94,7 +105,6 @@ impl VideoPreview {
             .uv(uv)
             .corner_radius(radius)
             .paint_at(ui, rect);
-        ui.ctx().request_repaint_after(Duration::from_millis(66));
         true
     }
 }
@@ -102,50 +112,35 @@ impl VideoPreview {
 impl Drop for VideoPreview {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
 
 fn run_preview(
-    path: std::path::PathBuf,
-    output: SyncSender<Frame>,
-    stop: Arc<AtomicBool>,
-    ctx: Context,
-) {
-    let _runtime = match MediaRuntime::start() {
-        Ok(runtime) => runtime,
-        Err(_) => return,
-    };
-    let source = match Source::new(&path) {
-        Ok(source) => source,
-        Err(_) => return,
-    };
-    let (target, staging) = match textures(&source) {
-        Ok(textures) => textures,
-        Err(_) => return,
-    };
+    path: &Path,
+    size: [u32; 2],
+    output: &SyncSender<Frame>,
+    stop: &AtomicBool,
+    ctx: &Context,
+) -> Result<()> {
+    let source = Source::new(path, size)?;
+    let (target, staging) = textures(&source)?;
     while !stop.load(Ordering::Acquire) {
-        match source.tick() {
-            Ok(true) => {
-                if let Ok(rgba) = copy_frame(&source, &target, &staging)
-                    && output
-                        .try_send(Frame {
-                            width: PREVIEW_WIDTH,
-                            height: PREVIEW_HEIGHT,
-                            rgba,
-                        })
-                        .is_ok()
-                {
-                    ctx.request_repaint();
-                }
+        if source.tick()? {
+            let rgba = copy_frame(&source, &target, &staging)?;
+            if output
+                .try_send(Frame {
+                    width: PREVIEW_WIDTH,
+                    height: PREVIEW_HEIGHT,
+                    rgba,
+                })
+                .is_ok()
+            {
+                ctx.request_repaint();
             }
-            Ok(false) => thread::sleep(Duration::from_millis(8)),
-            Err(_) => break,
         }
-        thread::sleep(Duration::from_millis(58));
+        thread::sleep(Duration::from_millis(32));
     }
+    Ok(())
 }
 
 struct MediaRuntime;
@@ -197,7 +192,7 @@ struct Source {
 }
 
 impl Source {
-    fn new(path: &Path) -> Result<Self> {
+    fn new(path: &Path, size: [u32; 2]) -> Result<Self> {
         // SAFETY: COM/MF are active and output pointers stay live for the calls.
         unsafe {
             let (mut device, mut context) = (None, None);
@@ -250,12 +245,7 @@ impl Source {
             engine.SetLoop(true)?;
             engine.SetSource(&source)?;
             engine.Play()?;
-            let mut width = 0;
-            let mut height = 0;
-            engine.GetNativeVideoSize(Some(&mut width), Some(&mut height))?;
-            if width == 0 || height == 0 {
-                anyhow::bail!("Video has no decodable frames");
-            }
+            let [width, height] = size.map(|value| value.max(1));
             let ratio =
                 (PREVIEW_WIDTH as f32 / PREVIEW_HEIGHT as f32) / (width as f32 / height as f32);
             let mut source_rect = MFVideoNormalizedRect {

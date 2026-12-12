@@ -506,6 +506,11 @@ impl eframe::App for Studio {
     }
 
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        if ctx.input(|i| i.pointer.hover_pos().is_none() || i.viewport().minimized == Some(true))
+            && let Some(live) = &mut self.live
+        {
+            live.clear();
+        }
         self.receive(ctx, ctx.input(|i| i.pointer.any_down()));
         let drops = ctx.input(|i| {
             i.raw
@@ -602,6 +607,9 @@ impl eframe::App for Studio {
         }
         let center = content.shrink2(vec2(18.0, 16.0));
         self.content(&mut child(ui, center, self.page.title()), center);
+        if let Some(live) = &mut self.live {
+            live.finish_frame();
+        }
         let right = inspector.shrink2(vec2(14.0, 15.0));
         self.inspector(&mut child(ui, right, "inspector"), right);
         self.draw_dialog(ui.ctx());
