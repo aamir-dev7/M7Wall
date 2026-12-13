@@ -139,6 +139,14 @@ impl Preview {
             return false;
         };
         let scale = ui.ctx().pixels_per_point();
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        let inside = pointer.is_some_and(|position| rect.contains(position));
+        let mouse = pointer.map_or([0.0, 0.0], |position| {
+            [
+                (position.x - rect.left()) / rect.width().max(1.0),
+                (position.y - rect.top()) / rect.height().max(1.0),
+            ]
+        });
         let config = &snapshot.config;
         let data = uniforms(
             [
@@ -148,6 +156,12 @@ impl Preview {
             self.start.elapsed().as_secs_f32() * config.shader_speed,
             config.shader_color,
             snapshot.telemetry.audio,
+            [
+                mouse[0],
+                mouse[1],
+                ui.input(|i| i.pointer.primary_down()) as u8 as f32,
+                inside as u8 as f32,
+            ],
             Scaling::Fill,
             item.width as f32 / item.height.max(1) as f32,
         );
@@ -178,7 +192,7 @@ impl Pipeline {
         });
         let uniform = device.create_buffer(&BufferDescriptor {
             label: Some("Preview uniforms"),
-            size: 64,
+            size: 80,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -191,7 +205,7 @@ impl Pipeline {
                 ty: BindingType::Buffer {
                     ty: BufferBindingType::Uniform,
                     has_dynamic_offset: false,
-                    min_binding_size: BufferSize::new(64),
+                    min_binding_size: BufferSize::new(80),
                 },
             }],
         });
@@ -295,7 +309,7 @@ fn compile_hlsl(path: &Path) -> Option<Vec<u32>> {
 
 struct Draw {
     pipeline: Arc<Pipeline>,
-    data: [f32; 16],
+    data: [f32; 20],
 }
 
 impl CallbackTrait for Draw {

@@ -299,7 +299,7 @@ impl DesktopVideo {
         // SAFETY: The back buffer drops before resize or teardown.
         unsafe {
             let texture: ID3D11Texture2D = self.swapchain.GetBuffer(0)?;
-            if config.scaling == Scaling::Fit {
+            if dst.left != 0 || dst.top != 0 {
                 let mut view = None;
                 self.source
                     .device
@@ -310,7 +310,16 @@ impl DesktopVideo {
                 );
             }
             self.source.transfer(&texture, &src, &dst)?;
-            self.swapchain.Present(1, DXGI_PRESENT(0)).ok()?;
+            let flags = if self.last_timestamp.is_some() {
+                DXGI_PRESENT_DO_NOT_WAIT
+            } else {
+                DXGI_PRESENT(0)
+            };
+            let presented = self.swapchain.Present(1, flags);
+            if presented == DXGI_ERROR_WAS_STILL_DRAWING {
+                return Ok(());
+            }
+            presented.ok()?;
         }
         self.last_timestamp = Some(timestamp);
         self.scaling = Some(config.scaling);

@@ -37,10 +37,13 @@ Source: "..\dist\M7Wallpaper-Release\tools\dxc\dxc.exe"; DestDir: "{app}\tools\d
 Source: "..\dist\M7Wallpaper-Release\tools\dxc\dxcompiler.dll"; DestDir: "{app}\tools\dxc"; Flags: ignoreversion
 Source: "..\dist\M7Wallpaper-Release\tools\dxc\LICENCE-MIT.txt"; DestDir: "{app}\tools\dxc"; Flags: ignoreversion
 Source: "..\dist\M7Wallpaper-Release\tools\dxc\LICENSE-LLVM.txt"; DestDir: "{app}\tools\dxc"; Flags: ignoreversion
+Source: "..\dist\M7Wallpaper-Release\tools\dxc\LICENSE-MS.txt"; DestDir: "{app}\tools\dxc"; Flags: ignoreversion
 Source: "..\dist\M7Wallpaper-Release\tools\dxc\LICENSE.TXT"; DestDir: "{app}\tools\dxc"; Flags: ignoreversion
 Source: "..\dist\M7Wallpaper-Release\tools\dxc\ThirdPartyNotices.txt"; DestDir: "{app}\tools\dxc"; Flags: ignoreversion
 Source: "..\dist\M7Wallpaper-Release\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\M7Wallpaper-Release\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\M7Wallpaper-Release\shaders\examples\painted_world.hlsl"; DestDir: "{app}\shaders\examples"; Flags: ignoreversion
+Source: "..\dist\M7Wallpaper-Release\shaders\examples\ink_on_paper.hlsl"; DestDir: "{app}\shaders\examples"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\M7Wallpaper"; Filename: "{app}\m7wall-studio.exe"; WorkingDir: "{app}"

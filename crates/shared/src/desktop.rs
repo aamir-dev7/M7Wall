@@ -1,10 +1,12 @@
 use std::{
+    io::Write,
     mem::size_of,
     os::windows::process::CommandExt,
     path::Path,
     process::{Command, Stdio},
 };
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use windows::{
     Win32::{
@@ -97,10 +99,49 @@ pub fn startup_enabled() -> bool {
 
 pub fn set_startup(exe: Option<&Path>) -> anyhow::Result<()> {
     if let Some(exe) = exe {
-        let run = format!("\"{}\"", exe.display());
-        let output = task_command([
-            "/Create", "/SC", "ONLOGON", "/TN", TASK_NAME, "/TR", &run, "/IT", "/F",
-        ])?;
+        let account = system_command("whoami.exe", ["/user", "/fo", "csv", "/nh"])?;
+        let account = String::from_utf8_lossy(&account.stdout);
+        let sid = account
+            .trim()
+            .rsplit(',')
+            .next()
+            .unwrap_or("")
+            .trim_matches('"');
+        anyhow::ensure!(
+            sid.strip_prefix("S-1-").is_some_and(|id| {
+                !id.is_empty() && id.chars().all(|c| c.is_ascii_digit() || c == '-')
+            }),
+            "Could not resolve the current Windows account for startup"
+        );
+        let exe = exe
+            .to_str()
+            .context("Invalid startup executable path")?
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><LogonTrigger><UserId>{sid}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="User"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="User"><Exec><Command>{exe}</Command></Exec></Actions>
+</Task>"#
+        );
+        let mut task = tempfile::NamedTempFile::new()?;
+        task.write_all(&[0xFF, 0xFE])?;
+        let utf16: Vec<_> = xml.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        task.write_all(&utf16)?;
+        task.flush()?;
+        let task = task.into_temp_path();
+        let path = task.to_str().context("Invalid task XML path")?;
+        let output = task_command(["/Create", "/TN", TASK_NAME, "/XML", path, "/F"])?;
         if !output.status.success() {
             anyhow::bail!(
                 "Could not register the M7Wallpaper logon task: {}",
@@ -126,7 +167,16 @@ pub fn set_startup(exe: Option<&Path>) -> anyhow::Result<()> {
 }
 
 fn task_command<const N: usize>(args: [&str; N]) -> std::io::Result<std::process::Output> {
-    Command::new("schtasks.exe")
+    system_command("schtasks.exe", args)
+}
+
+fn system_command<const N: usize>(
+    name: &str,
+    args: [&str; N],
+) -> std::io::Result<std::process::Output> {
+    let system = std::env::var_os("SystemRoot")
+        .ok_or_else(|| std::io::Error::other("SystemRoot is unavailable"))?;
+    Command::new(std::path::PathBuf::from(system).join("System32").join(name))
         .args(args)
         .creation_flags(0x08000000)
         .stdin(Stdio::null())

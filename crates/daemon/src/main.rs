@@ -28,6 +28,9 @@ use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
 };
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::{
@@ -94,18 +97,32 @@ fn run() -> Result<()> {
     };
     let tray = Tray::new(endpoint.clone(), !config.library.is_empty())?;
     let proxy_endpoint = endpoint.clone();
+    let startup_endpoint = endpoint.clone();
     thread::spawn(move || pipe_loop(listener, endpoint));
     let (proxy_tx, proxy_rx) = mpsc::channel();
-    thread::spawn(move || {
-        while let Ok(job) = proxy_rx.recv() {
-            let result = proxy::build(&job).map_err(|error| format!("{error:#}"));
-            proxy_endpoint.post(Request::ProxyReady(job, result));
-        }
-    });
+    thread::Builder::new()
+        .name("M7Wallpaper proxy".into())
+        .spawn(move || {
+            while let Ok(job) = proxy_rx.recv() {
+                thread::sleep(Duration::from_secs(10));
+                // SAFETY: This worker changes only its own scheduling priority.
+                let background = unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).is_ok()
+                };
+                let result = proxy::build(&job).map_err(|error| format!("{error:#}"));
+                if background {
+                    // SAFETY: Ends the background mode started above on this thread.
+                    let _ = unsafe {
+                        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END)
+                    };
+                }
+                proxy_endpoint.post(Request::ProxyReady(job, result));
+            }
+        })?;
     let mut daemon = Daemon::new(config, hwnd, proxy_tx);
     daemon.update_hotkey();
     daemon.refresh();
-    daemon.startup = startup_enabled();
+    thread::spawn(move || startup_endpoint.post(Request::Startup(startup_enabled())));
     let mut running = true;
     let mut tray_paused = false;
     let mut tray_has_wallpapers = !daemon.config.library.is_empty();
@@ -117,7 +134,7 @@ fn run() -> Result<()> {
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
                 match message.message {
                     WM_QUIT => running = false,
-                    shell::FOCUS | shell::REFRESH => refresh = true,
+                    shell::REFRESH => refresh = true,
                     WM_HOTKEY if message.wParam.0 == HOTKEY as usize => {
                         let _ = daemon.run_command(Command::Next);
                     }
@@ -143,6 +160,7 @@ fn run() -> Result<()> {
                     let _ = reply.send(daemon.reply(result));
                 }
                 Request::ProxyReady(job, result) => daemon.proxy_finished(job, result),
+                Request::Startup(enabled) => daemon.startup = enabled,
                 Request::Tray(action) => {
                     let result = match action {
                         TrayAction::Open => open_studio(),
@@ -206,6 +224,7 @@ enum Request {
     Pipe(Command, PipeReply),
     Import(Result<Vec<Wallpaper>>, PipeReply),
     ProxyReady(proxy::Job, std::result::Result<(), String>),
+    Startup(bool),
     Tray(TrayAction),
     Stop,
 }
@@ -344,6 +363,8 @@ struct Daemon {
     error: Option<String>,
     status: &'static str,
     retry: Option<Instant>,
+    shell_request: Option<Instant>,
+    legacy_shell_request: bool,
     hwnd: HWND,
     hotkey_registered: bool,
     startup: bool,
@@ -363,6 +384,8 @@ impl Daemon {
             error: None,
             status: "Starting",
             retry: None,
+            shell_request: None,
+            legacy_shell_request: false,
             hwnd,
             hotkey_registered: false,
             startup: false,
@@ -378,10 +401,6 @@ impl Daemon {
         self.display_list = current;
         let status = if self.config.paused {
             "Paused"
-        } else if shell::gaming(&self.config) {
-            "Gaming Mode · renderer released"
-        } else if self.config.battery_guard && shell::on_battery() {
-            "Battery Guard · renderer released"
         } else {
             RESUME_MESSAGE
         };
@@ -403,7 +422,7 @@ impl Daemon {
             self.engine.take();
         }
         if self.engine.is_none() && (changed || self.retry.is_none_or(|at| Instant::now() >= at)) {
-            match Engine::new(&self.config, &self.display_list) {
+            match Engine::new(&self.config, &self.display_list, self.hwnd) {
                 Ok(mut engine) => {
                     self.queue_proxy_jobs(engine.take_proxy_jobs());
                     self.engine = Some(engine);
@@ -416,10 +435,17 @@ impl Daemon {
                         log_error(&detail);
                     }
                     self.error = Some(detail);
-                    let delay = if error.to_string().contains("Explorer")
-                        || error.to_string().contains("Windows Explorer")
-                    {
-                        Duration::from_millis(250)
+                    let now = Instant::now();
+                    let delay = if error.to_string().contains("Explorer") {
+                        if self
+                            .shell_request
+                            .is_none_or(|at| now - at >= Duration::from_secs(2))
+                        {
+                            shell::request_desktop(self.legacy_shell_request);
+                            self.legacy_shell_request = !self.legacy_shell_request;
+                            self.shell_request = Some(now);
+                        }
+                        Duration::from_millis(350)
                     } else {
                         Duration::from_secs(3)
                     };
@@ -465,7 +491,7 @@ impl Daemon {
             return;
         }
 
-        match Engine::new(&self.config, &self.display_list) {
+        match Engine::new(&self.config, &self.display_list, self.hwnd) {
             Ok(mut engine) => {
                 self.queue_proxy_jobs(engine.take_proxy_jobs());
                 self.engine = Some(engine);
@@ -590,20 +616,9 @@ impl Daemon {
             Command::Status | Command::Exit => return Ok(None),
             Command::Import(_) => bail!("Import must be prepared by the media worker"),
             Command::Apply { id, display } => {
-                let item = config
+                config
                     .wallpaper(&id)
                     .context("Wallpaper no longer exists")?;
-                if shell::gaming(&config) || (config.battery_guard && shell::on_battery()) {
-                    let preview = tempfile::NamedTempFile::new()?.into_temp_path();
-                    if item.kind.shader() {
-                        shader::thumbnail(item, &preview)?;
-                    } else {
-                        video::thumbnail(
-                            item.path.as_deref().context("Missing video path")?,
-                            &preview,
-                        )?;
-                    }
-                }
                 if display == ALL_DISPLAYS {
                     config.current = id;
                     config.assignments.clear();
@@ -690,35 +705,6 @@ impl Daemon {
                 config.scaling = value;
                 None
             }
-            Command::SetGaming(value) => {
-                config.gaming_mode = value;
-                None
-            }
-            Command::SetBattery(value) => {
-                config.battery_guard = value;
-                None
-            }
-            Command::SetGameThreshold(value) => {
-                config.game_threshold = value.clamp(80, 100);
-                None
-            }
-            Command::AddGame(value) => {
-                let name = value.trim().to_ascii_lowercase();
-                if !name.ends_with(".exe")
-                    || name.len() < 5
-                    || name.contains(['\\', '/', ':', '\0'])
-                {
-                    bail!("Enter a program filename such as game.exe.");
-                }
-                if !config.game_exes.contains(&name) {
-                    config.game_exes.push(name);
-                }
-                None
-            }
-            Command::RemoveGame(value) => {
-                config.game_exes.retain(|name| name != &value);
-                None
-            }
             Command::SetAudio(value) => {
                 if value {
                     self.audio.take();
@@ -766,13 +752,8 @@ impl Daemon {
             }
         };
         let mut replacement_jobs = Vec::new();
-        let replacement = if rebuild
-            && !config.paused
-            && config.has_selection(&self.display_list)
-            && !shell::gaming(&config)
-            && !(config.battery_guard && shell::on_battery())
-        {
-            let mut engine = Engine::new(&config, &self.display_list)?;
+        let replacement = if rebuild && !config.paused && config.has_selection(&self.display_list) {
+            let mut engine = Engine::new(&config, &self.display_list, self.hwnd)?;
             replacement_jobs = engine.take_proxy_jobs();
             Some(engine)
         } else {
@@ -950,6 +931,7 @@ struct Layer {
     kind: LayerKind,
     window: shell::Window,
     next_frame: Instant,
+    bounds: shell::Bounds,
 }
 
 struct Engine {
@@ -959,7 +941,7 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(config: &Config, displays: &[Display]) -> Result<Self> {
+    fn new(config: &Config, displays: &[Display], host: HWND) -> Result<Self> {
         let parent = shell::desktop_parent()?;
         let mut layers = Vec::new();
         let mut proxy_jobs = Vec::new();
@@ -968,7 +950,7 @@ impl Engine {
             let item = config
                 .wallpaper(&config.current)
                 .context("No wallpaper selected")?;
-            let (layer, job) = Self::layer(parent, bounds, config, item, true)?;
+            let (layer, job) = Self::layer(host, bounds, config, item, true)?;
             layers.push(layer);
             proxy_jobs.extend(job);
         } else {
@@ -976,7 +958,7 @@ impl Engine {
             for display in displays {
                 if let Some(item) = config.wallpaper(config.assigned(&display.id)) {
                     let audio = item.kind.video() && !sound;
-                    let (layer, job) = Self::layer(parent, display.into(), config, item, audio)?;
+                    let (layer, job) = Self::layer(host, display.into(), config, item, audio)?;
                     layers.push(layer);
                     proxy_jobs.extend(job);
                     sound |= audio;
@@ -985,6 +967,9 @@ impl Engine {
         }
         if layers.is_empty() {
             bail!("No wallpaper or display is available");
+        }
+        for layer in &layers {
+            shell::attach(&layer.window, parent, layer.bounds)?;
         }
         for layer in &layers {
             // SAFETY: All layers are ready and own their child windows.
@@ -998,20 +983,17 @@ impl Engine {
     }
 
     fn layer(
-        parent: HWND,
+        host: HWND,
         bounds: shell::Bounds,
         config: &Config,
         item: &Wallpaper,
         audio: bool,
     ) -> Result<(Layer, Option<proxy::Job>)> {
-        let window = shell::wallpaper_window(parent, bounds)?;
+        let window = shell::wallpaper_window(host, bounds)?;
         let (kind, proxy_job) = if item.kind.shader() {
             (
                 LayerKind::Shader(Box::new(shader::DesktopShader::new(
-                    window.0,
-                    bounds.width,
-                    bounds.height,
-                    item,
+                    window.0, bounds, item,
                 )?)),
                 None,
             )
@@ -1052,6 +1034,7 @@ impl Engine {
                 kind,
                 window,
                 next_frame: Instant::now(),
+                bounds,
             },
             proxy_job,
         ))
@@ -1082,7 +1065,7 @@ impl Engine {
                     LayerKind::Video(_, fps) => f64::from(fps.unwrap_or(30.0).clamp(1.0, 240.0)),
                 },
             };
-            // Poll between source frames so a slightly late decoder frame gets presented promptly.
+            // Check between source frames when the frame cap allows their full rate.
             let poll_hz = match layer.kind {
                 LayerKind::Video(_, Some(source)) if f64::from(source) <= fps + 0.01 => {
                     (2.0 * f64::from(source)).clamp(1.0, 240.0)
@@ -1090,7 +1073,8 @@ impl Engine {
                 _ => fps,
             };
             let period = Duration::from_secs_f64(poll_hz.recip());
-            layer.next_frame = (layer.next_frame + period).max(now + Duration::from_millis(1));
+            let next = layer.next_frame + period;
+            layer.next_frame = if next > now { next } else { now + period };
             match &mut layer.kind {
                 LayerKind::Shader(shader) => shader.draw(config, audio)?,
                 LayerKind::Video(video, _) => video.draw(config)?,

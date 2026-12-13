@@ -18,7 +18,15 @@ use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
 };
 use wgpu::*;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::{
+    Foundation::{HWND, POINT},
+    UI::{
+        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
+        WindowsAndMessaging::GetCursorPos,
+    },
+};
+
+use crate::shell::Bounds;
 
 enum Code {
     Wgsl(String),
@@ -163,7 +171,7 @@ impl Shader {
         });
         let uniforms = d.create_buffer(&BufferDescriptor {
             label: Some("Wallpaper uniforms"),
-            size: 64,
+            size: 80,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -175,7 +183,7 @@ impl Shader {
                 ty: BindingType::Buffer {
                     ty: BufferBindingType::Uniform,
                     has_dynamic_offset: false,
-                    min_binding_size: BufferSize::new(64),
+                    min_binding_size: BufferSize::new(80),
                 },
                 count: None,
             }],
@@ -224,7 +232,7 @@ impl Shader {
         })
     }
 
-    fn draw(&self, gpu: &Gpu, target: &Texture, data: [f32; 16], encoder: &mut CommandEncoder) {
+    fn draw(&self, gpu: &Gpu, target: &Texture, data: [f32; 20], encoder: &mut CommandEncoder) {
         gpu.queue
             .write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&data));
         let view = target.create_view(&TextureViewDescriptor::default());
@@ -253,10 +261,11 @@ pub struct DesktopShader {
     gpu: Gpu,
     started: Instant,
     source_aspect: f32,
+    origin: [i32; 2],
 }
 
 impl DesktopShader {
-    pub fn new(hwnd: HWND, width: u32, height: u32, item: &Wallpaper) -> Result<Self> {
+    pub fn new(hwnd: HWND, bounds: Bounds, item: &Wallpaper) -> Result<Self> {
         let hwnd = NonZeroIsize::new(hwnd.0 as isize).context("Missing desktop window")?;
         let instance = Gpu::instance();
         // SAFETY: The window and renderer outlive this surface.
@@ -268,7 +277,7 @@ impl DesktopShader {
         }?;
         let gpu = Gpu::new(instance, Some(&surface))?;
         let mut surface_config = surface
-            .get_default_config(&gpu.adapter, width, height)
+            .get_default_config(&gpu.adapter, bounds.width, bounds.height)
             .context("Wallpaper surface is incompatible with this GPU")?;
         surface_config.desired_maximum_frame_latency = 1;
         surface.configure(&gpu.device, &surface_config);
@@ -280,6 +289,7 @@ impl DesktopShader {
             gpu,
             started: Instant::now(),
             source_aspect: item.width as f32 / item.height.max(1) as f32,
+            origin: [bounds.x, bounds.y],
         })
     }
 
@@ -296,11 +306,13 @@ impl DesktopShader {
             Validation => bail!("The desktop graphics surface failed validation"),
         };
         let (w, h) = (self.surface_config.width, self.surface_config.height);
+        let mouse = cursor_uniform(self.origin, [w, h]);
         let data = uniforms(
             [w, h],
             self.started.elapsed().as_secs_f32() * config.shader_speed,
             config.shader_color,
             audio,
+            mouse,
             config.scaling,
             self.source_aspect,
         );
@@ -311,6 +323,25 @@ impl DesktopShader {
         self.gpu.queue.present(frame);
         Ok(())
     }
+}
+
+fn cursor_uniform(origin: [i32; 2], dimensions: [u32; 2]) -> [f32; 4] {
+    let mut point = POINT::default();
+    // SAFETY: The pointer is a valid writable Win32 point.
+    if unsafe { GetCursorPos(&mut point) }.is_err() {
+        return [0.0; 4];
+    }
+    let [width, height] = dimensions;
+    let x = point.x - origin[0];
+    let y = point.y - origin[1];
+    let inside = x >= 0 && y >= 0 && x < width as i32 && y < height as i32;
+    [
+        x as f32 / width.max(1) as f32,
+        y as f32 / height.max(1) as f32,
+        // SAFETY: This query only reads the left mouse-button state.
+        (unsafe { GetAsyncKeyState(VK_LBUTTON.0.into()) } as u16 & 0x8000 != 0) as u8 as f32,
+        inside as u8 as f32,
+    ]
 }
 
 pub fn thumbnail(item: &Wallpaper, path: &Path) -> Result<()> {
@@ -345,7 +376,15 @@ pub fn thumbnail(item: &Wallpaper, path: &Path) -> Result<()> {
     shader.draw(
         &gpu,
         &texture,
-        uniforms([W, H], 0.65, [255; 3], [0.0; 4], Scaling::Fill, 16.0 / 9.0),
+        uniforms(
+            [W, H],
+            0.65,
+            [255; 3],
+            [0.0; 4],
+            [0.0; 4],
+            Scaling::Fill,
+            16.0 / 9.0,
+        ),
         &mut encoder,
     );
     encoder.copy_texture_to_buffer(

@@ -2,6 +2,14 @@
 
 M7Wallpaper targets Windows x64 with Direct3D 12. Current coverage is one Windows PC; this is not a universal hardware certification.
 
+## Startup and playback update, December 13, 2026
+
+- On Windows 11 build 28000 with an RTX 3050 at 1920 × 1080, the installed daemon played the 1080p proxy of a 10.5 second 4K, 30 FPS source. A 34 second DXGI trace averaged 29.60 FPS and recorded 30 present intervals above 50 ms, with a maximum of 171.53 ms. These are application present timings.
+- Daemon CPU averaged 0.41%, normalized across 12 logical processors. Its working set averaged 84.77 MiB and peaked at 101.06 MiB. The 0.1% CPU target was not reached.
+- Both HLSL examples imported and applied through the named pipe, and an invalid HLSL file returned an error without changing the selection. Repeat this check on the clean release build.
+- The corrected installer upgraded the existing installation and all 12 payload files matched their staged SHA-256 hashes. Task Scheduler started the installed daemon using the registered logon task. The daemon restored the selected wallpaper and reported 11 library entries. The task allows battery use and has no execution time limit. A real reboot and sign-in, physical battery transitions, and additional PCs remain open.
+- Release is blocked. The build host subsequently modified staged executables and the installed Studio executable. The changes included a patched call and an expanded executable PE section. The source of those changes is unknown. The executables and candidate installer were moved out of the release folder, and the startup task on this PC was disabled. Build and verify the release on trusted Windows before publishing. Results from earlier comparisons on this host should be treated as provisional.
+
 ## Final build and hover preview, December 12, 2026
 
 - Release build, strict Clippy, formatting, and the monitor selection regression test passed.
@@ -25,7 +33,7 @@ M7Wallpaper targets Windows x64 with Direct3D 12. Current coverage is one Window
 - A second Studio launch reused the existing window. Closing Studio left the daemon playing. Removing a library entry deleted its thumbnail and kept the original video.
 - The new installer compiled successfully. It is about 12.7 MiB and unsigned. The compiler reported Inno Setup 7.1.1 non-commercial use. A clean install/uninstall was not run because the existing user installation is active.
 
-The default startup task has no configured delay and runs in the current user's interactive session at logon. Windows does not let a normal wallpaper app draw on the protected lock screen or start before the user session exists. The daemon retries Explorer's wallpaper layer every 250 ms while that layer is unavailable.
+The startup task runs at sign-in in the current user's interactive session, allows battery use, and has no execution time limit. The daemon requests Explorer's wallpaper layer asynchronously and retries if it is unavailable. High resolution video proxy work waits 10 seconds after it is queued and runs at Windows background thread priority.
 
 ## Older video snapshots
 

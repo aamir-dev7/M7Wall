@@ -149,17 +149,15 @@ fn open_discord() -> anyhow::Result<()> {
 enum Page {
     Library,
     Shaders,
-    Gaming,
     Audio,
     Displays,
     Settings,
 }
 
 impl Page {
-    const ITEMS: [(Self, &'static str, &'static str); 5] = [
+    const ITEMS: [(Self, &'static str, &'static str); 4] = [
         (Self::Library, "Library", "library"),
         (Self::Shaders, "HLSL Shaders", "shaders"),
-        (Self::Gaming, "Gaming Rules", "gaming"),
         (Self::Audio, "Audio Reactive", "audio"),
         (Self::Displays, "Displays", "displays"),
     ];
@@ -198,7 +196,6 @@ struct Studio {
     connected: bool,
     importing: bool,
     notice: Option<(String, bool, Instant)>,
-    game: String,
     dialog: Option<Dialog>,
     previews: HashMap<String, Arc<[u8]>>,
     live: Option<live_preview::Preview>,
@@ -207,7 +204,6 @@ struct Studio {
     volume: u8,
     gain: f32,
     speed: f32,
-    threshold: u8,
     color: [u8; 3],
 }
 
@@ -227,7 +223,6 @@ impl Studio {
             volume: config.volume,
             gain: config.audio_gain,
             speed: config.shader_speed,
-            threshold: config.game_threshold,
             color: config.shader_color,
             snapshot: Snapshot {
                 config,
@@ -236,7 +231,6 @@ impl Studio {
             connected: false,
             importing: false,
             notice: None,
-            game: String::new(),
             dialog: None,
             previews: HashMap::new(),
             live: render.map(live_preview::Preview::new),
@@ -333,7 +327,6 @@ impl Studio {
                         self.volume = config.volume;
                         self.gain = config.audio_gain;
                         self.speed = config.shader_speed;
-                        self.threshold = config.game_threshold;
                         self.color = config.shader_color;
                     }
                     self.connected = true;

@@ -29,12 +29,14 @@ if (-not $InnoCompiler -or -not (Test-Path -LiteralPath $InnoCompiler -PathType 
 }
 
 $files = [ordered]@{}
-foreach ($name in @("dxc.exe", "dxcompiler.dll", "LICENCE-MIT.txt", "LICENSE-LLVM.txt", "LICENSE.TXT", "ThirdPartyNotices.txt")) {
+foreach ($name in @("dxc.exe", "dxcompiler.dll", "LICENCE-MIT.txt", "LICENSE-LLVM.txt", "LICENSE-MS.txt", "LICENSE.TXT", "ThirdPartyNotices.txt")) {
     $files["tools\dxc\$name"] = (Resolve-Path -LiteralPath (Join-Path $DxcDirectory $name)).Path
 }
 foreach ($name in @("LICENSE", "THIRD-PARTY-NOTICES.txt")) {
     $files[$name] = (Resolve-Path -LiteralPath (Join-Path $root $name)).Path
 }
+$files["shaders\examples\painted_world.hlsl"] = (Resolve-Path -LiteralPath (Join-Path $root "assets\shaders\painted_world.hlsl")).Path
+$files["shaders\examples\ink_on_paper.hlsl"] = (Resolve-Path -LiteralPath (Join-Path $root "assets\shaders\ink_on_paper.hlsl")).Path
 
 # Keep local source paths out of Rust panic messages in shipped executables.
 $originalFlags = $env:CARGO_ENCODED_RUSTFLAGS
@@ -64,6 +66,7 @@ foreach ($name in $files.Keys) {
     }
 }
 New-Item -ItemType Directory -Force -Path (Join-Path $stage "tools\dxc") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $stage "shaders\examples") | Out-Null
 foreach ($name in $files.Keys) {
     $dest = Join-Path $stage $name
     if ($files[$name] -ne $dest) {

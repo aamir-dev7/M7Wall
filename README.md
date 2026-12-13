@@ -20,13 +20,14 @@ M7Wallpaper plays your own videos and shaders as desktop wallpapers. The daemon 
 
 ## What it does
 
-- Starts with an empty library. No wallpaper videos, shader presets, or sample scenes are bundled.
+- Starts with an empty library. Two importable HLSL examples are included in `shaders\examples`.
 - Hover over a library card for a muted live preview. Move the pointer away to stop it, or click the card to apply the wallpaper.
 - Plays local MP4, WebM, and MKV files through Windows Media Foundation.
 - Imports WGSL and HLSL shaders. HLSL needs the DirectX Shader Compiler (DXC).
+- Passes normalized pointer position, left-button state, and on-display state to shaders through `mouse.xyzw`.
 - Supports per-display assignments, scaling controls, pause and resume, and a system tray menu.
-- Can pause rendering for qualifying full-screen apps or while on battery.
-- Registers a no-delay, current-user logon task by default when installed. You can change this in Settings.
+- Keeps the selected wallpaper playing in the background, including full-screen and battery use.
+- Starts automatically for the current user at sign-in. Playback waits for Explorer's wallpaper layer to be ready.
 
 M7Wallpaper is an early Windows x64 project. Its low-resource goal is still being measured; current requirements and known gaps are listed in [Verification](docs/VERIFICATION.md).
 
@@ -43,7 +44,7 @@ Windows ARM64, macOS, and Linux are not supported. The app has not been checked 
 
 Start `m7wall-studio.exe` from the release folder. Keep `m7wall-daemon.exe` beside it. Studio starts the daemon if needed. Closing Studio leaves playback running. Use **Exit** in the tray menu to stop it. The installer schedules the daemon to start at sign-in without a configured delay.
 
-Settings and the thumbnail cache are stored under `%APPDATA%\M7Wall`. Oversized videos may be converted to a display-sized H.264 proxy in the background. The original stays in the library, and playback switches only after the proxy passes a first-frame decode check. The first conversion can temporarily use more CPU and memory; see [Verification](docs/VERIFICATION.md) for the available measurements.
+Settings and the thumbnail cache are stored under `%APPDATA%\M7Wall`. Oversized videos may be converted to a display-sized H.264 proxy in the background. The original stays in the library, and playback switches only after the proxy passes a first-frame decode check. Proxy work waits briefly after it is queued and uses Windows background thread priority.
 
 ## Build on Windows x64
 
@@ -58,9 +59,15 @@ cargo build --workspace --release --locked --target x86_64-pc-windows-msvc
 
 The executables are written to `target\x86_64-pc-windows-msvc\release`. The logo PNG, tray icon, and multi-size Windows icon are generated reproducibly from `assets/brand/m7w_mark.svg` during the build.
 
+## Included shader examples
+
+After installation, import `shaders\examples\painted_world.hlsl` or `shaders\examples\ink_on_paper.hlsl` from the Studio library. Both react to pointer movement and clicks in live preview and desktop playback. The examples stay as files until imported.
+
 ## Build the installer
 
-Install [Inno Setup 7](https://jrsoftware.org/inno-setup/downloads) and download the Windows archive from the [DXC v1.10.2611 release](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611). Extract it so the selected folder contains `dxc.exe`, `dxcompiler.dll`, and the DXC license files, then run:
+From GitHub Actions, run **Windows build** with **Build and attach the Windows installer** enabled. The run attaches the setup and SHA-256 checksum as an artifact.
+
+To build locally, install [Inno Setup 7](https://jrsoftware.org/inno-setup/downloads) and download the Windows archive from the [DXC v1.10.2611 release](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611). Put the x64 `dxc.exe` and `dxcompiler.dll`, the three license files at the root of the archive, and [LICENSE.TXT](https://github.com/microsoft/DirectXShaderCompiler/blob/v1.10.2611/LICENSE.TXT) and [ThirdPartyNotices.txt](https://github.com/microsoft/DirectXShaderCompiler/blob/v1.10.2611/ThirdPartyNotices.txt) from that tag in the same folder, then run:
 
 ```powershell
 .\installer\build.ps1 -DxcDirectory "C:\path\to\dxc" -InnoCompiler "C:\Program Files (x86)\Inno Setup 7\ISCC.exe"

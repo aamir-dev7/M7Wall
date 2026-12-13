@@ -3,6 +3,7 @@ struct WallpaperUniforms {
     tint: vec4f,
     audio: vec4f,
     geometry: vec4f,
+    mouse: vec4f,
 }
 @group(0) @binding(0) var<uniform> m7: WallpaperUniforms;
 

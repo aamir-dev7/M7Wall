@@ -15,9 +15,10 @@ pub fn uniforms(
     seconds: f32,
     tint: [u8; 3],
     audio: [f32; 4],
+    mouse: [f32; 4],
     scaling: Scaling,
     source_aspect: f32,
-) -> [f32; 16] {
+) -> [f32; 20] {
     let [w, h] = dimensions;
     let aspect = w as f32 / h.max(1) as f32;
     let ratio = aspect / source_aspect;
@@ -43,5 +44,9 @@ pub fn uniforms(
         sy,
         0.0,
         0.0,
+        mouse[0],
+        mouse[1],
+        mouse[2],
+        mouse[3],
     ]
 }

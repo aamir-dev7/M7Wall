@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      build_setup:
+        description: Build and attach the Windows installer
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -14,6 +19,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         run: |
@@ -31,4 +38,19 @@ jobs:
         run: cargo test -p m7wall-shared --locked --target x86_64-pc-windows-msvc
 
       - name: Build release executables
+        if: github.event_name != 'workflow_dispatch' || !inputs.build_setup
         run: cargo build --workspace --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Build and check installer
+        if: github.event_name == 'workflow_dispatch' && inputs.build_setup
+        run: ./installer/ci-build.ps1
+
+      - name: Attach installer and checksum
+        if: github.event_name == 'workflow_dispatch' && inputs.build_setup
+        uses: actions/upload-artifact@v4
+        with:
+          name: M7Wallpaper-win-x64
+          path: |
+            dist/M7Wallpaper-Setup.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error

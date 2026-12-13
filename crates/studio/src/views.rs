@@ -24,7 +24,7 @@ impl Studio {
         );
         match self.page {
             Page::Library | Page::Shaders => self.library(ui, bounds),
-            Page::Gaming | Page::Audio | Page::Displays | Page::Settings => {
+            Page::Audio | Page::Displays | Page::Settings => {
                 let area = Rect::from_min_max(pos2(x, y + 46.0), bounds.max);
                 let mut body = child(ui, area, "tools");
                 ScrollArea::vertical()
@@ -33,7 +33,6 @@ impl Studio {
                     .show(&mut body, |ui| {
                         ui.set_min_width(w - 10.0);
                         match self.page {
-                            Page::Gaming => self.gaming(ui),
                             Page::Audio => self.audio(ui),
                             Page::Displays => self.displays(ui),
                             Page::Settings => self.settings(ui),
@@ -378,7 +377,7 @@ impl Studio {
                 let item = self.snapshot.config.wallpaper(&self.selected).cloned();
                 let preview_space = if item.is_some() { 64.0 } else { 0.0 };
                 let content_height = if item.is_some() {
-                    preview_space + 314.0
+                    preview_space + 212.0
                 } else {
                     250.0
                 };
@@ -410,8 +409,6 @@ impl Studio {
                     }
                     let playback = rect(stack.left(), stack.top() + preview_space, w, 202.0);
                     self.playback(ui, playback);
-                    let automation = rect(stack.left(), playback.bottom() + 10.0, w, 102.0);
-                    self.automation(ui, automation);
                 } else {
                     style::panel(ui.painter(), stack, 10);
                     let logo = rect(stack.center().x - 42.0, stack.top() + 30.0, 84.0, 84.0);
@@ -558,100 +555,6 @@ impl Studio {
                     ui.selectable_value(&mut self.target, display.id.clone(), display.label());
                 }
             });
-    }
-
-    fn automation(&mut self, ui: &mut Ui, r: Rect) {
-        style::panel(ui.painter(), r, 10);
-        section_heading(ui, r, "bolt", "Automation");
-        let settings = [
-            (
-                "gaming",
-                "Zero-VRAM Gaming Mode",
-                self.snapshot.config.gaming_mode,
-                Command::SetGaming(!self.snapshot.config.gaming_mode),
-            ),
-            (
-                "battery",
-                "Battery Guard",
-                self.snapshot.config.battery_guard,
-                Command::SetBattery(!self.snapshot.config.battery_guard),
-            ),
-        ];
-        for (i, (symbol, label, selected, command)) in settings.into_iter().enumerate() {
-            let y = r.top() + 38.0 + i as f32 * 30.0;
-            icon(ui, rect(r.left() + 11.0, y + 3.0, 17.0, 17.0), symbol);
-            text(
-                ui.painter(),
-                pos2(r.left() + 37.0, y + 11.0),
-                Align2::LEFT_CENTER,
-                label,
-                12.6,
-                TEXT,
-            );
-            if toggle(
-                ui,
-                rect(r.right() - 44.0, y + 2.0, 34.0, 20.0),
-                label,
-                selected,
-            )
-            .clicked()
-            {
-                self.command(command);
-            }
-        }
-    }
-
-    fn gaming(&mut self, ui: &mut Ui) {
-        let enabled = self.snapshot.config.gaming_mode;
-        group(ui, "Fullscreen playback", |ui| {
-            if setting(ui, "Zero-VRAM Gaming Mode", enabled) {
-                self.command(Command::SetGaming(!enabled));
-            }
-            ui.label(RichText::new("Release the wallpaper renderer while a fullscreen app or listed process is foregrounded.").color(MUTED));
-            ui.add_space(10.0);
-            let slide = ui.add(
-                Slider::new(&mut self.threshold, 80..=100)
-                    .suffix("%")
-                    .text("Monitor coverage"),
-            );
-            if slider_commit(ui, &slide) && self.threshold != self.snapshot.config.game_threshold {
-                self.command(Command::SetGameThreshold(self.threshold));
-            }
-        });
-        group(ui, "Process rules", |ui| {
-            ui.horizontal(|ui| {
-                let field = ui.add(
-                    TextEdit::singleline(&mut self.game)
-                        .hint_text("game.exe")
-                        .desired_width(210.0),
-                );
-                if ui.button("Add process").clicked()
-                    || (field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-                {
-                    let value = self.game.trim().to_string();
-                    if !value.is_empty() {
-                        self.command(Command::AddGame(value));
-                        self.game.clear();
-                    }
-                }
-                if ui.button("Browse…").clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Windows applications", &["exe"])
-                        .pick_file()
-                    && let Some(name) = path.file_name()
-                {
-                    self.command(Command::AddGame(name.to_string_lossy().into_owned()));
-                }
-            });
-            for name in self.snapshot.config.game_exes.clone() {
-                ui.horizontal(|ui| {
-                    ui.label(&name);
-                    if ui.small_button("Remove").clicked() {
-                        self.command(Command::RemoveGame(name));
-                    }
-                });
-            }
-        });
     }
 
     fn audio(&mut self, ui: &mut Ui) {
