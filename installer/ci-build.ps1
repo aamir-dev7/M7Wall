@@ -49,4 +49,37 @@ foreach ($name in 'painted_world', 'ink_on_paper') {
 $dist = Join-Path $root 'dist'
 $setup = Join-Path $dist 'M7Wallpaper-Setup.exe'
 $checksum = (Get-FileHash -LiteralPath $setup).Hash.ToLowerInvariant()
+
+$arguments = '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'
+$install = Start-Process -FilePath $setup -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
+if ($install.ExitCode -ne 0) { throw "M7Wallpaper installation failed: $($install.ExitCode)" }
+
+$app = Join-Path $env:LOCALAPPDATA 'Programs\M7Wallpaper'
+$stage = Join-Path $dist 'M7Wallpaper-Release'
+foreach ($file in Get-ChildItem -LiteralPath $stage -Recurse -File) {
+    $relative = $file.FullName.Substring($stage.Length + 1)
+    if ((Get-FileHash -LiteralPath (Join-Path $app $relative)).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+        throw "Installed file does not match: $relative"
+    }
+}
+
+$task = Get-ScheduledTask -TaskName 'M7Wallpaper'
+if ($task.State -eq 'Disabled' -or $task.Actions.Execute -ne (Join-Path $app 'm7wall-daemon.exe') -or
+    $task.Settings.DisallowStartIfOnBatteries -or $task.Settings.StopIfGoingOnBatteries -or
+    $task.Settings.ExecutionTimeLimit -ne 'PT0S' -or $task.Triggers[0].CimClass.CimClassName -ne 'MSFT_TaskLogonTrigger') {
+    throw 'Unexpected M7Wallpaper startup task'
+}
+Write-Host 'Installed file hashes and startup task verified.'
+
+$uninstaller = Join-Path $app 'unins000.exe'
+$uninstall = Start-Process -FilePath $uninstaller -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
+if ($uninstall.ExitCode -ne 0 -or (Get-ScheduledTask -TaskName 'M7Wallpaper' -ErrorAction SilentlyContinue) -or
+    (Test-Path -LiteralPath (Join-Path $app 'm7wall-daemon.exe'))) {
+    throw 'M7Wallpaper uninstall did not remove the app and startup task'
+}
+Write-Host 'Uninstall removed the application and startup task.'
+
+if ((Get-FileHash -LiteralPath $setup).Hash.ToLowerInvariant() -ne $checksum) {
+    throw 'Setup hash changed during verification'
+}
 "$checksum *M7Wallpaper-Setup.exe" | Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Encoding ascii
