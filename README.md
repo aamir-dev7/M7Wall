@@ -40,6 +40,10 @@ M7Wallpaper plays your own **videos and shaders** as desktop wallpapers. A tiny 
 
 Library cards show a **muted live preview on hover** — move away to stop it, click to apply. Three reactive HLSL examples ship in `shaders\examples` after install: `anime_multiverse` (night ocean, chakra orb, fire wisps), `nebula_drift` (parallax deep-space nebula) and `synthwave_grid` (retro sun + perspective grid).
 
+<div align="center">
+  <img src="assets/screenshots/studio.png" width="860" alt="M7Wallpaper Studio — library with live shader previews">
+</div>
+
 ## ⚡ Performance (measured on real hardware)
 
 Windows 11 · RTX 3050 · 1920×1080 · 4K/30 FPS source played through its cached 1080p proxy:
