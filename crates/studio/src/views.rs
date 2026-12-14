@@ -677,7 +677,9 @@ impl Studio {
             ui.horizontal(|ui| {
                 ui.label("Tint");
                 let response = ui.color_edit_button_srgb(&mut self.color);
-                if response.changed() {
+                // Commit once, when the picker is released or closed, instead of
+                // writing the configuration file on every frame of a drag.
+                if slider_commit(ui, &response) && self.color != self.snapshot.config.shader_color {
                     self.command(Command::SetShaderColor(self.color));
                 }
                 if ui.button("Reset tint").clicked() {

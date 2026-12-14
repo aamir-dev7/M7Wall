@@ -4,6 +4,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -24,10 +25,33 @@ impl Audio {
         let levels = Levels::default();
         let state = (stop.clone(), levels.clone());
         let thread = thread::spawn(move || {
-            if let Err(error) = capture(&state.0, &state.1.0)
-                && let Ok(mut detail) = state.1.1.lock()
-            {
-                *detail = Some(format!("WASAPI loopback: {error:#}"));
+            // Loopback capture ends when the default device changes or the
+            // audio stack resets; keep reconnecting so audio-reactive
+            // wallpapers recover without a daemon restart.
+            let mut backoff = Duration::from_millis(500);
+            while !state.0.load(Ordering::Acquire) {
+                let attempt = Instant::now();
+                match capture(&state.0, &state.1) {
+                    Ok(()) => break,
+                    Err(error) => {
+                        if state.0.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Ok(mut slot) = state.1.1.lock() {
+                            *slot = Some(format!("WASAPI loopback: {error:#}"));
+                        }
+                        // Poll the stop flag in short slices so shutdown
+                        // never waits longer than 100 ms.
+                        let remaining = backoff.saturating_sub(attempt.elapsed());
+                        let mut waited = Duration::ZERO;
+                        while waited < remaining && !state.0.load(Ordering::Acquire) {
+                            let step = remaining.min(Duration::from_millis(100));
+                            thread::sleep(step);
+                            waited += step;
+                        }
+                        backoff = (backoff * 2).min(Duration::from_secs(5));
+                    }
+                }
             }
         });
         Self {
@@ -57,7 +81,7 @@ impl Drop for Audio {
     }
 }
 
-fn capture(stop: &AtomicBool, levels: &Mutex<[f32; 4]>) -> Result<()> {
+fn capture(stop: &AtomicBool, levels: &Levels) -> Result<()> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -68,6 +92,7 @@ fn capture(stop: &AtomicBool, levels: &Mutex<[f32; 4]>) -> Result<()> {
         }
     }
     wasapi::initialize_mta().ok()?;
+    let _apartment = Apartment;
     let _apartment = Apartment;
     let enumerator = DeviceEnumerator::new()?;
     let device = enumerator.get_default_device(Direction::Render)?;
@@ -95,11 +120,15 @@ fn capture(stop: &AtomicBool, levels: &Mutex<[f32; 4]>) -> Result<()> {
         .collect();
     let mut written = 0;
     client.start_stream()?;
+    // The stream is live again; clear any stale failure report.
+    if let Ok(mut slot) = levels.1.lock() {
+        *slot = None;
+    }
     while !stop.load(Ordering::Acquire) {
         match events.wait_for_event(65) {
             Ok(()) => {}
             Err(WasapiError::EventTimeout) => {
-                if let Ok(mut value) = levels.lock() {
+                if let Ok(mut value) = levels.0.lock() {
                     *value = value.map(|x| x * 0.70);
                 }
                 continue;
@@ -136,7 +165,7 @@ fn capture(stop: &AtomicBool, levels: &Mutex<[f32; 4]>) -> Result<()> {
                     band(85, 511) * 22.0,
                     band(1, 511) * 8.0,
                 ];
-                if let Ok(mut current) = levels.lock() {
+                if let Ok(mut current) = levels.0.lock() {
                     *current =
                         std::array::from_fn(|i| (0.4 * current[i] + 0.6 * v[i]).clamp(0.0, 1.0));
                 }

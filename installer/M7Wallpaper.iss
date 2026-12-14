@@ -42,8 +42,9 @@ Source: "..\dist\M7Wallpaper-Release\tools\dxc\LICENSE.TXT"; DestDir: "{app}\too
 Source: "..\dist\M7Wallpaper-Release\tools\dxc\ThirdPartyNotices.txt"; DestDir: "{app}\tools\dxc"; Flags: ignoreversion
 Source: "..\dist\M7Wallpaper-Release\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\M7Wallpaper-Release\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\M7Wallpaper-Release\shaders\examples\painted_world.hlsl"; DestDir: "{app}\shaders\examples"; Flags: ignoreversion
-Source: "..\dist\M7Wallpaper-Release\shaders\examples\ink_on_paper.hlsl"; DestDir: "{app}\shaders\examples"; Flags: ignoreversion
+Source: "..\dist\M7Wallpaper-Release\shaders\examples\anime_multiverse.hlsl"; DestDir: "{app}\shaders\examples"; Flags: ignoreversion
+Source: "..\dist\M7Wallpaper-Release\shaders\examples\nebula_drift.hlsl"; DestDir: "{app}\shaders\examples"; Flags: ignoreversion
+Source: "..\dist\M7Wallpaper-Release\shaders\examples\synthwave_grid.hlsl"; DestDir: "{app}\shaders\examples"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\M7Wallpaper"; Filename: "{app}\m7wall-studio.exe"; WorkingDir: "{app}"

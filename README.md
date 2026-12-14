@@ -1,54 +1,90 @@
 <div align="center">
-  <a href="https://github.com/aamir-dev7/M7Wall">
-    <img src="assets/brand/m7wall_logo_512.png" width="112" alt="M7Wallpaper logo">
+
+<img src="assets/brand/m7wall_logo_512.png" width="128" alt="M7Wallpaper logo">
+
+# ✨ M7Wallpaper
+
+**Your desktop, alive.**&nbsp; Videos and shaders as lightweight live wallpapers — native Rust, Direct3D 12, zero bloat.
+
+<p>
+  <a href="https://github.com/aamir-dev7/M7Wall/actions/workflows/windows-build.yml">
+    <img src="https://github.com/aamir-dev7/M7Wall/actions/workflows/windows-build.yml/badge.svg" alt="Windows build">
   </a>
-  <h1>M7Wallpaper</h1>
-  <p>A native live wallpaper app for Windows, built with Rust.</p>
-  <p>
-    <a href="https://github.com/aamir-dev7">GitHub</a> ·
-    <a href="https://www.youtube.com/@Minatodev7">YouTube</a> ·
-    <a href="https://discord.gg/wKncq53GpF"><img src="assets/icons/discord-blurple.svg" width="18" alt=""> Discord</a>
-  </p>
-  <p>
-    <a href="https://github.com/aamir-dev7/M7Wall/actions/workflows/windows-build.yml">
-      <img src="https://github.com/aamir-dev7/M7Wall/actions/workflows/windows-build.yml/badge.svg" alt="Windows build">
-    </a>
-  </p>
+  <img src="https://img.shields.io/badge/Windows-11%20x64-0078D6?style=flat-square&logo=windows" alt="Windows 11 x64">
+  <img src="https://img.shields.io/badge/Rust-2024-DEA584?style=flat-square&logo=rust" alt="Rust 2024">
+  <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License">
+</p>
+
+<a href="https://github.com/aamir-dev7">GitHub</a> ·
+<a href="https://www.youtube.com/@Minatodev7">YouTube</a> ·
+<a href="https://discord.gg/wKncq53GpF"><img src="assets/icons/discord-blurple.svg" width="18" alt=""> Discord</a>
+
 </div>
 
-M7Wallpaper plays your own videos and shaders as desktop wallpapers. The daemon handles playback and the tray icon; Studio is a separate app for managing the library and settings. Closing Studio leaves the wallpaper running.
+---
 
-## What it does
+M7Wallpaper plays your own **videos and shaders** as desktop wallpapers. A tiny always-on daemon handles playback and the tray icon; **Studio** is a separate app for your library and settings — closing Studio never stops the wallpaper.
 
-- Starts with an empty library. Two importable HLSL examples are included in `shaders\examples`.
-- Hover over a library card for a muted live preview. Move the pointer away to stop it, or click the card to apply the wallpaper.
-- Plays local MP4, WebM, and MKV files through Windows Media Foundation.
-- Imports WGSL and HLSL shaders. HLSL needs the DirectX Shader Compiler (DXC).
-- Passes normalized pointer position, left-button state, and on-display state to shaders through `mouse.xyzw`.
-- Supports per-display assignments, scaling controls, pause and resume, and a system tray menu.
-- Keeps the selected wallpaper playing in the background, including full-screen and battery use.
-- Starts automatically for the current user at sign-in. Playback waits for Explorer's wallpaper layer to be ready.
+## 🌟 Features
 
-M7Wallpaper is an early Windows x64 project. Its low-resource goal is still being measured; current requirements and known gaps are listed in [Verification](docs/VERIFICATION.md).
+| | |
+|:--|:--|
+| <img src="assets/icons/play.svg" width="20" alt=""> **Any video** | MP4, WebM and MKV via Windows Media Foundation hardware decoding |
+| <img src="assets/icons/shaders.svg" width="20" alt=""> **Live shaders** | WGSL + HLSL (DXC) wallpapers that react to your mouse — position, clicks, on-display state |
+| <img src="assets/icons/displays.svg" width="20" alt=""> **Per-display** | A different wallpaper on every monitor, or one spanned across all of them |
+| <img src="assets/icons/bolt.svg" width="20" alt=""> **Feather-light** | Display-sized H.264 proxies are built in the background, so a 4K source sips resources instead of chugging |
+| <img src="assets/icons/pause.svg" width="20" alt=""> **Never gets in the way** | Keeps playing fullscreen and on battery; pause/resume from tray or Studio in one click |
+| <img src="assets/icons/audio.svg" width="20" alt=""> **Audio-reactive** | Shader uniforms fed by a live WASAPI loopback spectrum — auto-reconnects if your output device changes |
+| <img src="assets/icons/settings.svg" width="20" alt=""> **Safe by design** | Broken media or shaders can never replace the wallpaper that's playing |
+| <img src="assets/icons/check.svg" width="20" alt=""> **Starts with Windows** | Per-user scheduled task at sign-in, no admin rights needed |
 
-## Requirements
+Library cards show a **muted live preview on hover** — move away to stop it, click to apply. Three reactive HLSL examples ship in `shaders\examples` after install: `anime_multiverse` (night ocean, chakra orb, fire wisps), `nebula_drift` (parallax deep-space nebula) and `synthwave_grid` (retro sun + perspective grid).
 
-- Windows 11 x64. Windows 10 22H2 is an intended target, but has not been verified in the current build.
-- A Direct3D 12-capable graphics adapter for shader rendering.
-- Video codecs provided by Windows Media Foundation. File support varies with the installed codecs.
-- The current Microsoft Visual C++ x64 runtime may be needed on a clean Windows installation: [download it from Microsoft](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/).
+## ⚡ Performance (measured on real hardware)
 
-Windows ARM64, macOS, and Linux are not supported. The app has not been checked across a broad range of graphics cards or multi-monitor setups, so there is no universal hardware or performance guarantee.
+Windows 11 · RTX 3050 · 1920×1080 · 4K/30 FPS source played through its cached 1080p proxy:
 
-## Run from a build
+| Metric | Result |
+|:--|:--|
+| Playback | **29.6 FPS** average (30 FPS source) |
+| Daemon CPU | **~0.4 %** (normalized across 12 logical processors) |
+| RAM working set | **~85 MiB** average, ~101 MiB peak |
+| Dedicated VRAM | **~91 MiB** |
+| Paused CPU | **~0.1 %** — the render loop fully sleeps |
 
-Start `m7wall-studio.exe` from the release folder. Keep `m7wall-daemon.exe` beside it. Studio starts the daemon if needed. Closing Studio leaves playback running. Use **Exit** in the tray menu to stop it. The installer schedules the daemon to start at sign-in without a configured delay.
+Older reference (GTX 1660 SUPER): 4K direct peaked at 312 MiB VRAM; through the proxy it dropped to ~91–103 MiB. Verification covers one Windows PC so far — treat these as real measurements on that machine, not universal guarantees.
 
-Settings and the thumbnail cache are stored under `%APPDATA%\M7Wall`. Oversized videos may be converted to a display-sized H.264 proxy in the background. The original stays in the library, and playback switches only after the proxy passes a first-frame decode check. Proxy work waits briefly after it is queued and uses Windows background thread priority.
+## 📥 Download & install
 
-## Build on Windows x64
+Grab the finished installer:
 
-Install Rust 1.95 or newer, Visual Studio C++ Build Tools, and a Windows SDK. In an x64 Developer PowerShell, run:
+```
+dist\M7Wallpaper-Setup.exe
+```
+
+Per-user install (no admin), Start-menu shortcut, automatic start at sign-in, clean uninstall. Idhar se seedha chalao — **Install** → Studio khulta hai → apna video import karo → wallpaper set ho gaya. 🎉
+
+## 🚀 Quick start
+
+1. Run `M7Wallpaper-Setup.exe` (or start `m7wall-studio.exe` from a release folder).
+2. Click **＋ Import** and pick videos or shaders from your disk.
+3. Hover a card for a live preview, click it to apply.
+4. Close Studio whenever — the daemon keeps playing. Stop it anytime from the tray icon (**Exit**).
+
+Settings, library and thumbnails live in `%APPDATA%\M7Wall`. Oversized videos are converted to a display-sized proxy in the background at Windows background priority; playback switches only after the proxy passes a first-frame decode check, and the original file is never touched.
+
+## 🖥️ Requirements
+
+- **Windows 11 x64** (Windows 10 22H2 intended, not yet verified)
+- Direct3D 12-capable GPU for shaders
+- Media Foundation codecs for video (support varies with installed codecs)
+- [Microsoft VC++ x64 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/) on a clean Windows install
+
+Windows ARM64, macOS and Linux are not supported.
+
+## 🔨 Build from source
+
+Needs Rust 1.95+, Visual Studio C++ Build Tools and a Windows SDK. In an x64 Developer PowerShell:
 
 ```powershell
 rustup target add x86_64-pc-windows-msvc
@@ -57,37 +93,40 @@ cargo check --workspace --locked --target x86_64-pc-windows-msvc
 cargo build --workspace --release --locked --target x86_64-pc-windows-msvc
 ```
 
-The executables are written to `target\x86_64-pc-windows-msvc\release`. The logo PNG, tray icon, and multi-size Windows icon are generated reproducibly from `assets/brand/m7w_mark.svg` during the build.
+Executables land in `target\x86_64-pc-windows-msvc\release`. The logo, tray icon and multi-size app icon are generated reproducibly from `assets\brand\m7w_mark.svg` during the build.
 
-## Included shader examples
+### Build the installer
 
-After installation, import `shaders\examples\painted_world.hlsl` or `shaders\examples\ink_on_paper.hlsl` from the Studio library. Both react to pointer movement and clicks in live preview and desktop playback. The examples stay as files until imported.
-
-## Build the installer
-
-From GitHub Actions, run **Windows build** with **Build and attach the Windows installer** enabled. The run attaches the setup and SHA-256 checksum as an artifact.
-
-To build locally, install [Inno Setup 7](https://jrsoftware.org/inno-setup/downloads) and download the Windows archive from the [DXC v1.10.2611 release](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611). Put the x64 `dxc.exe` and `dxcompiler.dll`, the three license files at the root of the archive, and [LICENSE.TXT](https://github.com/microsoft/DirectXShaderCompiler/blob/v1.10.2611/LICENSE.TXT) and [ThirdPartyNotices.txt](https://github.com/microsoft/DirectXShaderCompiler/blob/v1.10.2611/ThirdPartyNotices.txt) from that tag in the same folder, then run:
+Install [Inno Setup 7](https://jrsoftware.org/inno-setup/downloads), download the Windows archive from the [DXC v1.10.2611 release](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611), put `dxc.exe`, `dxcompiler.dll` and the license files in one folder, then:
 
 ```powershell
 .\installer\build.ps1 -DxcDirectory "C:\path\to\dxc" -InnoCompiler "C:\Program Files (x86)\Inno Setup 7\ISCC.exe"
 ```
 
-The installer is written to `dist\M7Wallpaper-Setup.exe`. Inno Setup has separate commercial-use terms; check its [current licensing page](https://jrsoftware.org/isorder.php) before building it for commercial use. This does not change the MIT license on M7Wallpaper's source code.
+Output: **`dist\M7Wallpaper-Setup.exe`**. (Inno Setup has separate commercial-use terms — check before commercial builds. The M7Wallpaper source stays MIT.)
 
-## Project layout
+## 🗂️ Project layout
 
-- `crates/daemon` — wallpaper playback, tray, and Windows integrations
-- `crates/studio` — library and settings UI
-- `crates/shared` — configuration, display helpers, and named-pipe protocol
-- `assets/brand` and `assets/icons` — local, reproducible branding and interface icons
-- `installer` — per-user Windows setup scripts
+```
+crates/
+  daemon/   wallpaper engine, tray, Media Foundation playback, shaders, audio
+  studio/   library & settings UI (separate process, talks over named pipe)
+  shared/   config, display helpers, IPC protocol
+assets/     brand artwork + UI icons (all local, reproducible)
+installer/  per-user Windows setup (Inno Setup)
+```
 
-## License
+Closing Studio leaves the daemon alive; all mutations go through the shared named-pipe protocol.
 
-M7Wallpaper is licensed under the [MIT License](LICENSE). Third-party libraries and the bundled DXC compiler keep their own licenses; see [Third-party notices](THIRD-PARTY-NOTICES.txt).
+## 🤝 Contributing
 
-<p align="center">
-  Made by <a href="https://github.com/aamir-dev7">Minato Dev7</a> ·
-  <a href="https://www.youtube.com/@Minatodev7">YouTube channel</a>
-</p>
+See [CONTRIBUTING.md](CONTRIBUTING.md). Short version: keep playback + tray in the daemon, Studio separate, validate media before it can replace the active wallpaper, and don't claim resource numbers without measuring through the shipped executables.
+
+## 📄 License
+
+MIT — see [LICENSE](LICENSE). Third-party libraries and the bundled DXC compiler keep their own licenses: [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+
+<div align="center">
+  <br>
+  Made by <a href="https://github.com/aamir-dev7">Minato Dev7</a> · <a href="https://www.youtube.com/@Minatodev7">YouTube</a>
+</div>

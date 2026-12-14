@@ -8,7 +8,7 @@ mod telemetry;
 mod video;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, OpenOptions},
     io::{Cursor, Write},
     path::{Path, PathBuf},
@@ -104,19 +104,32 @@ fn run() -> Result<()> {
         .name("M7Wallpaper proxy".into())
         .spawn(move || {
             while let Ok(job) = proxy_rx.recv() {
-                thread::sleep(Duration::from_secs(10));
-                // SAFETY: This worker changes only its own scheduling priority.
-                let background = unsafe {
-                    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).is_ok()
-                };
-                let result = proxy::build(&job).map_err(|error| format!("{error:#}"));
-                if background {
-                    // SAFETY: Ends the background mode started above on this thread.
-                    let _ = unsafe {
-                        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END)
-                    };
+                // Debounce a burst of jobs once, then build the whole batch
+                // back to back instead of waiting again for every job.
+                let mut batch = vec![job];
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    match proxy_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    {
+                        Ok(job) => batch.push(job),
+                        Err(mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
                 }
-                proxy_endpoint.post(Request::ProxyReady(job, result));
+                for job in batch {
+                    // SAFETY: This worker changes only its own scheduling priority.
+                    let background = unsafe {
+                        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).is_ok()
+                    };
+                    let result = proxy::build(&job).map_err(|error| format!("{error:#}"));
+                    if background {
+                        // SAFETY: Ends the background mode started above on this thread.
+                        let _ = unsafe {
+                            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END)
+                        };
+                    }
+                    proxy_endpoint.post(Request::ProxyReady(job, result));
+                }
             }
         })?;
     let mut daemon = Daemon::new(config, hwnd, proxy_tx);
@@ -208,11 +221,12 @@ fn run() -> Result<()> {
 fn log_error(error: &str) {
     if let Ok(dir) = config_dir() {
         let _ = fs::create_dir_all(&dir);
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("m7wall.log"))
-        {
+        let path = dir.join("m7wall.log");
+        // Keep the log bounded so it can never grow without limit.
+        if fs::metadata(&path).is_ok_and(|meta| meta.len() > 1_000_000) {
+            let _ = fs::rename(&path, dir.join("m7wall.log.old"));
+        }
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
             let _ = writeln!(file, "{error}");
         }
     }
@@ -253,14 +267,26 @@ impl Endpoint {
 
 fn pipe_loop(listener: interprocess::local_socket::Listener, endpoint: Endpoint) {
     use interprocess::local_socket::prelude::*;
-    for stream in listener.incoming().flatten() {
+    for stream in listener.incoming() {
+        // A failed accept must never end IPC; keep serving the next client.
+        let Ok(stream) = stream else {
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        };
         let Ok(command) = read_message(&stream) else {
             continue;
         };
         let exit = matches!(command, Command::Exit);
         let (tx, rx) = mpsc::sync_channel(1);
         match command {
-            Command::Import(paths) => endpoint.post(Request::Import(import_files(paths), tx)),
+            Command::Import(paths) => {
+                // Importing scans media and decodes thumbnails; run it off the
+                // accept loop so other clients stay responsive.
+                let endpoint = endpoint.clone();
+                thread::spawn(move || {
+                    endpoint.post(Request::Import(import_files(paths), tx));
+                });
+            }
             command => endpoint.post(Request::Pipe(command, tx)),
         }
         if let Ok(reply) = rx.recv_timeout(Duration::from_secs(30)) {
@@ -370,7 +396,7 @@ struct Daemon {
     startup: bool,
     proxy_tx: mpsc::Sender<proxy::Job>,
     proxy_pending: HashSet<PathBuf>,
-    proxy_failed: HashSet<PathBuf>,
+    proxy_failed: HashMap<PathBuf, Instant>,
 }
 
 impl Daemon {
@@ -391,7 +417,7 @@ impl Daemon {
             startup: false,
             proxy_tx,
             proxy_pending: HashSet::new(),
-            proxy_failed: HashSet::new(),
+            proxy_failed: HashMap::new(),
         }
     }
 
@@ -463,12 +489,19 @@ impl Daemon {
     fn queue_proxy_jobs(&mut self, jobs: Vec<proxy::Job>) {
         for job in jobs {
             let cache = job.cache.clone();
-            if self.proxy_failed.contains(&cache) || !self.proxy_pending.insert(cache.clone()) {
+            if let Some(retry_at) = self.proxy_failed.get(&cache) {
+                if Instant::now() < *retry_at {
+                    continue;
+                }
+                self.proxy_failed.remove(&cache);
+            }
+            if !self.proxy_pending.insert(cache.clone()) {
                 continue;
             }
             if self.proxy_tx.send(job).is_err() {
                 self.proxy_pending.remove(&cache);
-                self.proxy_failed.insert(cache.clone());
+                let retry_at = Instant::now() + Duration::from_secs(600);
+                self.proxy_failed.insert(cache.clone(), retry_at);
                 log_error(&format!(
                     "Could not queue playback proxy {}.",
                     cache.display()
@@ -480,7 +513,9 @@ impl Daemon {
     fn proxy_finished(&mut self, job: proxy::Job, result: std::result::Result<(), String>) {
         self.proxy_pending.remove(&job.cache);
         if let Err(error) = result {
-            self.proxy_failed.insert(job.cache.clone());
+            // Retry the same proxy after a cooldown instead of giving up forever.
+            self.proxy_failed
+                .insert(job.cache.clone(), Instant::now() + Duration::from_secs(600));
             log_error(&format!(
                 "Playback proxy for {} failed; original video remains active: {error}",
                 job.source.display()
@@ -499,7 +534,8 @@ impl Daemon {
                 self.error = None;
             }
             Err(error) => {
-                self.proxy_failed.insert(job.cache.clone());
+                self.proxy_failed
+                    .insert(job.cache, Instant::now() + Duration::from_secs(600));
                 log_error(&format!(
                     "Verified playback proxy could not be opened; keeping the current wallpaper: {error:#}"
                 ));
@@ -1024,7 +1060,12 @@ impl Engine {
                 )
             };
             let video = match open(&playback_path) {
-                Err(_) if playback_path != source => open(source)?,
+                Err(_) if playback_path != source => {
+                    // The cached proxy is unreadable; remove it so it is rebuilt
+                    // from the source instead of stalling every retry.
+                    let _ = fs::remove_file(&playback_path);
+                    open(source)?
+                }
                 result => result?,
             };
             (LayerKind::Video(Box::new(video), item.fps), proxy_job)

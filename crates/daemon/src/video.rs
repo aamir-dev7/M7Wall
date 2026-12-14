@@ -360,6 +360,9 @@ fn rectangles(
             dst.right -= dst.left;
             dst.top = (target_h as f32 * (1.0 - ratio.min(1.0)) * 0.5).round() as i32;
             dst.bottom -= dst.top;
+            // Extreme aspect ratios must never produce an empty rectangle.
+            dst.right = dst.right.max(dst.left + 1);
+            dst.bottom = dst.bottom.max(dst.top + 1);
         }
         Scaling::Stretch => {}
     }

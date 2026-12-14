@@ -35,8 +35,9 @@ foreach ($name in @("dxc.exe", "dxcompiler.dll", "LICENCE-MIT.txt", "LICENSE-LLV
 foreach ($name in @("LICENSE", "THIRD-PARTY-NOTICES.txt")) {
     $files[$name] = (Resolve-Path -LiteralPath (Join-Path $root $name)).Path
 }
-$files["shaders\examples\painted_world.hlsl"] = (Resolve-Path -LiteralPath (Join-Path $root "assets\shaders\painted_world.hlsl")).Path
-$files["shaders\examples\ink_on_paper.hlsl"] = (Resolve-Path -LiteralPath (Join-Path $root "assets\shaders\ink_on_paper.hlsl")).Path
+$files["shaders\examples\anime_multiverse.hlsl"] = (Resolve-Path -LiteralPath (Join-Path $root "assets\shaders\anime_multiverse.hlsl")).Path
+$files["shaders\examples\nebula_drift.hlsl"] = (Resolve-Path -LiteralPath (Join-Path $root "assets\shaders\nebula_drift.hlsl")).Path
+$files["shaders\examples\synthwave_grid.hlsl"] = (Resolve-Path -LiteralPath (Join-Path $root "assets\shaders\synthwave_grid.hlsl")).Path
 
 # Keep local source paths out of Rust panic messages in shipped executables.
 $originalFlags = $env:CARGO_ENCODED_RUSTFLAGS

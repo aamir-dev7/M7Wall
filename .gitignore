@@ -1,6 +1,7 @@
 /target/
 /dist/
 /tools/dxc/
+*.spv
 /.vs/
 *.pdb
 *.ilk

@@ -674,6 +674,7 @@ fn connection(
 ) {
     let mut first = true;
     let mut poll_at = Instant::now();
+    let mut restart_at = Instant::now();
     loop {
         let command = match commands.recv_timeout(poll_at.saturating_duration_since(Instant::now()))
         {
@@ -686,7 +687,11 @@ fn connection(
         };
         let importing = matches!(command, Command::Import(_));
         let mut reply = send(&command);
-        if first && reply.is_err() {
+        // Restart the daemon whenever it is unreachable, not just once, so a
+        // crashed wallpaper engine comes back on its own. Cooldown prevents
+        // process-spawn spam while it is starting up.
+        if reply.is_err() && (first || restart_at.elapsed() >= Duration::from_secs(5)) {
+            restart_at = Instant::now();
             reply = start_daemon().and_then(|()| {
                 let until = Instant::now() + Duration::from_secs(8);
                 loop {

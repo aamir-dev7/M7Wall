@@ -223,12 +223,18 @@ impl Config {
     pub fn load() -> Result<Self> {
         let path = config_dir()?.join("config.json");
         let mut config = match File::open(&path) {
-            Ok(file) => {
-                serde_json::from_reader(file).with_context(|| format!("Read {}", path.display()))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error).with_context(|| format!("Open {}", path.display())),
-        }?;
+            Ok(file) => match serde_json::from_reader(file) {
+                Ok(config) => config,
+                Err(_) => {
+                    // A damaged settings file must never keep the daemon from
+                    // starting; back it up and continue with defaults.
+                    let _ = fs::copy(&path, path.with_extension("json.corrupt"));
+                    Self::default()
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(error) => return Err(error).with_context(|| format!("Open {}", path.display())),
+        };
         let changed = config.remove_starter_wallpapers();
         if changed {
             config.save()?;

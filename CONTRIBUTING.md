@@ -10,4 +10,4 @@ Before opening a pull request:
 4. Keep generated branding reproducible from `assets/brand/m7w_mark.svg`.
 5. Avoid resource-use claims unless they come from measured playback through the built executables.
 
-Build and formatting commands are in the [README](README.md). Record Windows version, GPU, display resolution, and sampling method when reporting runtime or performance results. Current coverage is in [Verification](docs/VERIFICATION.md).
+Build and formatting commands are in the [README](README.md). Record Windows version, GPU, display resolution, and sampling method when reporting runtime or performance results. Current measured numbers are in the README's Performance section.
