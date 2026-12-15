@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod governor;
 mod proxy;
 mod shader;
 mod shell;
@@ -29,8 +30,11 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
 };
 use windows::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, SetPriorityClass,
-    SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetPriorityClass,
+    SetProcessInformation, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+    THREAD_MODE_BACKGROUND_END,
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
@@ -92,6 +96,22 @@ fn run() -> Result<()> {
     // rendering always yield to whatever the user is actually doing.
     // SAFETY: Lowers this process's own scheduling priority.
     let _ = unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) };
+    // EcoQoS: tell Windows this is background work so it schedules the daemon
+    // on efficiency cores and keeps thermal headroom for the foreground.
+    let throttling = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    };
+    // SAFETY: Opts this process in to Windows' background QoS level.
+    let _ = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            &throttling as *const PROCESS_POWER_THROTTLING_STATE as *const core::ffi::c_void,
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
     let config = Config::load()?;
     // Re-write the logon task when it already exists so upgraded installs
     // pick up new task settings without reinstalling.
@@ -413,6 +433,7 @@ struct Daemon {
     engine: Option<Engine>,
     audio: Option<audio::Audio>,
     sampler: telemetry::Sampler,
+    governor: governor::Governor,
     error: Option<String>,
     status: &'static str,
     retry: Option<Instant>,
@@ -434,6 +455,7 @@ impl Daemon {
             engine: None,
             audio: None,
             sampler: telemetry::Sampler::new(),
+            governor: governor::Governor::new(),
             error: None,
             status: "Starting",
             retry: None,
@@ -471,7 +493,16 @@ impl Daemon {
             .engine
             .as_ref()
             .is_some_and(|e| !unsafe { IsWindow(Some(e.parent)) }.as_bool());
-        if layout_changed || parent_dead {
+        // Watchdog: re-attach when a wallpaper window ends up outside the
+        // desktop slot (Explorer restarts, sleep/resume, DPI changes).
+        let detached = self.engine.as_ref().is_some_and(|e| {
+            e.layers.iter().any(|l| {
+                // SAFETY: Read-only ancestor query on our own window.
+                let ancestor = unsafe { GetAncestor(l.window.0, GA_PARENT) };
+                ancestor.0.is_null() || ancestor != e.parent
+            })
+        });
+        if layout_changed || parent_dead || detached {
             self.engine.take();
         }
         if self.engine.is_none() && (changed || self.retry.is_none_or(|at| Instant::now() >= at)) {
@@ -589,6 +620,25 @@ impl Daemon {
         let Some(engine) = &mut self.engine else {
             return;
         };
+        // Hold the last frame while a fullscreen app owns the screen or the
+        // battery policy says so — media engines park, GPU work drops to zero.
+        let hold = self
+            .governor
+            .should_hold(self.config.pause_fullscreen, self.config.pause_battery);
+        if hold {
+            engine.hold_until(now + Duration::from_millis(500));
+            for layer in &mut engine.layers {
+                if let LayerKind::Video(video, _) = &mut layer.kind {
+                    video.set_paused(true);
+                }
+            }
+            return;
+        }
+        for layer in &mut engine.layers {
+            if let LayerKind::Video(video, _) = &mut layer.kind {
+                video.set_paused(false);
+            }
+        }
         if now < engine.next_frame() {
             return;
         }
@@ -596,7 +646,13 @@ impl Daemon {
             .audio
             .as_ref()
             .map_or([0.0; 4], |audio| audio.levels(self.config.audio_gain));
-        if let Err(error) = engine.draw(now, &self.config, audio) {
+        let started = Instant::now();
+        let draw_result = engine.draw(now, &self.config, audio, self.governor.scale());
+        // Feed the governor once per drawn second so it can react to load.
+        let frame_period = Duration::from_secs_f64(1.0 / 60.0);
+        let gpu = self.sampler.update().gpu;
+        self.governor.feed(gpu, started.elapsed(), frame_period);
+        if let Err(error) = draw_result {
             let detail = format!("{error:#}");
             log_error(&detail);
             self.error = Some(detail);
@@ -640,6 +696,10 @@ impl Daemon {
         let mut telemetry = self.sampler.update().clone();
         telemetry.status = if !self.config.has_selection(&self.display_list) {
             "No wallpaper selected"
+        } else if self.governor.fullscreen {
+            "Paused for fullscreen app"
+        } else if self.governor.battery {
+            "Paused on battery"
         } else if self.error.is_some() && self.engine.is_none() {
             "Playback unavailable"
         } else {
@@ -785,6 +845,14 @@ impl Daemon {
             }
             Command::SetShaderColor(value) => {
                 config.shader_color = value;
+                None
+            }
+            Command::SetFullscreenPause(value) => {
+                config.pause_fullscreen = value;
+                None
+            }
+            Command::SetBatteryPause(value) => {
+                config.pause_battery = value;
                 None
             }
             Command::SetStartup(value) => {
@@ -1001,11 +1069,14 @@ struct Engine {
     parent: HWND,
     layers: Vec<Layer>,
     proxy_jobs: Vec<proxy::Job>,
+    /// Weak-GPU profile: lower proxy ceiling and a 30 FPS cap.
+    lite: bool,
 }
 
 impl Engine {
     fn new(config: &Config, displays: &[Display], host: HWND) -> Result<Self> {
-        let parent = shell::desktop_parent()?;
+        let slot = shell::desktop_slot()?;
+        let lite = video::dedicated_vram_mb().is_some_and(|mb| mb < 2048);
         let mut layers = Vec::new();
         let mut proxy_jobs = Vec::new();
         if config.scaling == Scaling::Span {
@@ -1013,7 +1084,7 @@ impl Engine {
             let item = config
                 .wallpaper(&config.current)
                 .context("No wallpaper selected")?;
-            let (layer, job) = Self::layer(host, bounds, config, item, true)?;
+            let (layer, job) = Self::layer(host, bounds, config, item, true, lite)?;
             layers.push(layer);
             proxy_jobs.extend(job);
         } else {
@@ -1021,7 +1092,8 @@ impl Engine {
             for display in displays {
                 if let Some(item) = config.wallpaper(config.assigned(&display.id)) {
                     let audio = item.kind.video() && !sound;
-                    let (layer, job) = Self::layer(host, display.into(), config, item, audio)?;
+                    let (layer, job) =
+                        Self::layer(host, display.into(), config, item, audio, lite)?;
                     layers.push(layer);
                     proxy_jobs.extend(job);
                     sound |= audio;
@@ -1032,16 +1104,17 @@ impl Engine {
             bail!("No wallpaper or display is available");
         }
         for layer in &layers {
-            shell::attach(&layer.window, parent, layer.bounds)?;
+            shell::attach(&layer.window, slot, layer.bounds)?;
         }
         for layer in &layers {
             // SAFETY: All layers are ready and own their child windows.
             let _ = unsafe { ShowWindow(layer.window.0, SW_SHOWNOACTIVATE) };
         }
         Ok(Self {
-            parent,
+            parent: slot.hwnd(),
             layers,
             proxy_jobs,
+            lite,
         })
     }
 
@@ -1051,6 +1124,7 @@ impl Engine {
         config: &Config,
         item: &Wallpaper,
         audio: bool,
+        lite: bool,
     ) -> Result<(Layer, Option<proxy::Job>)> {
         let window = shell::wallpaper_window(host, bounds)?;
         let (kind, proxy_job) = if item.kind.shader() {
@@ -1062,13 +1136,19 @@ impl Engine {
             )
         } else {
             let source = item.path.as_deref().context("Video has no file path")?;
+            // Weak GPUs get a lower proxy ceiling so decode stays cheap.
+            let (plan_w, plan_h) = if lite {
+                proxy::fit_bounds(bounds.width, bounds.height, 1280, 720)
+            } else {
+                (bounds.width, bounds.height)
+            };
             let plan = proxy::plan(
                 &item.id,
                 source,
                 item.width,
                 item.height,
-                bounds.width,
-                bounds.height,
+                plan_w,
+                plan_h,
                 item.fps,
             );
             let (playback_path, proxy_job) = plan.map_or_else(
@@ -1120,7 +1200,15 @@ impl Engine {
             .unwrap_or_else(Instant::now)
     }
 
-    fn draw(&mut self, now: Instant, config: &Config, audio: [f32; 4]) -> Result<()> {
+    /// Push the next due frame out while the wallpaper is held, so the
+    /// message loop sleeps instead of spinning.
+    fn hold_until(&mut self, at: Instant) {
+        for layer in &mut self.layers {
+            layer.next_frame = at.max(layer.next_frame);
+        }
+    }
+
+    fn draw(&mut self, now: Instant, config: &Config, audio: [f32; 4], scale: f32) -> Result<()> {
         for layer in &mut self.layers {
             if now < layer.next_frame {
                 continue;
@@ -1132,7 +1220,9 @@ impl Engine {
                     LayerKind::Shader(_) => 30.0,
                     LayerKind::Video(_, fps) => f64::from(fps.unwrap_or(30.0).clamp(1.0, 240.0)),
                 },
-            };
+            }
+            .min(if self.lite { 30.0 } else { f64::INFINITY })
+                * f64::from(scale.max(1.0 / 6.0));
             // Check between source frames when the frame cap allows their full rate.
             let poll_hz = match layer.kind {
                 LayerKind::Video(_, Some(source)) if f64::from(source) <= fps + 0.01 => {

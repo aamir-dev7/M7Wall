@@ -213,6 +213,7 @@ pub struct DesktopVideo {
     sound: (bool, u8),
     scaling: Option<Scaling>,
     audio_output: bool,
+    paused: bool,
 }
 
 impl DesktopVideo {
@@ -263,6 +264,7 @@ impl DesktopVideo {
             sound,
             scaling: None,
             audio_output: false,
+            paused: false,
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -278,7 +280,26 @@ impl DesktopVideo {
         }
     }
 
+    /// Pause or resume the underlying media engine (frees decode/GPU work).
+    pub fn set_paused(&mut self, paused: bool) {
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        // SAFETY: The engine is live on this thread.
+        unsafe {
+            if paused {
+                let _ = self.source.engine.Pause();
+            } else {
+                let _ = self.source.engine.Play();
+            }
+        }
+    }
+
     pub fn draw(&mut self, config: &Config) -> Result<()> {
+        if self.paused {
+            return Ok(());
+        }
         let sound = (config.muted || !self.audio_output, config.volume);
         if self.sound != sound {
             // SAFETY: The engine is live on this thread.
@@ -324,6 +345,18 @@ impl DesktopVideo {
         self.last_timestamp = Some(timestamp);
         self.scaling = Some(config.scaling);
         Ok(())
+    }
+}
+
+/// Dedicated GPU memory of the first adapter, in MiB. Used to pick a
+/// playback quality profile that matches the machine.
+pub(crate) fn dedicated_vram_mb() -> Option<u64> {
+    // SAFETY: DXGI adapter query only; no resources are created.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let adapter = factory.EnumAdapters(0).ok()?;
+        let desc = adapter.GetDesc().ok()?;
+        (desc.DedicatedVideoMemory > 0).then_some(desc.DedicatedVideoMemory as u64 / 1048576)
     }
 }
 

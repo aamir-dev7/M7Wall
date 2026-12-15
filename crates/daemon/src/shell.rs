@@ -145,7 +145,27 @@ pub fn span(displays: &[Display]) -> Option<Bounds> {
     })
 }
 
-pub fn desktop_parent() -> Result<HWND> {
+/// Where the wallpaper surface is parented inside the desktop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DesktopSlot {
+    /// Classic Explorer layout (Windows 10, Windows 11 up to 23H2):
+    /// a top-level WorkerW behind the desktop icons.
+    WorkerW(HWND),
+    /// Raised desktop layout (Windows 11 24H2+, build 26200+):
+    /// Progman hosts the icon layer, so the wallpaper becomes a Progman
+    /// child slotted directly below SHELLDLL_DefView.
+    Raised(HWND),
+}
+
+impl DesktopSlot {
+    pub fn hwnd(self) -> HWND {
+        match self {
+            Self::WorkerW(hwnd) | Self::Raised(hwnd) => hwnd,
+        }
+    }
+}
+
+pub fn desktop_slot() -> Result<DesktopSlot> {
     unsafe extern "system" fn scan(window: HWND, param: LPARAM) -> BOOL {
         // SAFETY: EnumWindows calls back before result storage is dropped.
         unsafe {
@@ -163,17 +183,22 @@ pub fn desktop_parent() -> Result<HWND> {
         let progman =
             FindWindowW(w!("Progman"), None).context("Windows Explorer desktop is unavailable")?;
         if let Ok(worker) = FindWindowExW(Some(progman), None, w!("WorkerW"), None) {
-            return Ok(worker);
+            return Ok(DesktopSlot::WorkerW(worker));
         }
         let mut found = HWND(null_mut());
         let _ = EnumWindows(Some(scan), LPARAM(&mut found as *mut HWND as isize));
         if !found.0.is_null() {
-            return Ok(found);
+            return Ok(DesktopSlot::WorkerW(found));
         }
-        if found.0.is_null() {
-            bail!("Explorer has no compatible WorkerW wallpaper layer");
+        // Raised desktop (Windows 11 24H2+): Progman carries the
+        // redirection-free style and hosts the icon layer as a direct child.
+        let style = GetWindowLongPtrW(progman, GWL_EXSTYLE);
+        if style & WS_EX_NOREDIRECTIONBITMAP.0 as isize != 0
+            && FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None).is_ok()
+        {
+            return Ok(DesktopSlot::Raised(progman));
         }
-        Ok(found)
+        bail!("Explorer has no compatible wallpaper layer")
     }
 }
 
@@ -192,7 +217,7 @@ pub fn wallpaper_window(host: HWND, bounds: Bounds) -> Result<Window> {
     unsafe {
         let module = GetModuleHandleW(None)?;
         let hwnd = CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
+            WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
             SURFACE_CLASS,
             w!("M7Wall wallpaper"),
             WS_CHILD | WS_DISABLED,
@@ -209,23 +234,45 @@ pub fn wallpaper_window(host: HWND, bounds: Bounds) -> Result<Window> {
     }
 }
 
-pub fn attach(window: &Window, parent: HWND, bounds: Bounds) -> Result<()> {
+pub fn attach(window: &Window, slot: DesktopSlot, bounds: Bounds) -> Result<()> {
     // SAFETY: The caller owns the child, and it stays hidden until ready.
     unsafe {
+        let parent = slot.hwnd();
         let mut origin = POINT::default();
         if !ClientToScreen(parent, &mut origin).as_bool() {
             bail!("Explorer wallpaper layer disappeared");
         }
         SetParent(window.0, Some(parent)).context("Attach wallpaper to Explorer")?;
-        SetWindowPos(
-            window.0,
-            None,
-            bounds.x - origin.x,
-            bounds.y - origin.y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-        )?;
+        let x = bounds.x - origin.x;
+        let y = bounds.y - origin.y;
+        match slot {
+            DesktopSlot::WorkerW(_) => {
+                SetWindowPos(
+                    window.0,
+                    None,
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                )?;
+            }
+            DesktopSlot::Raised(_) => {
+                // Slot directly below the icon layer so the wallpaper sits
+                // behind SHELLDLL_DefView without covering the icons.
+                let icons = FindWindowExW(Some(parent), None, w!("SHELLDLL_DefView"), None)
+                    .context("Desktop icon layer is unavailable")?;
+                SetWindowPos(
+                    window.0,
+                    Some(icons),
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                )?;
+            }
+        }
     }
     Ok(())
 }

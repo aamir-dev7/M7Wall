@@ -167,6 +167,10 @@ pub struct Config {
     pub shader_speed: f32,
     pub shader_color: [u8; 3],
     pub hotkey: bool,
+    /// Hold the wallpaper while a fullscreen app is in the foreground.
+    pub pause_fullscreen: bool,
+    /// Hold the wallpaper while the device runs on battery.
+    pub pause_battery: bool,
 }
 
 impl Default for Config {
@@ -185,6 +189,8 @@ impl Default for Config {
             shader_speed: 1.0,
             shader_color: [255; 3],
             hotkey: true,
+            pause_fullscreen: true,
+            pause_battery: false,
         }
     }
 }
@@ -322,6 +328,8 @@ pub enum Command {
     SetShaderColor([u8; 3]),
     SetStartup(bool),
     SetHotkey(bool),
+    SetFullscreenPause(bool),
+    SetBatteryPause(bool),
     ClearAssignment(String),
     Exit,
 }

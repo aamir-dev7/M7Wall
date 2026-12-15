@@ -30,6 +30,16 @@ pub(crate) struct Plan {
     pub job: Option<Job>,
 }
 
+pub(crate) fn fit_bounds(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let scale = (max_w as f64 / width.max(1) as f64)
+        .min(max_h as f64 / height.max(1) as f64)
+        .min(1.0);
+    (
+        ((width as f64 * scale).floor() as u32) & !1,
+        ((height as f64 * scale).floor() as u32) & !1,
+    )
+}
+
 pub(crate) fn plan(
     wallpaper_id: &str,
     source: &Path,

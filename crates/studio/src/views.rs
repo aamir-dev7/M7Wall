@@ -664,6 +664,20 @@ impl Studio {
                 self.external_error(error.to_string());
             }
         });
+        group(ui, "Automatic pausing", |ui| {
+            let fullscreen = self.snapshot.config.pause_fullscreen;
+            if setting(ui, "Pause for fullscreen apps", fullscreen) {
+                self.command(Command::SetFullscreenPause(!fullscreen));
+            }
+            ui.label(
+                RichText::new("Hold playback while a game or video owns the whole screen.")
+                    .color(MUTED),
+            );
+            let battery = self.snapshot.config.pause_battery;
+            if setting(ui, "Pause on battery", battery) {
+                self.command(Command::SetBatteryPause(!battery));
+            }
+        });
         group(ui, "Shader playback", |ui| {
             let speed = ui.add(
                 Slider::new(&mut self.speed, 0.1..=3.0)
