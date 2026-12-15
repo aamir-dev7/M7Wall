@@ -88,3 +88,9 @@ jobs:
             - Three shader examples: anime_multiverse, nebula_drift, synthwave_grid
 
             Requires Windows 11 x64. First download may trigger an antivirus notice while the installer builds reputation — report a false positive at avast.com/false-positive.php if blocked.
+        run: |
+          printf '%s\n' "$NOTES" > release-notes.md
+          gh release create "${{ github.ref_name }}" \
+            artifact/M7Wallpaper-Setup.exe artifact/SHA256SUMS.txt \
+            --title "M7Wallpaper ${{ github.ref_name }}" \
+            --notes-file release-notes.md
