@@ -29,7 +29,8 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
 };
 use windows::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
+    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread, SetPriorityClass,
+    SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
@@ -87,7 +88,18 @@ fn run() -> Result<()> {
     let _media = video::MediaRuntime::start()
         .map_err(|error| log_error(&format!("Video startup: {error:#}")))
         .ok();
+    // Run the whole daemon below normal priority so wallpaper decode and
+    // rendering always yield to whatever the user is actually doing.
+    // SAFETY: Lowers this process's own scheduling priority.
+    let _ = unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) };
     let config = Config::load()?;
+    // Re-write the logon task when it already exists so upgraded installs
+    // pick up new task settings without reinstalling.
+    if startup_enabled()
+        && let Err(error) = set_startup(Some(std::env::current_exe()?.as_path()))
+    {
+        log_error(&format!("Could not refresh the logon task: {error:#}"));
+    }
     let events = shell::Events::new()?;
     let hwnd = events.window.0;
     let (tx, rx) = mpsc::channel();
@@ -139,15 +151,20 @@ fn run() -> Result<()> {
     let mut running = true;
     let mut tray_paused = false;
     let mut tray_has_wallpapers = !daemon.config.library.is_empty();
+    // Logon storms Explorer with setting/display changes; coalesce the burst
+    // into a single engine refresh instead of rebuilding over and over.
+    let mut refresh_at: Option<Instant> = None;
     while running {
         let mut message = MSG::default();
-        let mut refresh = false;
         // SAFETY: This process owns the message queue and its windows.
         unsafe {
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
                 match message.message {
                     WM_QUIT => running = false,
-                    shell::REFRESH => refresh = true,
+                    shell::REFRESH => {
+                        refresh_at
+                            .get_or_insert_with(|| Instant::now() + Duration::from_millis(800));
+                    }
                     WM_HOTKEY if message.wParam.0 == HOTKEY as usize => {
                         let _ = daemon.run_command(Command::Next);
                     }
@@ -158,7 +175,10 @@ fn run() -> Result<()> {
                 }
             }
         }
-        if refresh {
+        if let Some(at) = refresh_at
+            && Instant::now() >= at
+        {
+            refresh_at = None;
             daemon.refresh();
         }
         for request in rx.try_iter() {
@@ -205,9 +225,16 @@ fn run() -> Result<()> {
                 .set_text(if tray_paused { "Resume" } else { "Pause" });
         }
         if running {
+            let mut timeout = daemon.wait();
+            if let Some(at) = refresh_at {
+                let until_refresh =
+                    u32::try_from(at.saturating_duration_since(Instant::now()).as_millis())
+                        .unwrap_or(u32::MAX);
+                timeout = timeout.min(until_refresh);
+            }
             // SAFETY: No handles are passed; the call wakes on input or timeout.
             unsafe {
-                MsgWaitForMultipleObjectsEx(None, daemon.wait(), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                MsgWaitForMultipleObjectsEx(None, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
         }
     }

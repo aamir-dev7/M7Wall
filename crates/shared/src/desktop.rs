@@ -122,7 +122,7 @@ pub fn set_startup(exe: Option<&Path>) -> anyhow::Result<()> {
         let xml = format!(
             r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <Triggers><LogonTrigger><UserId>{sid}</UserId></LogonTrigger></Triggers>
+  <Triggers><LogonTrigger><UserId>{sid}</UserId><Delay>PT20S</Delay></LogonTrigger></Triggers>
   <Principals><Principal id="User"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
