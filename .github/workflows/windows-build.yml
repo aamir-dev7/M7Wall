@@ -90,7 +90,9 @@ jobs:
             Requires Windows 11 x64. First download may trigger an antivirus notice while the installer builds reputation — report a false positive at avast.com/false-positive.php if blocked.
         run: |
           printf '%s\n' "$NOTES" > release-notes.md
-          gh release create "${{ github.ref_name }}" \
-            artifact/M7Wallpaper-Setup.exe artifact/SHA256SUMS.txt \
-            --title "M7Wallpaper ${{ github.ref_name }}" \
-            --notes-file release-notes.md
+          gh release view "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+            gh release create "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" \
+              --title "M7Wallpaper ${{ github.ref_name }}" --notes-file release-notes.md
+          gh release upload "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" --clobber \
+            artifact/M7Wallpaper-Setup.exe artifact/SHA256SUMS.txt
+          gh release edit "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" --draft=false
