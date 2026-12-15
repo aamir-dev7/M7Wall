@@ -3,6 +3,7 @@ name: Windows build
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -38,15 +39,15 @@ jobs:
         run: cargo test -p m7wall-shared --locked --target x86_64-pc-windows-msvc
 
       - name: Build release executables
-        if: github.event_name != 'workflow_dispatch' || !inputs.build_setup
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v'))
         run: cargo build --workspace --release --locked --target x86_64-pc-windows-msvc
 
       - name: Build and check installer
-        if: github.event_name == 'workflow_dispatch' && inputs.build_setup
+        if: (github.event_name == 'workflow_dispatch' && inputs.build_setup) || startsWith(github.ref, 'refs/tags/v')
         run: ./installer/ci-build.ps1
 
       - name: Attach installer and checksum
-        if: github.event_name == 'workflow_dispatch' && inputs.build_setup
+        if: (github.event_name == 'workflow_dispatch' && inputs.build_setup) || startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
         with:
           name: M7Wallpaper-win-x64
@@ -54,3 +55,36 @@ jobs:
             dist/M7Wallpaper-Setup.exe
             dist/SHA256SUMS.txt
           if-no-files-found: error
+
+  release:
+    needs: windows-x64
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: M7Wallpaper-win-x64
+          path: artifact
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: |-
+            ## M7Wallpaper ${{ github.ref_name }}
+
+            Native Rust live wallpapers for Windows 11 x64 — your videos and shaders, feather-light.
+
+            ### Install
+            Download `M7Wallpaper-Setup.exe`, run it (per-user, no admin), and set your first wallpaper from Studio → Library.
+            Verify checksum: `Get-FileHash M7Wallpaper-Setup.exe` should match `SHA256SUMS.txt`.
+
+            ### Highlights
+            - Adaptive frame governor: steps playback 30 → 15 → 5 FPS under GPU pressure, back up when idle
+            - Auto-pause for fullscreen apps and optional battery pause
+            - Windows 11 24H2+ raised-desktop support with automatic re-attach
+            - EcoQoS scheduling and display-sized video proxies (4K source ≈ 0.4% CPU measured)
+            - Three shader examples: anime_multiverse, nebula_drift, synthwave_grid
+
+            Requires Windows 11 x64. First download may trigger an antivirus notice while the installer builds reputation — report a false positive at avast.com/false-positive.php if blocked.
