@@ -8,7 +8,9 @@ mod views;
 use std::{
     collections::HashMap,
     fs,
-    process::{Command as Process, Stdio},
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::{Child, Command as Process, Stdio},
     sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
@@ -17,7 +19,10 @@ use std::{
 use eframe::egui::{
     self, Align2, Color32, Context, Image, Rect, Ui, Vec2, ViewportCommand, pos2, vec2,
 };
-use m7wall_shared::{Command, Config, Reply, Snapshot, Wallpaper, config_dir, dpi_awareness, send};
+use m7wall_shared::{
+    Command, Config, Reply, Snapshot, Wallpaper, config_dir, dpi_awareness, send,
+    validate_thumbnail_path,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND},
@@ -69,6 +74,24 @@ fn launch() -> eframe::Result {
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) =
+        options.wgpu_options.wgpu_setup
+    {
+        create_new.power_preference = wgpu::PowerPreference::LowPower;
+        let base_descriptor = create_new.device_descriptor.clone();
+        create_new.device_descriptor = Arc::new(move |adapter| {
+            let mut desc = base_descriptor(adapter);
+            if adapter
+                .features()
+                .contains(wgpu::Features::PASSTHROUGH_SHADERS)
+            {
+                desc.required_features |= wgpu::Features::PASSTHROUGH_SHADERS;
+                // SAFETY: Passthrough shaders only run validated local HLSL via D3DCompile.
+                desc.experimental_features = unsafe { wgpu::ExperimentalFeatures::enabled() };
+            }
+            desc
+        });
+    }
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!(
         "../../../assets/brand/m7wall_logo_512.png"
     )) {
@@ -194,6 +217,7 @@ struct Studio {
     target: String,
     snapshot: Snapshot,
     connected: bool,
+    connection_error: Option<String>,
     importing: bool,
     notice: Option<(String, bool, Instant)>,
     dialog: Option<Dialog>,
@@ -229,6 +253,7 @@ impl Studio {
                 ..Default::default()
             },
             connected: false,
+            connection_error: None,
             importing: false,
             notice: None,
             dialog: None,
@@ -330,6 +355,7 @@ impl Studio {
                         self.color = config.shader_color;
                     }
                     self.connected = true;
+                    self.connection_error = None;
                     self.snapshot = reply.snapshot;
                     if let Some(error) = reply.error {
                         self.notice = Some((error, true, Instant::now()));
@@ -338,13 +364,11 @@ impl Studio {
                     }
                 }
                 Err(error) => {
+                    let message = format!("Daemon connection lost. {error}");
                     if self.connected || import {
-                        self.notice = Some((
-                            format!("Daemon connection lost. {error}"),
-                            true,
-                            Instant::now(),
-                        ));
+                        self.notice = Some((message.clone(), true, Instant::now()));
                     }
+                    self.connection_error = Some(message);
                     self.connected = false;
                 }
             }
@@ -356,7 +380,9 @@ impl Studio {
             .rect_filled(r, radius, Color32::from_rgb(28, 22, 47));
         let bytes = self.previews.entry(item.id.clone()).or_insert_with(|| {
             item.thumbnail
-                .as_ref()
+                .as_deref()
+                .and_then(validate_thumbnail_path)
+                .filter(|path| fs::metadata(path).is_ok_and(|meta| meta.len() <= 10 * 1024 * 1024))
                 .and_then(|path| fs::read(path).ok())
                 .map(Arc::<[u8]>::from)
                 .unwrap_or_default()
@@ -680,7 +706,7 @@ fn connection(
         {
             Ok(command) => command,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                poll_at = Instant::now() + Duration::from_secs(1);
+                poll_at = Instant::now() + Duration::from_secs(2);
                 Command::Status
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -692,13 +718,28 @@ fn connection(
         // process-spawn spam while it is starting up.
         if reply.is_err() && (first || restart_at.elapsed() >= Duration::from_secs(5)) {
             restart_at = Instant::now();
-            reply = start_daemon().and_then(|()| {
+            reply = start_daemon().and_then(|mut child| {
                 let until = Instant::now() + Duration::from_secs(8);
                 loop {
                     match send(&Command::Status) {
-                        Ok(reply) => break Ok(reply),
-                        Err(error) if Instant::now() >= until => break Err(error),
-                        Err(_) => thread::sleep(Duration::from_millis(150)),
+                        Ok(status) => {
+                            if matches!(command, Command::Status) {
+                                break Ok(status);
+                            }
+                            break send(&command);
+                        }
+                        Err(_) => {
+                            if let Ok(Some(exit)) = child.try_wait() {
+                                let detail = last_daemon_log()
+                                    .map(|line| format!(": {line}"))
+                                    .unwrap_or_default();
+                                anyhow::bail!("Wallpaper daemon exited ({exit}){detail}");
+                            }
+                            if Instant::now() >= until {
+                                anyhow::bail!("Timed out waiting for the wallpaper daemon.");
+                            }
+                            thread::sleep(Duration::from_millis(150));
+                        }
                     }
                 }
             });
@@ -711,11 +752,23 @@ fn connection(
     }
 }
 
-fn start_daemon() -> anyhow::Result<()> {
-    Process::new(std::env::current_exe()?.with_file_name("m7wall-daemon.exe"))
+fn start_daemon() -> anyhow::Result<Child> {
+    let exe = std::env::current_exe()?.with_file_name("m7wall-daemon.exe");
+    let child = Process::new(exe)
+        .creation_flags(0x08000000)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    Ok(())
+    Ok(child)
+}
+
+fn last_daemon_log() -> Option<String> {
+    let path: PathBuf = config_dir().ok()?.join("m7wall.log");
+    let contents = fs::read_to_string(path).ok()?;
+    contents
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| line.trim().to_owned())
 }

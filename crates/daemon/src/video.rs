@@ -28,6 +28,10 @@ use windows::{
     core::{BSTR, Interface, PCWSTR, PWSTR, implement},
 };
 
+use crate::governor;
+
+const OCCLUSION_POLL_INTERVAL: Duration = Duration::from_millis(300);
+
 pub struct MediaRuntime;
 
 impl MediaRuntime {
@@ -92,6 +96,9 @@ impl Source {
             .context("Create Media Foundation Direct3D 11 device")?;
             let device = device.context("Missing Direct3D device")?;
             let context = context.context("Missing Direct3D context")?;
+            if let Ok(dxgi1) = device.cast::<IDXGIDevice1>() {
+                let _ = dxgi1.SetMaximumFrameLatency(1);
+            }
             let lock: ID3D11Multithread = device.cast()?;
             let _ = lock.SetMultithreadProtected(true);
             let (mut token, mut manager) = (0, None);
@@ -204,16 +211,41 @@ impl Drop for Source {
     }
 }
 
+fn swapchain_dimensions(target_w: u32, target_h: u32, vid_w: u32, vid_h: u32) -> (u32, u32) {
+    let tw = target_w.max(2);
+    let th = target_h.max(2);
+    let mut scale = (f64::from(vid_w) / f64::from(tw))
+        .max(f64::from(vid_h) / f64::from(th))
+        .min(1.0);
+    let mut sw = ((f64::from(tw) * scale).round() as u32).clamp(2, tw);
+    let mut sh = ((f64::from(th) * scale).round() as u32).clamp(2, th);
+    if dedicated_vram_mb().is_some_and(|mb| mb < 2048) {
+        let pixels = u64::from(sw) * u64::from(sh);
+        const LITE_MAX_PIXELS: u64 = 1920 * 1080;
+        if pixels > LITE_MAX_PIXELS {
+            scale *= (LITE_MAX_PIXELS as f64 / pixels as f64).sqrt();
+            sw = ((f64::from(tw) * scale).round() as u32).clamp(2, tw);
+            sh = ((f64::from(th) * scale).round() as u32).clamp(2, th);
+        }
+    }
+    ((sw & !1).max(2), (sh & !1).max(2))
+}
+
 pub struct DesktopVideo {
+    hwnd: HWND,
     source: Source,
     swapchain: IDXGISwapChain1,
     target_width: u32,
     target_height: u32,
+    video_size: (u32, u32),
     last_timestamp: Option<i64>,
     sound: (bool, u8),
     scaling: Option<Scaling>,
     audio_output: bool,
     paused: bool,
+    occluded_paused: bool,
+    occlusion_check: (Instant, bool),
+    rtvs: [Option<(usize, ID3D11RenderTargetView)>; 2],
 }
 
 impl DesktopVideo {
@@ -229,6 +261,18 @@ impl DesktopVideo {
         let sound = (true, config.volume);
         item.path.as_deref().context("Video has no file path")?;
         let source = Source::new(playback_path, sound.0, sound.1, true)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let first_ts = loop {
+            if let Some(ts) = source.tick()? {
+                break ts;
+            }
+            if Instant::now() >= deadline {
+                bail!("Timed out waiting for the first video frame.");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let video_size = source.dimensions()?;
+        let (sc_w, sc_h) = swapchain_dimensions(width, height, video_size.0, video_size.1);
         // SAFETY: The device and window outlive the swapchain.
         let swapchain = unsafe {
             let dxgi: IDXGIDevice = source.device.cast()?;
@@ -237,8 +281,8 @@ impl DesktopVideo {
                 &source.device,
                 hwnd,
                 &DXGI_SWAP_CHAIN_DESC1 {
-                    Width: width,
-                    Height: height,
+                    Width: sc_w,
+                    Height: sc_h,
                     Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     SampleDesc: DXGI_SAMPLE_DESC {
                         Count: 1,
@@ -247,7 +291,7 @@ impl DesktopVideo {
                     BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                     BufferCount: 2,
                     Scaling: DXGI_SCALING_STRETCH,
-                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                     AlphaMode: DXGI_ALPHA_MODE_IGNORE,
                     ..Default::default()
                 },
@@ -256,28 +300,23 @@ impl DesktopVideo {
             )?
         };
         let mut video = Self {
+            hwnd,
             source,
             swapchain,
-            target_width: width,
-            target_height: height,
+            target_width: sc_w,
+            target_height: sc_h,
+            video_size,
             last_timestamp: None,
             sound,
             scaling: None,
-            audio_output: false,
+            audio_output,
             paused: false,
+            occluded_paused: false,
+            occlusion_check: (Instant::now() - OCCLUSION_POLL_INTERVAL, false),
+            rtvs: [None, None],
         };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            video.draw(config)?;
-            if video.last_timestamp.is_some() {
-                video.audio_output = audio_output;
-                return Ok(video);
-            }
-            if Instant::now() >= deadline {
-                bail!("Timed out waiting for the first video frame.");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        video.present_frame(first_ts, config.scaling, true)?;
+        Ok(video)
     }
 
     /// Pause or resume the underlying media engine (frees decode/GPU work).
@@ -290,10 +329,76 @@ impl DesktopVideo {
         unsafe {
             if paused {
                 let _ = self.source.engine.Pause();
-            } else {
+                self.occluded_paused = false;
+            } else if !self.occluded_paused {
                 let _ = self.source.engine.Play();
             }
         }
+    }
+
+    fn is_occluded(&mut self) -> bool {
+        if self.occlusion_check.0.elapsed() < OCCLUSION_POLL_INTERVAL {
+            return self.occlusion_check.1;
+        }
+        let occluded = governor::is_hwnd_occluded(self.hwnd);
+        self.occlusion_check = (Instant::now(), occluded);
+        occluded
+    }
+
+    fn rtv_for(&mut self, texture: &ID3D11Texture2D) -> Result<ID3D11RenderTargetView> {
+        let key = Interface::as_raw(texture) as usize;
+        for slot in self.rtvs.iter().flatten() {
+            if slot.0 == key {
+                return Ok(slot.1.clone());
+            }
+        }
+        let mut view = None;
+        // SAFETY: `texture` is a valid backbuffer from this swapchain's D3D11 device.
+        unsafe {
+            self.source
+                .device
+                .CreateRenderTargetView(texture, None, Some(&mut view))?;
+        }
+        let view = view.context("Missing video render target")?;
+        if self.rtvs[0].is_none() {
+            self.rtvs[0] = Some((key, view.clone()));
+        } else {
+            self.rtvs[1] = Some((key, view.clone()));
+        }
+        Ok(view)
+    }
+
+    fn present_frame(&mut self, timestamp: i64, scaling: Scaling, blocking: bool) -> Result<()> {
+        let (w, h) = self.video_size;
+        let (src, dst) = rectangles(w, h, self.target_width, self.target_height, scaling);
+        // SAFETY: The back buffer drops before resize or teardown.
+        unsafe {
+            let texture: ID3D11Texture2D = self.swapchain.GetBuffer(0)?;
+            if dst.left != 0
+                || dst.top != 0
+                || dst.right != self.target_width as i32
+                || dst.bottom != self.target_height as i32
+            {
+                let view = self.rtv_for(&texture)?;
+                self.source
+                    .context
+                    .ClearRenderTargetView(&view, &[0.0, 0.0, 0.0, 1.0]);
+            }
+            self.source.transfer(&texture, &src, &dst)?;
+            let flags = if blocking {
+                DXGI_PRESENT(0)
+            } else {
+                DXGI_PRESENT_DO_NOT_WAIT
+            };
+            let presented = self.swapchain.Present(1, flags);
+            if presented == DXGI_ERROR_WAS_STILL_DRAWING {
+                return Ok(());
+            }
+            presented.ok()?;
+        }
+        self.last_timestamp = Some(timestamp);
+        self.scaling = Some(scaling);
+        Ok(())
     }
 
     pub fn draw(&mut self, config: &Config) -> Result<()> {
@@ -309,42 +414,34 @@ impl DesktopVideo {
             }
             self.sound = sound;
         }
+        if self.is_occluded() {
+            if sound.0 {
+                if !self.occluded_paused {
+                    // SAFETY: The engine is live on this thread.
+                    let _ = unsafe { self.source.engine.Pause() };
+                    self.occluded_paused = true;
+                }
+            } else if self.occluded_paused {
+                // SAFETY: Unmuted video keeps audio alive while skipping GPU video transfer/present.
+                let _ = unsafe { self.source.engine.Play() };
+                self.occluded_paused = false;
+            }
+            return Ok(());
+        }
+        if self.occluded_paused {
+            // SAFETY: The engine is live on this thread.
+            let _ = unsafe { self.source.engine.Play() };
+            self.occluded_paused = false;
+            self.last_timestamp = None;
+        }
         let Some(timestamp) = self.source.tick()? else {
             return Ok(());
         };
         if self.last_timestamp == Some(timestamp) && self.scaling == Some(config.scaling) {
             return Ok(());
         }
-        let (w, h) = self.source.dimensions()?;
-        let (src, dst) = rectangles(w, h, self.target_width, self.target_height, config.scaling);
-        // SAFETY: The back buffer drops before resize or teardown.
-        unsafe {
-            let texture: ID3D11Texture2D = self.swapchain.GetBuffer(0)?;
-            if dst.left != 0 || dst.top != 0 {
-                let mut view = None;
-                self.source
-                    .device
-                    .CreateRenderTargetView(&texture, None, Some(&mut view))?;
-                self.source.context.ClearRenderTargetView(
-                    &view.context("Missing video render target")?,
-                    &[0.0, 0.0, 0.0, 1.0],
-                );
-            }
-            self.source.transfer(&texture, &src, &dst)?;
-            let flags = if self.last_timestamp.is_some() {
-                DXGI_PRESENT_DO_NOT_WAIT
-            } else {
-                DXGI_PRESENT(0)
-            };
-            let presented = self.swapchain.Present(1, flags);
-            if presented == DXGI_ERROR_WAS_STILL_DRAWING {
-                return Ok(());
-            }
-            presented.ok()?;
-        }
-        self.last_timestamp = Some(timestamp);
-        self.scaling = Some(config.scaling);
-        Ok(())
+        let blocking = self.last_timestamp.is_none();
+        self.present_frame(timestamp, config.scaling, blocking)
     }
 }
 
@@ -409,7 +506,7 @@ pub fn thumbnail(path: &Path, output: &Path) -> Result<(u32, u32, Option<f32>)> 
         if Instant::now() >= until {
             bail!("Timed out while waiting for the first video frame.");
         }
-        std::thread::sleep(Duration::from_millis(12));
+        std::thread::sleep(Duration::from_millis(20));
     }
     let (w, h) = source.dimensions()?;
     let width = w.min(640);
@@ -454,10 +551,19 @@ pub fn thumbnail(path: &Path, output: &Path) -> Result<(u32, u32, Option<f32>)> 
             mapped.pData.cast::<u8>(),
             mapped.RowPitch as usize * height as usize,
         );
-        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
-        for row in data.chunks_exact(mapped.RowPitch as usize) {
-            for color in row[..(width * 4) as usize].as_chunks::<4>().0 {
-                pixels.extend_from_slice(&[color[2], color[1], color[0], 255]);
+        let row_bytes = (width * 4) as usize;
+        let mut pixels = vec![255u8; row_bytes * height as usize];
+        for (src_row, dst_row) in data
+            .chunks_exact(mapped.RowPitch as usize)
+            .zip(pixels.chunks_exact_mut(row_bytes))
+        {
+            for (bgra, rgba) in src_row[..row_bytes]
+                .chunks_exact(4)
+                .zip(dst_row.chunks_exact_mut(4))
+            {
+                rgba[0] = bgra[2];
+                rgba[1] = bgra[1];
+                rgba[2] = bgra[0];
             }
         }
         source.context.Unmap(&staging, 0);
@@ -501,6 +607,6 @@ pub(crate) fn validate_proxy_with_runtime(path: &Path, expected: (u32, u32)) -> 
         if Instant::now() >= deadline {
             bail!("Media Foundation did not decode a frame from the encoded proxy.");
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(25));
     }
 }

@@ -4,7 +4,9 @@ use eframe::egui::{
     self, Align2, Button, Color32, ComboBox, CornerRadius, Key, Rect, RichText, ScrollArea, Sense,
     Slider, Stroke, StrokeKind, TextEdit, Ui, Vec2, pos2, vec2,
 };
-use m7wall_shared::{Command, Fps, Scaling, Wallpaper, config_dir};
+use m7wall_shared::{
+    Command, Fps, Scaling, Wallpaper, config_dir, system_executable, validate_local_file,
+};
 
 use crate::{
     Dialog, Filter, Page, Studio,
@@ -338,9 +340,17 @@ impl Studio {
                 if let Some(path) = &item.path
                     && ui.button("Open file location").clicked()
                 {
-                    let result = Process::new("explorer.exe")
-                        .arg(format!("/select,{}", path.display()))
-                        .spawn();
+                    let result = system_executable("explorer.exe").and_then(|explorer| {
+                        let safe_path = validate_local_file(path, None)?;
+                        let arg = safe_path
+                            .to_str()
+                            .filter(|s| !s.contains('"'))
+                            .ok_or_else(|| anyhow::anyhow!("Invalid file path"))?;
+                        Process::new(explorer)
+                            .arg(format!("/select,{arg}"))
+                            .spawn()
+                            .map_err(anyhow::Error::from)
+                    });
                     if let Err(error) = result {
                         self.external_error(error.to_string());
                     }
@@ -581,9 +591,14 @@ impl Studio {
                 .into_iter()
                 .zip(self.snapshot.telemetry.audio)
             {
+                let level = if value.is_finite() {
+                    value.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 ui.label(label);
                 ui.add(
-                    egui::ProgressBar::new(value)
+                    egui::ProgressBar::new(level)
                         .fill(ACCENT)
                         .desired_width(ui.available_width() - 8.0),
                 );
@@ -657,7 +672,8 @@ impl Studio {
             if ui.button("Open configuration folder").clicked()
                 && let Err(error) = config_dir().and_then(|path| {
                     std::fs::create_dir_all(&path)?;
-                    Process::new("explorer.exe").arg(path).spawn()?;
+                    let explorer = system_executable("explorer.exe")?;
+                    Process::new(explorer).arg(path).spawn()?;
                     Ok(())
                 })
             {
@@ -760,13 +776,8 @@ impl Studio {
                 .error
                 .as_deref()
                 .map(|error| (error, true))
-                .or_else(|| {
-                    self.snapshot
-                        .telemetry
-                        .status
-                        .contains("renderer released")
-                        .then_some((self.snapshot.telemetry.status.as_str(), false))
-                })
+        } else if let Some(error) = self.connection_error.as_deref() {
+            Some((error, true))
         } else {
             Some(("Connecting to the wallpaper daemon…", false))
         };

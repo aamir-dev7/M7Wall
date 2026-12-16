@@ -1,5 +1,6 @@
 use std::{
     fs::{self, OpenOptions},
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -57,7 +58,7 @@ pub(crate) fn plan(
     let fps = fps
         .filter(|rate| rate.is_finite())
         .unwrap_or(30.0)
-        .clamp(1.0, 120.0);
+        .clamp(1.0, 60.0);
     let job = Job {
         wallpaper_id: wallpaper_id.to_owned(),
         source: source.to_owned(),
@@ -159,8 +160,11 @@ fn encode(job: &Job, output: &Path) -> Result<()> {
         video_attributes.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(frame_rate_num) << 32) | 1_000)?;
         video_attributes.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
         video_attributes.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-        let bitrate = if job.fps >= 50.0 {
-            10_000_000
+        let pixels = u64::from(job.width) * u64::from(job.height);
+        let bitrate = if pixels <= 1280 * 720 && job.fps < 50.0 {
+            4_000_000
+        } else if job.fps >= 50.0 || pixels > 1920 * 1080 {
+            8_000_000
         } else {
             6_000_000
         };
@@ -213,7 +217,7 @@ fn wait_for_encoding(session: &IMFMediaSession) -> Result<()> {
         let event = match unsafe { session.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
             Ok(event) => event,
             Err(error) if error.code().0 == NO_EVENTS_AVAILABLE => {
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
             Err(error) => return Err(error.into()),
@@ -240,5 +244,3 @@ fn wait_for_encoding(session: &IMFMediaSession) -> Result<()> {
         }
     }
 }
-
-use std::os::windows::ffi::OsStrExt;

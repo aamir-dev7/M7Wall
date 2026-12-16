@@ -14,8 +14,8 @@ use windows::{
         Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW},
         System::Registry::{HKEY_CURRENT_USER, RegDeleteKeyValueW},
         UI::HiDpi::{
-            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
-            SetProcessDpiAwarenessContext,
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
         },
     },
     core::{BOOL, w},
@@ -45,7 +45,11 @@ impl Display {
 
 pub fn dpi_awareness() {
     // SAFETY: Set DPI awareness before this process creates windows.
-    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+        }
+    }
 }
 
 pub fn displays() -> Vec<Display> {
@@ -59,9 +63,12 @@ pub fn displays() -> Vec<Display> {
         info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
         // SAFETY: EnumDisplayMonitors calls back with a live monitor and output vector.
         if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
+            let bounds = info.monitorInfo.rcMonitor;
+            if bounds.right <= bounds.left || bounds.bottom <= bounds.top {
+                return BOOL(1);
+            }
             let (mut dx, mut dy) = (96, 96);
             let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) };
-            let bounds = info.monitorInfo.rcMonitor;
             let name: Vec<_> = info
                 .szDevice
                 .into_iter()
@@ -73,7 +80,7 @@ pub fn displays() -> Vec<Display> {
                 y: bounds.top,
                 width: (bounds.right - bounds.left) as u32,
                 height: (bounds.bottom - bounds.top) as u32,
-                dpi: dx,
+                dpi: dx.max(96),
                 primary: info.monitorInfo.dwFlags & 1 != 0,
             });
         }
@@ -113,12 +120,23 @@ pub fn set_startup(exe: Option<&Path>) -> anyhow::Result<()> {
             }),
             "Could not resolve the current Windows account for startup"
         );
-        let exe = exe
+        let validated_exe =
+            crate::validate_local_file(exe, None).context("Invalid startup executable path")?;
+        anyhow::ensure!(
+            validated_exe
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
+            "Startup target must be an executable"
+        );
+        let exe = validated_exe
             .to_str()
             .context("Invalid startup executable path")?
             .replace('&', "&amp;")
             .replace('<', "&lt;")
-            .replace('>', "&gt;");
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;");
         let xml = format!(
             r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -174,9 +192,8 @@ fn system_command<const N: usize>(
     name: &str,
     args: [&str; N],
 ) -> std::io::Result<std::process::Output> {
-    let system = std::env::var_os("SystemRoot")
-        .ok_or_else(|| std::io::Error::other("SystemRoot is unavailable"))?;
-    Command::new(std::path::PathBuf::from(system).join("System32").join(name))
+    let binary = crate::system_executable(name).map_err(std::io::Error::other)?;
+    Command::new(binary)
         .args(args)
         .creation_flags(0x08000000)
         .stdin(Stdio::null())
@@ -186,7 +203,7 @@ fn system_command<const N: usize>(
 fn delete_startup_value(name: windows::core::PCWSTR) -> anyhow::Result<()> {
     // SAFETY: Deletes only the named startup value.
     let result = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, name) };
-    if result != WIN32_ERROR(2) {
+    if result != WIN32_ERROR(2) && result != WIN32_ERROR(3) {
         result.ok()?;
     }
     Ok(())

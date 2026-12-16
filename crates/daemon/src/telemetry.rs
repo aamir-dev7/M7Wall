@@ -37,7 +37,7 @@ impl Sampler {
         let now = Instant::now();
         if self
             .last_sample
-            .is_some_and(|sample| now.duration_since(sample) < Duration::from_millis(850))
+            .is_some_and(|sample| now.duration_since(sample) < Duration::from_millis(2000))
         {
             return &self.values;
         }

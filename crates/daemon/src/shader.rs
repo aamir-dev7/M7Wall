@@ -1,18 +1,21 @@
 use std::{
     borrow::Cow,
+    cell::Cell,
     fs,
     num::NonZeroIsize,
-    os::windows::process::CommandExt,
-    path::{Path, PathBuf},
-    process::Command,
-    sync::mpsc,
+    path::Path,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
 use m7wall_shared::{
     Config, Kind, Scaling, Wallpaper,
-    shaders::{VERTEX, uniforms},
+    shaders::{
+        MAX_SHADER_BYTES, VERTEX, VERTEX_HLSL, compile_hlsl, read_hlsl, uniforms,
+        validate_wgsl_source,
+    },
+    validate_local_file,
 };
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, Win32WindowHandle, WindowsDisplayHandle,
@@ -26,96 +29,43 @@ use windows::Win32::{
     },
 };
 
-use crate::shell::Bounds;
+use crate::{governor, shell::Bounds};
+
+const OCCLUSION_POLL_INTERVAL: Duration = Duration::from_millis(300);
 
 enum Code {
     Wgsl(String),
     SpirV(Vec<u32>),
+    Hlsl(String),
 }
 
 impl Code {
-    fn read(item: &Wallpaper) -> Result<Self> {
+    fn read(item: &Wallpaper, allow_passthrough: bool) -> Result<Self> {
         let path = item
             .path
             .as_deref()
             .context("Wallpaper source file is unavailable")?;
-        if fs::metadata(path)?.len() > 512 * 1024 {
-            bail!("Shader files must be 512 KB or smaller.");
-        }
+        let path = validate_local_file(path, Some(MAX_SHADER_BYTES))?;
         if item.kind == Kind::Wgsl {
-            return Ok(Self::Wgsl(fs::read_to_string(path)?));
+            let source = fs::read_to_string(&path).context("Shader file must be valid UTF-8")?;
+            validate_wgsl_source(&source)?;
+            return Ok(Self::Wgsl(source));
         }
-        compile_hlsl(path).map(Self::SpirV)
-    }
-
-    fn source(&self) -> ShaderSource<'_> {
-        match self {
-            Self::Wgsl(code) => ShaderSource::Wgsl(Cow::Borrowed(code)),
-            Self::SpirV(code) => ShaderSource::SpirV(Cow::Borrowed(code)),
+        match compile_hlsl(&path) {
+            Ok(words) => Ok(Self::SpirV(words)),
+            Err(dxc_err) if allow_passthrough => {
+                // Universal Windows fallback: compile HLSL in-process via built-in d3dcompiler_47.dll
+                // when no SPIR-V-capable dxc.exe is present on the user's machine.
+                let source = read_hlsl(&path).map_err(|_| dxc_err)?;
+                Ok(Self::Hlsl(source))
+            }
+            Err(dxc_err) => Err(dxc_err),
         }
     }
-}
-
-fn compile_hlsl(path: &Path) -> Result<Vec<u32>> {
-    let compiler = std::env::var_os("M7WALL_DXC")
-        .map(PathBuf::from)
-        .or_else(|| {
-            let exe = std::env::current_exe().ok()?;
-            let compiler = exe.parent()?.join("tools/dxc/dxc.exe");
-            compiler.is_file().then_some(compiler)
-        })
-        .or_else(|| {
-            let compiler = PathBuf::from(std::env::var_os("VULKAN_SDK")?).join("Bin/dxc.exe");
-            compiler.is_file().then_some(compiler)
-        })
-        .or_else(|| {
-            std::env::var_os("PATH").and_then(|paths| {
-                std::env::split_paths(&paths)
-                    .map(|p| p.join("dxc.exe"))
-                    .find(|p| p.is_file())
-            })
-        })
-        .or_else(|| {
-            let root =
-                PathBuf::from(std::env::var_os("ProgramFiles(x86)")?).join("Windows Kits/10/bin");
-            let mut versions: Vec<_> = fs::read_dir(root)
-                .ok()?
-                .filter_map(|entry| entry.ok().map(|e| e.path().join("x64/dxc.exe")))
-                .collect();
-            versions.sort();
-            versions.into_iter().rev().find(|path| path.is_file())
-        })
-        .context("HLSL needs a SPIR-V-enabled dxc.exe. Set M7WALL_DXC to its path.")?;
-    let temp = tempfile::tempdir()?;
-    let output = temp.path().join("fragment.spv");
-    let result = Command::new(compiler)
-        .args([
-            "-spirv",
-            "-fvk-use-dx-layout",
-            "-T",
-            "ps_6_0",
-            "-E",
-            "fs_main",
-            "-Fo",
-        ])
-        .arg(&output)
-        .arg(path)
-        .creation_flags(0x08000000)
-        .output()?;
-    if !result.status.success() {
-        bail!("{}", String::from_utf8_lossy(&result.stderr).trim());
-    }
-    Ok(fs::read(output)?
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .copied()
-        .map(u32::from_le_bytes)
-        .collect())
 }
 
 pub(crate) struct Gpu {
-    _instance: Instance,
+    pub(crate) instance: Instance,
     pub(crate) adapter: Adapter,
     pub(crate) device: Device,
     pub(crate) queue: Queue,
@@ -134,15 +84,41 @@ impl Gpu {
             compatible_surface: surface,
             ..Default::default()
         }))
+        .or_else(|_| {
+            pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
+                power_preference: PowerPreference::None,
+                compatible_surface: surface,
+                ..Default::default()
+            }))
+        })
         .context("No Direct3D 12 adapter found")?;
+        let required_features = if adapter.features().contains(Features::PASSTHROUGH_SHADERS) {
+            Features::PASSTHROUGH_SHADERS
+        } else {
+            Features::empty()
+        };
+        let memory_hints = MemoryHints::Manual {
+            suballocated_device_memory_block_size: 4 * 1024 * 1024..16 * 1024 * 1024,
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
-            memory_hints: MemoryHints::Manual {
-                suballocated_device_memory_block_size: 4 * 1024 * 1024..16 * 1024 * 1024,
-            },
+            required_features,
+            // SAFETY: Passthrough shaders only run validated local HLSL compiled by D3DCompile.
+            experimental_features: unsafe { ExperimentalFeatures::enabled() },
+            memory_hints: memory_hints.clone(),
             ..Default::default()
-        }))?;
+        }))
+        .or_else(|_| {
+            pollster::block_on(adapter.request_device(&DeviceDescriptor {
+                required_features,
+                required_limits: Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                // SAFETY: Passthrough shaders only run validated local HLSL compiled by D3DCompile.
+                experimental_features: unsafe { ExperimentalFeatures::enabled() },
+                memory_hints,
+                ..Default::default()
+            }))
+        })?;
         Ok(Self {
-            _instance: instance,
+            instance,
             adapter,
             device,
             queue,
@@ -158,17 +134,61 @@ pub struct Shader {
 
 impl Shader {
     fn new(gpu: &Gpu, item: &Wallpaper, format: TextureFormat) -> Result<Self> {
-        let code = Code::read(item)?;
+        let allow_passthrough = gpu
+            .device
+            .features()
+            .contains(Features::PASSTHROUGH_SHADERS);
+        let code = Code::read(item, allow_passthrough)?;
         let d = &gpu.device;
         let errors = d.push_error_scope(ErrorFilter::Validation);
-        let vertex = d.create_shader_module(ShaderModuleDescriptor {
-            label: Some("Fullscreen triangle"),
-            source: ShaderSource::Wgsl(VERTEX.into()),
-        });
-        let fragment = d.create_shader_module(ShaderModuleDescriptor {
-            label: Some(&item.title),
-            source: code.source(),
-        });
+        let (vertex, fragment) = match &code {
+            Code::Wgsl(wgsl) => (
+                d.create_shader_module(ShaderModuleDescriptor {
+                    label: Some("Fullscreen triangle"),
+                    source: ShaderSource::Wgsl(VERTEX.into()),
+                }),
+                d.create_shader_module(ShaderModuleDescriptor {
+                    label: Some(&item.title),
+                    source: ShaderSource::Wgsl(Cow::Borrowed(wgsl)),
+                }),
+            ),
+            Code::SpirV(words) => (
+                d.create_shader_module(ShaderModuleDescriptor {
+                    label: Some("Fullscreen triangle"),
+                    source: ShaderSource::Wgsl(VERTEX.into()),
+                }),
+                d.create_shader_module(ShaderModuleDescriptor {
+                    label: Some(&item.title),
+                    source: ShaderSource::SpirV(Cow::Borrowed(words)),
+                }),
+            ),
+            Code::Hlsl(hlsl) => {
+                // SAFETY: Both HLSL shaders have been validated (no null bytes / #include) and
+                // match the fixed M7Uniforms cbuffer (b0) and SV_VertexID/TEXCOORD0 signature.
+                unsafe {
+                    (
+                        d.create_shader_module_passthrough(ShaderModuleDescriptorPassthrough {
+                            label: Some("Fullscreen triangle HLSL"),
+                            entry_points: Cow::Borrowed(&[PassthroughShaderEntryPoint {
+                                name: Cow::Borrowed("vs_main"),
+                                workgroup_size: (0, 0, 0),
+                            }]),
+                            hlsl: Some(Cow::Borrowed(VERTEX_HLSL)),
+                            ..Default::default()
+                        }),
+                        d.create_shader_module_passthrough(ShaderModuleDescriptorPassthrough {
+                            label: Some(&item.title),
+                            entry_points: Cow::Borrowed(&[PassthroughShaderEntryPoint {
+                                name: Cow::Borrowed("fs_main"),
+                                workgroup_size: (0, 0, 0),
+                            }]),
+                            hlsl: Some(Cow::Borrowed(hlsl)),
+                            ..Default::default()
+                        }),
+                    )
+                }
+            }
+        };
         let uniforms = d.create_buffer(&BufferDescriptor {
             label: Some("Wallpaper uniforms"),
             size: 80,
@@ -255,19 +275,45 @@ impl Shader {
 }
 
 pub struct DesktopShader {
+    hwnd: HWND,
     surface: Surface<'static>,
     surface_config: SurfaceConfiguration,
     shader: Shader,
-    gpu: Gpu,
+    gpu: Arc<Gpu>,
     started: Instant,
     source_aspect: f32,
     origin: [i32; 2],
+    window_size: [u32; 2],
+    occlusion: Cell<(Instant, bool)>,
+}
+
+fn capped_render_size(width: u32, height: u32, lite: bool, max_dim: u32) -> (u32, u32) {
+    let (max_w, max_h) = if lite { (1280, 720) } else { (1920, 1080) };
+    let max_w = max_w.min(max_dim.max(1));
+    let max_h = max_h.min(max_dim.max(1));
+    let w = width.max(1);
+    let h = height.max(1);
+    if w <= max_w && h <= max_h {
+        return (w, h);
+    }
+    let scale = (max_w as f64 / w as f64).min(max_h as f64 / h as f64);
+    (
+        ((w as f64 * scale).round() as u32).clamp(1, max_dim.max(1)),
+        ((h as f64 * scale).round() as u32).clamp(1, max_dim.max(1)),
+    )
 }
 
 impl DesktopShader {
-    pub fn new(hwnd: HWND, bounds: Bounds, item: &Wallpaper) -> Result<Self> {
+    pub fn new(
+        shared_gpu: Option<&Arc<Gpu>>,
+        hwnd: HWND,
+        bounds: Bounds,
+        item: &Wallpaper,
+        lite: bool,
+    ) -> Result<(Self, Arc<Gpu>)> {
+        let hwnd_raw = hwnd;
         let hwnd = NonZeroIsize::new(hwnd.0 as isize).context("Missing desktop window")?;
-        let instance = Gpu::instance();
+        let instance = shared_gpu.map_or_else(Gpu::instance, |g| g.instance.clone());
         // SAFETY: The window and renderer outlive this surface.
         let surface = unsafe {
             instance.create_surface_unsafe(SurfaceTargetUnsafe::RawHandle {
@@ -275,25 +321,61 @@ impl DesktopShader {
                 raw_window_handle: RawWindowHandle::Win32(Win32WindowHandle::new(hwnd)),
             })
         }?;
-        let gpu = Gpu::new(instance, Some(&surface))?;
+        let gpu = match shared_gpu {
+            Some(existing) if existing.adapter.is_surface_supported(&surface) => existing.clone(),
+            _ => Arc::new(Gpu::new(instance, Some(&surface))?),
+        };
+        let info = gpu.adapter.get_info();
+        let effective_lite = lite
+            || matches!(
+                info.device_type,
+                DeviceType::IntegratedGpu | DeviceType::Cpu | DeviceType::VirtualGpu
+            );
+        let max_dim = gpu.device.limits().max_texture_dimension_2d;
+        let (render_w, render_h) =
+            capped_render_size(bounds.width, bounds.height, effective_lite, max_dim);
         let mut surface_config = surface
-            .get_default_config(&gpu.adapter, bounds.width, bounds.height)
+            .get_default_config(&gpu.adapter, render_w, render_h)
             .context("Wallpaper surface is incompatible with this GPU")?;
+        let caps = surface.get_capabilities(&gpu.adapter);
+        if caps.alpha_modes.contains(&CompositeAlphaMode::Opaque) {
+            surface_config.alpha_mode = CompositeAlphaMode::Opaque;
+        }
         surface_config.desired_maximum_frame_latency = 1;
+        surface_config.present_mode = PresentMode::Fifo;
         surface.configure(&gpu.device, &surface_config);
         let shader = Shader::new(&gpu, item, surface_config.format)?;
-        Ok(Self {
-            surface,
-            surface_config,
-            shader,
+        Ok((
+            Self {
+                hwnd: hwnd_raw,
+                surface,
+                surface_config,
+                shader,
+                gpu: gpu.clone(),
+                started: Instant::now(),
+                source_aspect: item.width as f32 / item.height.max(1) as f32,
+                origin: [bounds.x, bounds.y],
+                window_size: [bounds.width.max(1), bounds.height.max(1)],
+                occlusion: Cell::new((Instant::now() - OCCLUSION_POLL_INTERVAL, false)),
+            },
             gpu,
-            started: Instant::now(),
-            source_aspect: item.width as f32 / item.height.max(1) as f32,
-            origin: [bounds.x, bounds.y],
-        })
+        ))
+    }
+
+    fn is_occluded(&self) -> bool {
+        let (last_at, last_val) = self.occlusion.get();
+        if last_at.elapsed() < OCCLUSION_POLL_INTERVAL {
+            return last_val;
+        }
+        let occluded = governor::is_hwnd_occluded(self.hwnd);
+        self.occlusion.set((Instant::now(), occluded));
+        occluded
     }
 
     pub fn draw(&self, config: &Config, audio: [f32; 4]) -> Result<()> {
+        if self.surface_config.width == 0 || self.surface_config.height == 0 || self.is_occluded() {
+            return Ok(());
+        }
         use CurrentSurfaceTexture::*;
         let frame = match self.surface.get_current_texture() {
             Success(frame) | Suboptimal(frame) => frame,
@@ -306,7 +388,7 @@ impl DesktopShader {
             Validation => bail!("The desktop graphics surface failed validation"),
         };
         let (w, h) = (self.surface_config.width, self.surface_config.height);
-        let mouse = cursor_uniform(self.origin, [w, h]);
+        let mouse = cursor_uniform(self.origin, self.window_size);
         let data = uniforms(
             [w, h],
             self.started.elapsed().as_secs_f32() * config.shader_speed,

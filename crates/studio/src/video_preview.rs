@@ -17,7 +17,11 @@ use eframe::egui::{
 };
 use windows::Win32::{
     Foundation::{HMODULE, RECT},
-    Graphics::{Direct3D::D3D_DRIVER_TYPE_HARDWARE, Direct3D11::*, Dxgi::Common::*},
+    Graphics::{
+        Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+        Direct3D11::*,
+        Dxgi::{Common::*, IDXGIDevice1},
+    },
     Media::MediaFoundation::*,
     System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -29,6 +33,9 @@ use windows_core::{BSTR, Interface, PCWSTR, PWSTR, implement};
 
 const PREVIEW_WIDTH: u32 = 320;
 const PREVIEW_HEIGHT: u32 = 180;
+const FRAME_BYTES: usize = (PREVIEW_WIDTH * PREVIEW_HEIGHT * 4) as usize;
+const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(45);
+const PAUSED_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 struct Frame {
     width: u32,
@@ -38,7 +45,10 @@ struct Frame {
 
 pub struct VideoPreview {
     frames: Receiver<Frame>,
+    recycle: SyncSender<Vec<u8>>,
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    frame_pending: Arc<AtomicBool>,
     texture: Option<TextureHandle>,
 }
 
@@ -50,38 +60,68 @@ impl VideoPreview {
         ctx: Context,
     ) -> (Self, JoinHandle<()>) {
         let (send, frames) = mpsc::sync_channel(1);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel(2);
+        let _ = recycle_tx.try_send(vec![255u8; FRAME_BYTES]);
+        let _ = recycle_tx.try_send(vec![255u8; FRAME_BYTES]);
         let stop = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+        let frame_pending = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
+        let worker_paused = paused.clone();
+        let worker_pending = frame_pending.clone();
         let worker = thread::spawn(move || {
             let Ok(_runtime) = MediaRuntime::start() else {
                 return;
+            };
+            let state = WorkerState {
+                output: &send,
+                recycle: &recycle_rx,
+                stop: &worker_stop,
+                paused: &worker_paused,
+                frame_pending: &worker_pending,
+                ctx: &ctx,
             };
             if let Some((cache, _, _)) =
                 display.and_then(|d| m7wall_shared::playback_cache::proxy_path(&path, size, d))
                 && cache.is_file()
             {
-                let _ = run_preview(&cache, size, &send, &worker_stop, &ctx);
+                let _ = run_preview(&cache, size, &state);
             }
             if !worker_stop.load(Ordering::Acquire) {
-                let _ = run_preview(&path, size, &send, &worker_stop, &ctx);
+                let _ = run_preview(&path, size, &state);
             }
         });
         (
             Self {
                 frames,
+                recycle: recycle_tx,
                 stop,
+                paused,
+                frame_pending,
                 texture: None,
             },
             worker,
         )
     }
 
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+
     pub fn paint(&mut self, ui: &Ui, rect: Rect, radius: CornerRadius) -> bool {
+        let mut latest = None;
         while let Ok(frame) = self.frames.try_recv() {
+            if let Some(prev) = latest.replace(frame) {
+                let _ = self.recycle.try_send(prev.rgba);
+            }
+        }
+        self.frame_pending.store(false, Ordering::Release);
+        if let Some(frame) = latest {
             let image = ColorImage::from_rgba_unmultiplied(
                 [frame.width as usize, frame.height as usize],
                 &frame.rgba,
             );
+            let _ = self.recycle.try_send(frame.rgba);
             if let Some(texture) = &mut self.texture {
                 texture.set(image, TextureOptions::LINEAR);
             } else {
@@ -115,32 +155,79 @@ impl Drop for VideoPreview {
     }
 }
 
-fn run_preview(
-    path: &Path,
-    size: [u32; 2],
-    output: &SyncSender<Frame>,
-    stop: &AtomicBool,
-    ctx: &Context,
-) -> Result<()> {
+struct WorkerState<'a> {
+    output: &'a SyncSender<Frame>,
+    recycle: &'a Receiver<Vec<u8>>,
+    stop: &'a AtomicBool,
+    paused: &'a AtomicBool,
+    frame_pending: &'a AtomicBool,
+    ctx: &'a Context,
+}
+
+fn run_preview(path: &Path, size: [u32; 2], state: &WorkerState<'_>) -> Result<()> {
     let source = Source::new(path, size)?;
     let (target, staging) = textures(&source)?;
-    while !stop.load(Ordering::Acquire) {
-        if source.tick()? {
-            let rgba = copy_frame(&source, &target, &staging)?;
-            if output
-                .try_send(Frame {
-                    width: PREVIEW_WIDTH,
-                    height: PREVIEW_HEIGHT,
-                    rgba,
-                })
-                .is_ok()
-            {
-                ctx.request_repaint();
+    let mut engine_paused = false;
+    let mut write_idx = 0usize;
+    let mut has_staged = false;
+
+    while !state.stop.load(Ordering::Acquire) {
+        let want_paused = state.paused.load(Ordering::Acquire);
+        if want_paused != engine_paused {
+            source.set_paused(want_paused);
+            engine_paused = want_paused;
+        }
+        if engine_paused {
+            thread::sleep(PAUSED_POLL_INTERVAL);
+            continue;
+        }
+        if !state.frame_pending.load(Ordering::Acquire) && source.tick()? {
+            if !has_staged {
+                // Prime and read back the first frame immediately so the hover preview
+                // appears without an extra frame delay.
+                copy_to_staging(&source, &target, &staging[0])?;
+                let mut rgba = state
+                    .recycle
+                    .try_recv()
+                    .unwrap_or_else(|_| vec![255u8; FRAME_BYTES]);
+                read_staging(&source, &staging[0], &mut rgba)?;
+                emit_frame(state, rgba);
+                write_idx = 1;
+                has_staged = true;
+            } else {
+                // Ping-pong staging buffers: read the completed copy from the previous
+                // tick before dispatching the next GPU copy to avoid stalling on Map.
+                let read_idx = 1 - write_idx;
+                let mut rgba = state
+                    .recycle
+                    .try_recv()
+                    .unwrap_or_else(|_| vec![255u8; FRAME_BYTES]);
+                read_staging(&source, &staging[read_idx], &mut rgba)?;
+                emit_frame(state, rgba);
+                copy_to_staging(&source, &target, &staging[write_idx])?;
+                write_idx = read_idx;
             }
         }
-        thread::sleep(Duration::from_millis(32));
+        thread::sleep(ACTIVE_POLL_INTERVAL);
     }
     Ok(())
+}
+
+fn emit_frame(state: &WorkerState<'_>, rgba: Vec<u8>) {
+    state.frame_pending.store(true, Ordering::Release);
+    if state
+        .output
+        .try_send(Frame {
+            width: PREVIEW_WIDTH,
+            height: PREVIEW_HEIGHT,
+            rgba,
+        })
+        .is_ok()
+    {
+        state.ctx.request_repaint();
+    } else {
+        state.frame_pending.store(false, Ordering::Release);
+    }
 }
 
 struct MediaRuntime;
@@ -210,6 +297,9 @@ impl Source {
             .context("Create preview Direct3D device")?;
             let device = device.context("Preview Direct3D device is unavailable")?;
             let context = context.context("Preview Direct3D context is unavailable")?;
+            if let Ok(dxgi1) = device.cast::<IDXGIDevice1>() {
+                let _ = dxgi1.SetMaximumFrameLatency(1);
+            }
             let lock: ID3D11Multithread = device.cast()?;
             let _ = lock.SetMultithreadProtected(true);
             let (mut token, mut manager) = (0, None);
@@ -268,6 +358,17 @@ impl Source {
         }
     }
 
+    fn set_paused(&self, paused: bool) {
+        // SAFETY: The engine is live on this worker thread.
+        unsafe {
+            if paused {
+                let _ = self.engine.Pause();
+            } else {
+                let _ = self.engine.Play();
+            }
+        }
+    }
+
     fn tick(&self) -> Result<bool> {
         let code = self.error.load(Ordering::Acquire);
         if code != 0 {
@@ -315,7 +416,7 @@ impl Drop for Source {
     }
 }
 
-fn textures(source: &Source) -> Result<(ID3D11Texture2D, ID3D11Texture2D)> {
+fn textures(source: &Source) -> Result<(ID3D11Texture2D, [ID3D11Texture2D; 2])> {
     let mut desc = D3D11_TEXTURE2D_DESC {
         Width: PREVIEW_WIDTH,
         Height: PREVIEW_HEIGHT,
@@ -330,7 +431,7 @@ fn textures(source: &Source) -> Result<(ID3D11Texture2D, ID3D11Texture2D)> {
         BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
         ..Default::default()
     };
-    // SAFETY: Both bounded textures stay on the worker thread.
+    // SAFETY: Bounded textures stay on the worker thread.
     unsafe {
         let mut target = None;
         source
@@ -340,26 +441,42 @@ fn textures(source: &Source) -> Result<(ID3D11Texture2D, ID3D11Texture2D)> {
         desc.Usage = D3D11_USAGE_STAGING;
         desc.BindFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-        let mut staging = None;
+        let mut staging_a = None;
+        let mut staging_b = None;
         source
             .device
-            .CreateTexture2D(&desc, None, Some(&mut staging))?;
+            .CreateTexture2D(&desc, None, Some(&mut staging_a))?;
+        source
+            .device
+            .CreateTexture2D(&desc, None, Some(&mut staging_b))?;
         Ok((
             target,
-            staging.context("Preview readback texture is unavailable")?,
+            [
+                staging_a.context("Preview readback texture is unavailable")?,
+                staging_b.context("Preview readback texture is unavailable")?,
+            ],
         ))
     }
 }
 
-fn copy_frame(
+fn copy_to_staging(
     source: &Source,
     target: &ID3D11Texture2D,
     staging: &ID3D11Texture2D,
-) -> Result<Vec<u8>> {
+) -> Result<()> {
     source.transfer(target)?;
-    // SAFETY: The read-only staging texture is unmapped after the row copy.
+    // SAFETY: Both textures are owned by `source.device` on this worker thread.
     unsafe {
         source.context.CopyResource(staging, target);
+    }
+    Ok(())
+}
+
+fn read_staging(source: &Source, staging: &ID3D11Texture2D, rgba: &mut Vec<u8>) -> Result<()> {
+    rgba.resize(FRAME_BYTES, 255);
+    let row_bytes = (PREVIEW_WIDTH * 4) as usize;
+    // SAFETY: The read-only staging texture is unmapped after the row copy.
+    unsafe {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         source
             .context
@@ -368,13 +485,21 @@ fn copy_frame(
             mapped.pData.cast::<u8>(),
             mapped.RowPitch as usize * PREVIEW_HEIGHT as usize,
         );
-        let mut rgba = Vec::with_capacity((PREVIEW_WIDTH * PREVIEW_HEIGHT * 4) as usize);
-        for row in data.chunks_exact(mapped.RowPitch as usize) {
-            for bgra in row[..(PREVIEW_WIDTH * 4) as usize].as_chunks::<4>().0 {
-                rgba.extend_from_slice(&[bgra[2], bgra[1], bgra[0], 255]);
+        for (src_row, dst_row) in data
+            .chunks_exact(mapped.RowPitch as usize)
+            .zip(rgba.chunks_exact_mut(row_bytes))
+        {
+            for (bgra, out) in src_row[..row_bytes]
+                .chunks_exact(4)
+                .zip(dst_row.chunks_exact_mut(4))
+            {
+                out[0] = bgra[2];
+                out[1] = bgra[1];
+                out[2] = bgra[0];
+                out[3] = 255;
             }
         }
         source.context.Unmap(staging, 0);
-        Ok(rgba)
     }
+    Ok(())
 }

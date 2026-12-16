@@ -22,6 +22,9 @@ pub fn proxy_path(
     }
 
     let metadata = fs::metadata(source).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
     let modified = metadata
         .modified()
         .ok()?

@@ -14,7 +14,11 @@ use std::{
     io::{Cursor, Write},
     path::{Path, PathBuf},
     process::{Command as Process, Stdio},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -23,21 +27,22 @@ use anyhow::{Context, Result, bail};
 use m7wall_shared::{
     ALL_DISPLAYS, Command, Config, Display, Fps, Kind, RESUME_MESSAGE, Reply, Scaling, Snapshot,
     Wallpaper, config_dir, displays, dpi_awareness, listen, read_message, send, set_startup,
-    startup_enabled, write_message,
+    shaders::MAX_SHADER_BYTES, startup_enabled, validate_local_file, validate_safe_id,
+    validate_thumbnail_path, write_message,
 };
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
 };
 use windows::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetCurrentThread,
+    BELOW_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, GetCurrentThread,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-    PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetPriorityClass,
+    PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, ReleaseMutex, SetPriorityClass,
     SetProcessInformation, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
     THREAD_MODE_BACKGROUND_END,
 };
 use windows::Win32::{
-    Foundation::{HWND, LPARAM, WPARAM},
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, WPARAM},
     UI::{
         Input::KeyboardAndMouse::{
             MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_RIGHT,
@@ -45,6 +50,7 @@ use windows::Win32::{
         WindowsAndMessaging::*,
     },
 };
+use windows::core::w;
 
 const HOTKEY: i32 = 1;
 
@@ -77,13 +83,44 @@ fn run() -> Result<()> {
         }
         Some("--command-file") => {
             let path = args.next().context("A JSON command file is required")?;
-            let cmd = serde_json::from_slice(&fs::read(path)?)?;
+            let validated = validate_local_file(Path::new(&path), Some(2 * 1024 * 1024))?;
+            let cmd = serde_json::from_slice(&fs::read(validated)?)?;
             println!("{}", serde_json::to_string_pretty(&send(&cmd)?)?);
+            return Ok(());
+        }
+        Some("--exit") => {
+            let _ = send(&Command::Exit);
             return Ok(());
         }
         Some(_) => bail!("Unknown M7Wall command"),
         None => {}
     }
+    // Enforce a single daemon instance cleanly so logon + Studio launches never race on the pipe.
+    // SAFETY: Creates or opens a per-session named mutex for the daemon lifetime.
+    let mutex = unsafe { CreateMutexW(None, true, w!("Local\\M7WallpaperDaemon")) }
+        .context("Create M7Wall daemon singleton")?;
+    struct MutexGuard(windows::Win32::Foundation::HANDLE);
+    impl Drop for MutexGuard {
+        fn drop(&mut self) {
+            // SAFETY: Releases and closes the mutex acquired above.
+            unsafe {
+                let _ = ReleaseMutex(self.0);
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        let _ = unsafe { CloseHandle(mutex) };
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < wait_until {
+            if send(&Command::Status).is_ok() {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        return Ok(());
+    }
+    let _mutex_guard = MutexGuard(mutex);
     let listener = match listen() {
         Ok(listener) => listener,
         Err(_) if send(&Command::Status).is_ok() => return Ok(()),
@@ -314,35 +351,58 @@ impl Endpoint {
 
 fn pipe_loop(listener: interprocess::local_socket::Listener, endpoint: Endpoint) {
     use interprocess::local_socket::prelude::*;
+    const MAX_CONCURRENT_CLIENTS: usize = 16;
+    let active = Arc::new(AtomicUsize::new(0));
+    struct ActiveGuard(Arc<AtomicUsize>);
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
     for stream in listener.incoming() {
         // A failed accept must never end IPC; keep serving the next client.
         let Ok(stream) = stream else {
             thread::sleep(Duration::from_millis(50));
             continue;
         };
-        let Ok(command) = read_message(&stream) else {
+        if active.load(Ordering::Acquire) >= MAX_CONCURRENT_CLIENTS {
+            drop(stream);
+            thread::sleep(Duration::from_millis(20));
             continue;
-        };
-        let exit = matches!(command, Command::Exit);
-        let (tx, rx) = mpsc::sync_channel(1);
-        match command {
-            Command::Import(paths) => {
-                // Importing scans media and decodes thumbnails; run it off the
-                // accept loop so other clients stay responsive.
-                let endpoint = endpoint.clone();
-                thread::spawn(move || {
-                    endpoint.post(Request::Import(import_files(paths), tx));
-                });
+        }
+        active.fetch_add(1, Ordering::AcqRel);
+        let active_clone = active.clone();
+        let endpoint = endpoint.clone();
+        thread::spawn(move || {
+            let _guard = ActiveGuard(active_clone);
+            let Ok(command) = read_message(&stream) else {
+                return;
+            };
+            let exit = matches!(command, Command::Exit);
+            let is_import = matches!(command, Command::Import(_));
+            let (tx, rx) = mpsc::sync_channel(1);
+            match command {
+                Command::Import(paths) => {
+                    // Importing scans media and decodes thumbnails; run off-thread.
+                    let import_endpoint = endpoint.clone();
+                    thread::spawn(move || {
+                        import_endpoint.post(Request::Import(import_files(paths), tx));
+                    });
+                }
+                command => endpoint.post(Request::Pipe(command, tx)),
             }
-            command => endpoint.post(Request::Pipe(command, tx)),
-        }
-        if let Ok(reply) = rx.recv_timeout(Duration::from_secs(30)) {
-            let _ = write_message(&stream, &reply);
-        }
-        if exit {
-            endpoint.post(Request::Stop);
-            break;
-        }
+            let wait = if is_import {
+                Duration::from_secs(120)
+            } else {
+                Duration::from_secs(30)
+            };
+            if let Ok(reply) = rx.recv_timeout(wait) {
+                let _ = write_message(&stream, &reply);
+            }
+            if exit {
+                endpoint.post(Request::Stop);
+            }
+        });
     }
 }
 
@@ -437,6 +497,8 @@ struct Daemon {
     error: Option<String>,
     status: &'static str,
     retry: Option<Instant>,
+    retry_failures: u32,
+    last_watchdog: Instant,
     shell_request: Option<Instant>,
     legacy_shell_request: bool,
     hwnd: HWND,
@@ -459,6 +521,8 @@ impl Daemon {
             error: None,
             status: "Starting",
             retry: None,
+            retry_failures: 0,
+            last_watchdog: Instant::now(),
             shell_request: None,
             legacy_shell_request: false,
             hwnd,
@@ -485,32 +549,28 @@ impl Daemon {
             self.engine.take();
             self.audio.take();
             self.retry = None;
+            self.retry_failures = 0;
             self.error = None;
             return;
         }
-        // SAFETY: Reads the Explorer parent without changing it.
-        let parent_dead = self
-            .engine
-            .as_ref()
-            .is_some_and(|e| !unsafe { IsWindow(Some(e.parent)) }.as_bool());
+        if layout_changed {
+            self.retry_failures = 0;
+        }
         // Watchdog: re-attach when a wallpaper window ends up outside the
-        // desktop slot (Explorer restarts, sleep/resume, DPI changes).
-        let detached = self.engine.as_ref().is_some_and(|e| {
-            e.layers.iter().any(|l| {
-                // SAFETY: Read-only ancestor query on our own window.
-                let ancestor = unsafe { GetAncestor(l.window.0, GA_PARENT) };
-                ancestor.0.is_null() || ancestor != e.parent
-            })
-        });
-        if layout_changed || parent_dead || detached {
+        // desktop slot, hidden, or out of Z-order (Explorer restarts, sleep/resume, DPI changes).
+        let unhealthy = self.engine.as_ref().is_some_and(|e| !e.healthy());
+        if layout_changed || unhealthy {
             self.engine.take();
         }
-        if self.engine.is_none() && (changed || self.retry.is_none_or(|at| Instant::now() >= at)) {
+        if self.engine.is_none()
+            && (changed || layout_changed || self.retry.is_none_or(|at| Instant::now() >= at))
+        {
             match Engine::new(&self.config, &self.display_list, self.hwnd) {
                 Ok(mut engine) => {
                     self.queue_proxy_jobs(engine.take_proxy_jobs());
                     self.engine = Some(engine);
                     self.retry = None;
+                    self.retry_failures = 0;
                     self.error = None;
                 }
                 Err(error) => {
@@ -518,9 +578,9 @@ impl Daemon {
                     if self.error.as_ref() != Some(&detail) {
                         log_error(&detail);
                     }
-                    self.error = Some(detail);
+                    self.error = Some(detail.clone());
                     let now = Instant::now();
-                    let delay = if error.to_string().contains("Explorer") {
+                    let delay = if detail.contains("Explorer") && !detail.contains("elevated") {
                         if self
                             .shell_request
                             .is_none_or(|at| now - at >= Duration::from_secs(2))
@@ -531,7 +591,14 @@ impl Daemon {
                         }
                         Duration::from_millis(350)
                     } else {
-                        Duration::from_secs(3)
+                        self.retry_failures = self.retry_failures.saturating_add(1);
+                        let secs = match self.retry_failures {
+                            1 => 3,
+                            2 => 8,
+                            3 => 20,
+                            _ => 60,
+                        };
+                        Duration::from_secs(secs)
                     };
                     self.retry = Some(Instant::now() + delay);
                 }
@@ -616,6 +683,11 @@ impl Daemon {
         let now = Instant::now();
         if self.retry.is_some_and(|at| now >= at) {
             self.refresh();
+        } else if now.duration_since(self.last_watchdog) >= Duration::from_secs(2) {
+            self.last_watchdog = now;
+            if self.engine.as_ref().is_some_and(|e| !e.healthy()) {
+                self.refresh();
+            }
         }
         let Some(engine) = &mut self.engine else {
             return;
@@ -739,6 +811,9 @@ impl Daemon {
             Command::Status | Command::Exit => return Ok(None),
             Command::Import(_) => bail!("Import must be prepared by the media worker"),
             Command::Apply { id, display } => {
+                if !validate_safe_id(&id) {
+                    bail!("Invalid wallpaper identifier");
+                }
                 config
                     .wallpaper(&id)
                     .context("Wallpaper no longer exists")?;
@@ -759,6 +834,9 @@ impl Daemon {
                 Some("Wallpaper applied".into())
             }
             Command::Rename { id, title } => {
+                if !validate_safe_id(&id) {
+                    bail!("Invalid wallpaper identifier");
+                }
                 let title = title.trim();
                 if title.is_empty() || title.chars().count() > 100 {
                     bail!("Enter a name between 1 and 100 characters.");
@@ -767,11 +845,17 @@ impl Daemon {
                 None
             }
             Command::Favorite(id) => {
+                if !validate_safe_id(&id) {
+                    bail!("Invalid wallpaper identifier");
+                }
                 let wallpaper = item_mut(&mut config, &id)?;
                 wallpaper.favorite = !wallpaper.favorite;
                 None
             }
             Command::Remove(id) => {
+                if !validate_safe_id(&id) {
+                    bail!("Invalid wallpaper identifier");
+                }
                 let index = config
                     .library
                     .iter()
@@ -836,10 +920,16 @@ impl Daemon {
                 None
             }
             Command::SetAudioGain(value) => {
+                if !value.is_finite() {
+                    bail!("Audio reactivity gain must be a finite number.");
+                }
                 config.audio_gain = value.clamp(0.0, 3.0);
                 None
             }
             Command::SetShaderSpeed(value) => {
+                if !value.is_finite() {
+                    bail!("Shader speed must be a finite number.");
+                }
                 config.shader_speed = value.clamp(0.1, 3.0);
                 None
             }
@@ -902,13 +992,14 @@ impl Daemon {
         if rebuild {
             self.engine = replacement;
             self.retry = None;
+            self.retry_failures = 0;
             self.error = None;
         }
         self.queue_proxy_jobs(replacement_jobs);
         if let Some(path) = deleted_thumbnail
-            && config_dir().is_ok_and(|dir| path.parent() == Some(dir.join("thumbnails").as_path()))
+            && let Some(safe) = validate_thumbnail_path(&path)
         {
-            let _ = fs::remove_file(path);
+            let _ = fs::remove_file(safe);
         }
         self.update_hotkey();
         self.refresh();
@@ -977,7 +1068,11 @@ fn import_files(paths: Vec<PathBuf>) -> Result<Vec<Wallpaper>> {
     let _media = paths
         .iter()
         .any(|path| Kind::from_path(path).is_ok_and(Kind::video))
-        .then(video::MediaRuntime::start)
+        .then(|| {
+            video::MediaRuntime::start().context(
+                "Windows Media Foundation is unavailable. Install the Windows Media Feature Pack to use video wallpapers.",
+            )
+        })
         .transpose()?;
     let mut items = Vec::new();
     for path in paths {
@@ -994,18 +1089,25 @@ fn import_files(paths: Vec<PathBuf>) -> Result<Vec<Wallpaper>> {
 }
 
 fn prepare_item(path: &Path, directory: &Path) -> Result<Wallpaper> {
-    if !path.is_file() {
-        bail!("The file does not exist");
-    }
-    let path = regular_path(&fs::canonicalize(path)?);
-    let kind = Kind::from_path(&path)?;
+    const MAX_VIDEO_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    let kind = Kind::from_path(path)?;
+    let max_bytes = if kind.shader() {
+        MAX_SHADER_BYTES
+    } else {
+        MAX_VIDEO_BYTES
+    };
+    let path = validate_local_file(path, Some(max_bytes))?;
     let title: String = path
         .file_stem()
         .context("The wallpaper needs a filename")?
         .to_string_lossy()
+        .trim()
         .chars()
         .take(100)
         .collect();
+    if title.is_empty() {
+        bail!("The wallpaper needs a filename");
+    }
     let thumbnail = tempfile::Builder::new()
         .prefix("wall-")
         .suffix(".png")
@@ -1036,23 +1138,6 @@ fn prepare_item(path: &Path, directory: &Path) -> Result<Wallpaper> {
     Ok(item)
 }
 
-fn regular_path(path: &Path) -> PathBuf {
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    let units: Vec<_> = path.as_os_str().encode_wide().collect();
-    const UNC: &[u16] = &[92, 92, 63, 92, 85, 78, 67, 92];
-    const VERBATIM: &[u16] = &[92, 92, 63, 92];
-    if let Some(rest) = units.strip_prefix(UNC) {
-        let name: Vec<_> = [92, 92].into_iter().chain(rest.iter().copied()).collect();
-        PathBuf::from(std::ffi::OsString::from_wide(&name))
-    } else if let Some(rest) = units.strip_prefix(VERBATIM)
-        && rest.get(1) == Some(&(b':' as u16))
-    {
-        PathBuf::from(std::ffi::OsString::from_wide(rest))
-    } else {
-        path.to_owned()
-    }
-}
-
 enum LayerKind {
     Shader(Box<shader::DesktopShader>),
     Video(Box<video::DesktopVideo>, Option<f32>),
@@ -1066,7 +1151,7 @@ struct Layer {
 }
 
 struct Engine {
-    parent: HWND,
+    slot: shell::DesktopSlot,
     layers: Vec<Layer>,
     proxy_jobs: Vec<proxy::Job>,
     /// Weak-GPU profile: lower proxy ceiling and a 30 FPS cap.
@@ -1075,16 +1160,18 @@ struct Engine {
 
 impl Engine {
     fn new(config: &Config, displays: &[Display], host: HWND) -> Result<Self> {
-        let slot = shell::desktop_slot()?;
+        let slot = shell::ensure_desktop_slot()?;
         let lite = video::dedicated_vram_mb().is_some_and(|mb| mb < 2048);
         let mut layers = Vec::new();
         let mut proxy_jobs = Vec::new();
+        let mut shared_gpu: Option<Arc<shader::Gpu>> = None;
         if config.scaling == Scaling::Span {
             let bounds = shell::span(displays).context("No connected display")?;
             let item = config
                 .wallpaper(&config.current)
                 .context("No wallpaper selected")?;
-            let (layer, job) = Self::layer(host, bounds, config, item, true, lite)?;
+            let (layer, job) =
+                Self::layer(host, bounds, config, item, true, lite, &mut shared_gpu)?;
             layers.push(layer);
             proxy_jobs.extend(job);
         } else {
@@ -1092,8 +1179,15 @@ impl Engine {
             for display in displays {
                 if let Some(item) = config.wallpaper(config.assigned(&display.id)) {
                     let audio = item.kind.video() && !sound;
-                    let (layer, job) =
-                        Self::layer(host, display.into(), config, item, audio, lite)?;
+                    let (layer, job) = Self::layer(
+                        host,
+                        display.into(),
+                        config,
+                        item,
+                        audio,
+                        lite,
+                        &mut shared_gpu,
+                    )?;
                     layers.push(layer);
                     proxy_jobs.extend(job);
                     sound |= audio;
@@ -1111,11 +1205,17 @@ impl Engine {
             let _ = unsafe { ShowWindow(layer.window.0, SW_SHOWNOACTIVATE) };
         }
         Ok(Self {
-            parent: slot.hwnd(),
+            slot,
             layers,
             proxy_jobs,
             lite,
         })
+    }
+
+    fn healthy(&self) -> bool {
+        self.layers
+            .iter()
+            .all(|layer| shell::slot_healthy(self.slot, &layer.window))
     }
 
     fn layer(
@@ -1125,17 +1225,19 @@ impl Engine {
         item: &Wallpaper,
         audio: bool,
         lite: bool,
+        shared_gpu: &mut Option<Arc<shader::Gpu>>,
     ) -> Result<(Layer, Option<proxy::Job>)> {
         let window = shell::wallpaper_window(host, bounds)?;
         let (kind, proxy_job) = if item.kind.shader() {
-            (
-                LayerKind::Shader(Box::new(shader::DesktopShader::new(
-                    window.0, bounds, item,
-                )?)),
-                None,
-            )
+            let (desktop_shader, gpu) =
+                shader::DesktopShader::new(shared_gpu.as_ref(), window.0, bounds, item, lite)?;
+            if shared_gpu.is_none() {
+                *shared_gpu = Some(gpu);
+            }
+            (LayerKind::Shader(Box::new(desktop_shader)), None)
         } else {
-            let source = item.path.as_deref().context("Video has no file path")?;
+            let raw_source = item.path.as_deref().context("Video has no file path")?;
+            let source = validate_local_file(raw_source, None)?;
             // Weak GPUs get a lower proxy ceiling so decode stays cheap.
             let (plan_w, plan_h) = if lite {
                 proxy::fit_bounds(bounds.width, bounds.height, 1280, 720)
@@ -1144,7 +1246,7 @@ impl Engine {
             };
             let plan = proxy::plan(
                 &item.id,
-                source,
+                &source,
                 item.width,
                 item.height,
                 plan_w,
@@ -1152,7 +1254,7 @@ impl Engine {
                 item.fps,
             );
             let (playback_path, proxy_job) = plan.map_or_else(
-                || (source.to_owned(), None),
+                || (source.clone(), None),
                 |plan| (plan.playback_path, plan.job),
             );
             let open = |path: &Path| {
@@ -1171,7 +1273,7 @@ impl Engine {
                     // The cached proxy is unreadable; remove it so it is rebuilt
                     // from the source instead of stalling every retry.
                     let _ = fs::remove_file(&playback_path);
-                    open(source)?
+                    open(&source)?
                 }
                 result => result?,
             };
@@ -1218,18 +1320,12 @@ impl Engine {
                 Fps::Sixty => 60.0,
                 Fps::Auto => match layer.kind {
                     LayerKind::Shader(_) => 30.0,
-                    LayerKind::Video(_, fps) => f64::from(fps.unwrap_or(30.0).clamp(1.0, 240.0)),
+                    LayerKind::Video(_, fps) => f64::from(fps.unwrap_or(30.0).clamp(1.0, 60.0)),
                 },
             }
             .min(if self.lite { 30.0 } else { f64::INFINITY })
                 * f64::from(scale.max(1.0 / 6.0));
-            // Check between source frames when the frame cap allows their full rate.
-            let poll_hz = match layer.kind {
-                LayerKind::Video(_, Some(source)) if f64::from(source) <= fps + 0.01 => {
-                    (2.0 * f64::from(source)).clamp(1.0, 240.0)
-                }
-                _ => fps,
-            };
+            let poll_hz = fps.clamp(1.0, 60.0);
             let period = Duration::from_secs_f64(poll_hz.recip());
             let next = layer.next_frame + period;
             layer.next_frame = if next > now { next } else { now + period };

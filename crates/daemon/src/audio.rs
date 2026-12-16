@@ -45,11 +45,15 @@ impl Audio {
                         let remaining = backoff.saturating_sub(attempt.elapsed());
                         let mut waited = Duration::ZERO;
                         while waited < remaining && !state.0.load(Ordering::Acquire) {
-                            let step = remaining.min(Duration::from_millis(100));
+                            let step = (remaining - waited).min(Duration::from_millis(100));
                             thread::sleep(step);
                             waited += step;
                         }
-                        backoff = (backoff * 2).min(Duration::from_secs(5));
+                        if attempt.elapsed() >= Duration::from_secs(10) {
+                            backoff = Duration::from_millis(500);
+                        } else {
+                            backoff = (backoff * 2).min(Duration::from_secs(5));
+                        }
                     }
                 }
             }
@@ -62,8 +66,20 @@ impl Audio {
     }
 
     pub fn levels(&self, gain: f32) -> [f32; 4] {
+        let gain = if gain.is_finite() {
+            gain.clamp(0.0, 3.0)
+        } else {
+            1.0
+        };
         self.levels.0.lock().map_or([0.0; 4], |levels| {
-            levels.map(|level| (level * gain).clamp(0.0, 1.0))
+            levels.map(|level| {
+                let scaled = level * gain;
+                if scaled.is_finite() {
+                    scaled.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
         })
     }
 
@@ -92,7 +108,6 @@ fn capture(stop: &AtomicBool, levels: &Levels) -> Result<()> {
         }
     }
     wasapi::initialize_mta().ok()?;
-    let _apartment = Apartment;
     let _apartment = Apartment;
     let enumerator = DeviceEnumerator::new()?;
     let device = enumerator.get_default_device(Direction::Render)?;
@@ -137,13 +152,15 @@ fn capture(stop: &AtomicBool, levels: &Levels) -> Result<()> {
         }
         while reader.get_next_packet_size()?.unwrap_or(0) > 0 {
             let (count, info) = reader.read_from_device(&mut data)?;
-            for frame in data[..count as usize * 8].as_chunks::<8>().0 {
+            let byte_len = (count as usize).saturating_mul(8).min(data.len());
+            for frame in data[..byte_len].as_chunks::<8>().0 {
                 let sample = if info.flags.silent {
                     0.0
                 } else {
                     let left = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
                     let right = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
-                    (left + right) * 0.5
+                    let avg = (left + right) * 0.5;
+                    if avg.is_finite() { avg } else { 0.0 }
                 };
                 spectrum[written] = Complex32::new(sample.clamp(-1.0, 1.0) * window[written], 0.0);
                 written += 1;
@@ -166,8 +183,14 @@ fn capture(stop: &AtomicBool, levels: &Levels) -> Result<()> {
                     band(1, 511) * 8.0,
                 ];
                 if let Ok(mut current) = levels.0.lock() {
-                    *current =
-                        std::array::from_fn(|i| (0.4 * current[i] + 0.6 * v[i]).clamp(0.0, 1.0));
+                    *current = std::array::from_fn(|i| {
+                        let mixed = 0.4 * current[i] + 0.6 * v[i];
+                        if mixed.is_finite() {
+                            mixed.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    });
                 }
                 written = 0;
             }
