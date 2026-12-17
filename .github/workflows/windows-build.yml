@@ -74,20 +74,20 @@ jobs:
           NOTES: |-
             ## M7Wallpaper ${{ github.ref_name }}
 
-            Native Rust live wallpapers for Windows 11 x64 — your videos and shaders, feather-light.
+            Native Rust live wallpapers for Windows 10 (1809+) and Windows 11 x64 — videos and shaders, standalone setup (no VC++ Redistributable required).
 
             ### Install
-            Download `M7Wallpaper-Setup.exe`, run it (per-user, no admin), and set your first wallpaper from Studio → Library.
+            Download `M7Wallpaper-Setup.exe`, run it (per-user, no admin), and choose from the 3 pre-loaded shaders or import your own videos/shaders in Studio.
             Verify checksum: `Get-FileHash M7Wallpaper-Setup.exe` should match `SHA256SUMS.txt`.
 
-            ### Highlights
-            - Adaptive frame governor: steps playback 30 → 15 → 5 FPS under GPU pressure, back up when idle
-            - Auto-pause for fullscreen apps and optional battery pause
-            - Windows 11 24H2+ raised-desktop support with automatic re-attach
-            - EcoQoS scheduling and display-sized video proxies (4K source ≈ 0.4% CPU measured)
-            - Three shader examples: anime_multiverse, nebula_drift, synthwave_grid
+            ### What's New in ${{ github.ref_name }}
+            - **Universal Windows 10/11 & Modified OS support**: reliable desktop parenting across Windows 10 (1809+), Windows 11 24H2–26H2, and modified builds (e.g. AtlasOS/ReviOS with animations disabled)
+            - **All-GPU & Codec resilience**: DX12, Vulkan, OpenGL, and WARP fallbacks, hardware-accelerated proxy encoding (`MF_TRANSCODE_TOPOLOGYMODE_HARDWARE_ALLOWED`), silent-video & optional `ffmpeg` fallback
+            - **Full-screen sizing & multi-DPI fixes**: fixed partial/half-screen rendering on integrated GPUs and mixed-DPI setups
+            - **Studio UI & reliability**: fixed 1120×680 window, overlap-free hover/menus, non-transparent fallback, and 3 pre-loaded example shaders (`anime_multiverse`, `nebula_drift`, `synthwave_grid`)
+            - **Audio & Sleep/Wake**: native WASAPI mix-format fallback and automatic GPU surface loss recovery
 
-            Requires Windows 11 x64. First download may trigger an antivirus notice while the installer builds reputation — report a false positive at avast.com/false-positive.php if blocked.
+            Requires Windows 10 (1809+) or Windows 11 x64. Unsigned releases may trigger generic heuristic notices in some AV scanners while building reputation.
         run: |
           printf '%s\n' "$NOTES" > release-notes.md
           gh release view "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
