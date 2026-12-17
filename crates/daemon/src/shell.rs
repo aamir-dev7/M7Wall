@@ -194,26 +194,47 @@ fn has_progman_worker(progman: HWND) -> bool {
     unsafe { FindWindowExW(Some(progman), None, w!("WorkerW"), None).is_ok() }
 }
 
-unsafe fn usable_worker(hwnd: HWND) -> bool {
+unsafe fn window_size(hwnd: HWND) -> (i32, i32) {
+    let mut rect = RECT::default();
+    // SAFETY: Read-only window rect query.
+    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+        (
+            (rect.right - rect.left).max(1),
+            (rect.bottom - rect.top).max(1),
+        )
+    } else {
+        (1, 1)
+    }
+}
+
+unsafe fn usable_worker(hwnd: HWND, min_width: i32, min_height: i32) -> bool {
     // SAFETY: Read-only window state and client rect query.
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
             return false;
         }
         let mut rect = RECT::default();
-        GetClientRect(hwnd, &mut rect).is_ok() && rect.right > rect.left && rect.bottom > rect.top
+        GetClientRect(hwnd, &mut rect).is_ok()
+            && (rect.right - rect.left) >= min_width.max(1)
+            && (rect.bottom - rect.top) >= min_height.max(1)
     }
 }
 
 pub fn desktop_slot() -> Result<DesktopSlot> {
+    struct ScanArgs {
+        worker: HWND,
+        min_width: i32,
+        min_height: i32,
+    }
     unsafe extern "system" fn scan(window: HWND, param: LPARAM) -> BOOL {
         // SAFETY: EnumWindows calls back before result storage is dropped.
         unsafe {
+            let args = &mut *(param.0 as *mut ScanArgs);
             if FindWindowExW(Some(window), None, w!("SHELLDLL_DefView"), None).is_ok() {
                 let mut cur = window;
                 while let Ok(worker) = FindWindowExW(None, Some(cur), w!("WorkerW"), None) {
-                    if usable_worker(worker) {
-                        *(param.0 as *mut HWND) = worker;
+                    if usable_worker(worker, args.min_width, args.min_height) {
+                        args.worker = worker;
                         return BOOL(0);
                     }
                     if worker == cur {
@@ -229,6 +250,9 @@ pub fn desktop_slot() -> Result<DesktopSlot> {
     unsafe {
         let progman =
             FindWindowW(w!("Progman"), None).context("Windows Explorer desktop is unavailable")?;
+        let (prog_w, prog_h) = window_size(progman);
+        let min_w = (prog_w * 9 / 10).max(320);
+        let min_h = (prog_h * 9 / 10).max(240);
         // Prefer Raised Desktop (Windows 11 24H2/25H2+) when Progman carries
         // WS_EX_NOREDIRECTIONBITMAP, hosts SHELLDLL_DefView directly, and has
         // already spawned its child WorkerW via 0x052C: without that WorkerW,
@@ -246,16 +270,20 @@ pub fn desktop_slot() -> Result<DesktopSlot> {
         }
         // Classic Windows 10 / Windows 11 22H2-23H2: top-level WorkerW sibling
         // behind the WorkerW hosting SHELLDLL_DefView.
-        let mut found = HWND(null_mut());
-        let _ = EnumWindows(Some(scan), LPARAM(&mut found as *mut HWND as isize));
-        if !found.0.is_null() {
-            return Ok(DesktopSlot::WorkerW(found));
+        let mut args = ScanArgs {
+            worker: HWND(null_mut()),
+            min_width: min_w,
+            min_height: min_h,
+        };
+        let _ = EnumWindows(Some(scan), LPARAM(&mut args as *mut ScanArgs as isize));
+        if !args.worker.0.is_null() {
+            return Ok(DesktopSlot::WorkerW(args.worker));
         }
-        // Fallback: visible WorkerW child positioned behind SHELLDLL_DefView inside Progman.
+        // Fallback: visible full-desktop WorkerW child positioned behind SHELLDLL_DefView inside Progman.
         if let Ok(icons) = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None) {
             let mut cur = icons;
             while let Ok(worker) = FindWindowExW(Some(progman), Some(cur), w!("WorkerW"), None) {
-                if usable_worker(worker) {
+                if usable_worker(worker, min_w, min_h) {
                     return Ok(DesktopSlot::WorkerW(worker));
                 }
                 if worker == cur {
@@ -436,6 +464,22 @@ pub fn attach(window: &Window, slot: DesktopSlot, bounds: Bounds) -> Result<()> 
                     SWP_FRAMECHANGED | SWP_NOACTIVATE,
                 )?;
             }
+        }
+        // Re-apply physical dimensions if mixed-DPI parent transition shifted bounds.
+        let mut actual = RECT::default();
+        if GetWindowRect(window.0, &mut actual).is_ok()
+            && (((actual.right - actual.left) - w).abs() > 1
+                || ((actual.bottom - actual.top) - h).abs() > 1)
+        {
+            let _ = SetWindowPos(
+                window.0,
+                None,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
         }
     }
     Ok(())

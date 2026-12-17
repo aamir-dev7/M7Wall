@@ -302,19 +302,45 @@ pub struct DesktopShader {
     occlusion: Cell<(Instant, bool)>,
 }
 
-fn capped_render_size(width: u32, height: u32, lite: bool, max_dim: u32) -> (u32, u32) {
-    let (max_w, max_h) = if lite { (1280, 720) } else { (1920, 1080) };
-    let max_w = max_w.min(max_dim.max(1));
-    let max_h = max_h.min(max_dim.max(1));
-    let w = width.max(1);
-    let h = height.max(1);
+fn client_dimensions(hwnd: HWND, fallback: Bounds) -> (u32, u32) {
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    // SAFETY: Read-only client rect query on a live daemon-owned window.
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect) }.is_ok() {
+        let w = rect.right.saturating_sub(rect.left);
+        let h = rect.bottom.saturating_sub(rect.top);
+        if w > 0 && h > 0 {
+            return (w as u32, h as u32);
+        }
+    }
+    (fallback.width.max(1), fallback.height.max(1))
+}
+
+fn surface_render_size(
+    width: u32,
+    height: u32,
+    backend: Backend,
+    lite: bool,
+    max_dim: u32,
+) -> (u32, u32) {
+    let max_dim = max_dim.max(1);
+    let w = width.clamp(1, max_dim);
+    let h = height.clamp(1, max_dim);
+    // Vulkan and OpenGL swapchains render 1:1 into the window without stretching,
+    // so only cap when DXGI_SCALING_STRETCH (DX12) handles upscale cleanly, and
+    // keep 1080p native on non-4K monitors to prevent half/corner-clipped output.
+    if backend != Backend::Dx12 || (!lite && w <= 1920 && h <= 1080) {
+        return (w, h);
+    }
+    let (max_w, max_h) = if lite { (1920, 1080) } else { (2560, 1440) };
+    let max_w = max_w.min(max_dim);
+    let max_h = max_h.min(max_dim);
     if w <= max_w && h <= max_h {
         return (w, h);
     }
     let scale = (max_w as f64 / w as f64).min(max_h as f64 / h as f64);
     (
-        ((w as f64 * scale).round() as u32).clamp(1, max_dim.max(1)),
-        ((h as f64 * scale).round() as u32).clamp(1, max_dim.max(1)),
+        ((w as f64 * scale).round() as u32).clamp(1, max_dim),
+        ((h as f64 * scale).round() as u32).clamp(1, max_dim),
     )
 }
 
@@ -368,8 +394,9 @@ impl DesktopShader {
                 DeviceType::IntegratedGpu | DeviceType::Cpu | DeviceType::VirtualGpu
             );
         let max_dim = gpu.device.limits().max_texture_dimension_2d;
+        let (client_w, client_h) = client_dimensions(hwnd_raw, bounds);
         let (render_w, render_h) =
-            capped_render_size(bounds.width, bounds.height, effective_lite, max_dim);
+            surface_render_size(client_w, client_h, info.backend, effective_lite, max_dim);
         let mut surface_config = surface
             .get_default_config(&gpu.adapter, render_w, render_h)
             .context("Wallpaper surface is incompatible with this GPU")?;
