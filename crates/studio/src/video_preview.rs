@@ -16,9 +16,9 @@ use eframe::egui::{
     ColorImage, Context, CornerRadius, Image, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 use windows::Win32::{
-    Foundation::{HMODULE, RECT},
+    Foundation::{HMODULE, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK},
     Graphics::{
-        Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+        Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
         Direct3D11::*,
         Dxgi::{Common::*, IDXGIDevice1},
     },
@@ -230,21 +230,32 @@ fn emit_frame(state: &WorkerState<'_>, rgba: Vec<u8>) {
     }
 }
 
-struct MediaRuntime;
+struct MediaRuntime {
+    com_initialized: bool,
+}
 
 impl MediaRuntime {
     fn start() -> Result<Self> {
         // SAFETY: This worker owns COM and calls Media Foundation on its thread.
         unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED)
-                .ok()
-                .context("Initialize preview COM")?;
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let com_initialized = if hr == S_OK || hr == S_FALSE {
+                true
+            } else if hr == RPC_E_CHANGED_MODE {
+                // Keep running when the caller thread already initialized COM as STA.
+                false
+            } else {
+                hr.ok().context("Initialize preview COM")?;
+                true
+            };
             if let Err(error) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
-                CoUninitialize();
+                if com_initialized {
+                    CoUninitialize();
+                }
                 return Err(error.into());
             }
+            Ok(Self { com_initialized })
         }
-        Ok(Self)
     }
 }
 
@@ -253,7 +264,9 @@ impl Drop for MediaRuntime {
         // SAFETY: Media Foundation objects drop before this worker guard.
         unsafe {
             let _ = MFShutdown();
-            CoUninitialize();
+            if self.com_initialized {
+                CoUninitialize();
+            }
         }
     }
 }
@@ -278,25 +291,52 @@ struct Source {
     source_rect: MFVideoNormalizedRect,
 }
 
+unsafe fn try_d3d11_device(
+    driver: D3D_DRIVER_TYPE,
+    flags: D3D11_CREATE_DEVICE_FLAG,
+) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+    let (mut device, mut context) = (None, None);
+    // SAFETY: Caller ensures D3D11 runtime is available and output pointers live for the call.
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            driver,
+            HMODULE::default(),
+            flags,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+        .ok()?;
+    }
+    Some((device?, context?))
+}
+
+fn create_preview_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let bgra_video = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    let bgra_only = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    let attempts = [
+        (D3D_DRIVER_TYPE_HARDWARE, bgra_video),
+        (D3D_DRIVER_TYPE_HARDWARE, bgra_only),
+        (D3D_DRIVER_TYPE_WARP, bgra_video),
+        (D3D_DRIVER_TYPE_WARP, bgra_only),
+    ];
+    for (driver, flags) in attempts {
+        // SAFETY: Output pointers and arguments are valid for each synchronous attempt.
+        if let Some(pair) = unsafe { try_d3d11_device(driver, flags) } {
+            return Ok(pair);
+        }
+    }
+    anyhow::bail!("Create preview Direct3D device: no compatible hardware or WARP adapter found")
+}
+
 impl Source {
     fn new(path: &Path, size: [u32; 2]) -> Result<Self> {
+        let (device, context) = create_preview_d3d11_device()?;
         // SAFETY: COM/MF are active and output pointers stay live for the calls.
         unsafe {
-            let (mut device, mut context) = (None, None);
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-            .context("Create preview Direct3D device")?;
-            let device = device.context("Preview Direct3D device is unavailable")?;
-            let context = context.context("Preview Direct3D context is unavailable")?;
             if let Ok(dxgi1) = device.cast::<IDXGIDevice1>() {
                 let _ = dxgi1.SetMaximumFrameLatency(1);
             }

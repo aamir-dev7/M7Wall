@@ -12,8 +12,8 @@ use anyhow::{Context, Result, bail};
 use m7wall_shared::{
     Config, Kind, Scaling, Wallpaper,
     shaders::{
-        MAX_SHADER_BYTES, VERTEX, VERTEX_HLSL, compile_hlsl, read_hlsl, uniforms,
-        validate_wgsl_source,
+        MAX_SHADER_BYTES, VERTEX, VERTEX_HLSL, compile_hlsl, find_precompiled_spirv, read_hlsl,
+        uniforms, validate_wgsl_source,
     },
     validate_local_file,
 };
@@ -25,7 +25,11 @@ use windows::Win32::{
     Foundation::{HWND, POINT},
     UI::{
         Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
-        WindowsAndMessaging::GetCursorPos,
+        WindowsAndMessaging::{
+            GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+            WS_EX_NOREDIRECTIONBITMAP,
+        },
     },
 };
 
@@ -51,12 +55,15 @@ impl Code {
             validate_wgsl_source(&source)?;
             return Ok(Self::Wgsl(source));
         }
+        let source = read_hlsl(&path)?;
+        if let Some(words) = find_precompiled_spirv(&path) {
+            return Ok(Self::SpirV(words));
+        }
         match compile_hlsl(&path) {
             Ok(words) => Ok(Self::SpirV(words)),
-            Err(dxc_err) if allow_passthrough => {
+            Err(_) if allow_passthrough => {
                 // Universal Windows fallback: compile HLSL in-process via built-in d3dcompiler_47.dll
                 // when no SPIR-V-capable dxc.exe is present on the user's machine.
-                let source = read_hlsl(&path).map_err(|_| dxc_err)?;
                 Ok(Self::Hlsl(source))
             }
             Err(dxc_err) => Err(dxc_err),
@@ -74,7 +81,7 @@ pub(crate) struct Gpu {
 impl Gpu {
     pub(crate) fn instance() -> Instance {
         let mut desc = InstanceDescriptor::new_without_display_handle();
-        desc.backends = Backends::DX12;
+        desc.backends = Backends::DX12 | Backends::VULKAN | Backends::GL;
         Instance::new(desc)
     }
 
@@ -91,7 +98,15 @@ impl Gpu {
                 ..Default::default()
             }))
         })
-        .context("No Direct3D 12 adapter found")?;
+        .or_else(|_| {
+            pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
+                power_preference: PowerPreference::None,
+                compatible_surface: surface,
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+        })
+        .context("No compatible graphics adapter found")?;
         let required_features = if adapter.features().contains(Features::PASSTHROUGH_SHADERS) {
             Features::PASSTHROUGH_SHADERS
         } else {
@@ -326,6 +341,27 @@ impl DesktopShader {
             _ => Arc::new(Gpu::new(instance, Some(&surface))?),
         };
         let info = gpu.adapter.get_info();
+        if info.backend == Backend::Gl {
+            // OpenGL/WGL presents via GDI redirection and is invisible when
+            // WS_EX_NOREDIRECTIONBITMAP is set on the target window.
+            // SAFETY: hwnd_raw is a live daemon-owned child window on this thread.
+            unsafe {
+                let ex_style = GetWindowLongPtrW(hwnd_raw, GWL_EXSTYLE);
+                let stripped = ex_style & !(WS_EX_NOREDIRECTIONBITMAP.0 as isize);
+                if stripped != ex_style {
+                    SetWindowLongPtrW(hwnd_raw, GWL_EXSTYLE, stripped);
+                    let _ = SetWindowPos(
+                        hwnd_raw,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                }
+            }
+        }
         let effective_lite = lite
             || matches!(
                 info.device_type,
@@ -345,21 +381,21 @@ impl DesktopShader {
         surface_config.present_mode = PresentMode::Fifo;
         surface.configure(&gpu.device, &surface_config);
         let shader = Shader::new(&gpu, item, surface_config.format)?;
-        Ok((
-            Self {
-                hwnd: hwnd_raw,
-                surface,
-                surface_config,
-                shader,
-                gpu: gpu.clone(),
-                started: Instant::now(),
-                source_aspect: item.width as f32 / item.height.max(1) as f32,
-                origin: [bounds.x, bounds.y],
-                window_size: [bounds.width.max(1), bounds.height.max(1)],
-                occlusion: Cell::new((Instant::now() - OCCLUSION_POLL_INTERVAL, false)),
-            },
-            gpu,
-        ))
+        let desktop = Self {
+            hwnd: hwnd_raw,
+            surface,
+            surface_config,
+            shader,
+            gpu: gpu.clone(),
+            started: Instant::now(),
+            source_aspect: item.width as f32 / item.height.max(1) as f32,
+            origin: [bounds.x, bounds.y],
+            window_size: [bounds.width.max(1), bounds.height.max(1)],
+            occlusion: Cell::new((Instant::now() - OCCLUSION_POLL_INTERVAL, false)),
+        };
+        // Present frame 0 before ShowWindow so newly attached surfaces never flash blank.
+        desktop.draw_inner(&Config::default(), [0.0; 4], false)?;
+        Ok((desktop, gpu))
     }
 
     fn is_occluded(&self) -> bool {
@@ -373,7 +409,14 @@ impl DesktopShader {
     }
 
     pub fn draw(&self, config: &Config, audio: [f32; 4]) -> Result<()> {
-        if self.surface_config.width == 0 || self.surface_config.height == 0 || self.is_occluded() {
+        self.draw_inner(config, audio, true)
+    }
+
+    fn draw_inner(&self, config: &Config, audio: [f32; 4], check_occlusion: bool) -> Result<()> {
+        if self.surface_config.width == 0
+            || self.surface_config.height == 0
+            || (check_occlusion && self.is_occluded())
+        {
             return Ok(());
         }
         use CurrentSurfaceTexture::*;

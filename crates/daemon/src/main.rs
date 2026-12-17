@@ -26,9 +26,10 @@ use std::{
 use anyhow::{Context, Result, bail};
 use m7wall_shared::{
     ALL_DISPLAYS, Command, Config, Display, Fps, Kind, RESUME_MESSAGE, Reply, Scaling, Snapshot,
-    Wallpaper, config_dir, displays, dpi_awareness, listen, read_message, send, set_startup,
-    shaders::MAX_SHADER_BYTES, startup_enabled, validate_local_file, validate_safe_id,
-    validate_thumbnail_path, write_message,
+    Wallpaper, config_dir, config_path, displays, dpi_awareness, listen, read_message, send,
+    set_startup,
+    shaders::{MAX_SHADER_BYTES, read_hlsl},
+    startup_enabled, validate_local_file, validate_safe_id, validate_thumbnail_path, write_message,
 };
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
@@ -149,6 +150,7 @@ fn run() -> Result<()> {
             std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
         )
     };
+    let config_missing = config_path().map(|path| !path.exists()).unwrap_or(false);
     let config = Config::load()?;
     // Re-write the logon task when it already exists so upgraded installs
     // pick up new task settings without reinstalling.
@@ -167,6 +169,7 @@ fn run() -> Result<()> {
     let tray = Tray::new(endpoint.clone(), !config.library.is_empty())?;
     let proxy_endpoint = endpoint.clone();
     let startup_endpoint = endpoint.clone();
+    let seed_endpoint = endpoint.clone();
     thread::spawn(move || pipe_loop(listener, endpoint));
     let (proxy_tx, proxy_rx) = mpsc::channel();
     thread::Builder::new()
@@ -201,10 +204,29 @@ fn run() -> Result<()> {
                 }
             }
         })?;
+    let needs_seed = !config.seeded_examples || config_missing;
+    let existing_paths: HashSet<String> = config
+        .library
+        .iter()
+        .filter_map(|item| {
+            item.path
+                .as_ref()
+                .map(|path| path.to_string_lossy().to_ascii_lowercase())
+        })
+        .collect();
     let mut daemon = Daemon::new(config, hwnd, proxy_tx);
     daemon.update_hotkey();
     daemon.refresh();
     thread::spawn(move || startup_endpoint.post(Request::Startup(startup_enabled())));
+    if needs_seed {
+        let _ = thread::Builder::new()
+            .name("M7Wallpaper seed".into())
+            .spawn(move || {
+                if let Some((items, dir_present)) = seed_example_items(&existing_paths) {
+                    seed_endpoint.post(Request::SeedExamples { items, dir_present });
+                }
+            });
+    }
     let mut running = true;
     let mut tray_paused = false;
     let mut tray_has_wallpapers = !daemon.config.library.is_empty();
@@ -245,9 +267,13 @@ fn run() -> Result<()> {
                     let _ = reply.send(daemon.reply(result));
                 }
                 Request::Stop => running = false,
-                Request::Import(items, reply) => {
-                    let result = items.and_then(|items| daemon.save_import(items));
+                Request::Import(result, reply) => {
+                    let result =
+                        result.and_then(|(items, errors)| daemon.save_import(items, errors));
                     let _ = reply.send(daemon.reply(result));
+                }
+                Request::SeedExamples { items, dir_present } => {
+                    daemon.seed_examples(items, dir_present);
                 }
                 Request::ProxyReady(job, result) => daemon.proxy_finished(job, result),
                 Request::Startup(enabled) => daemon.startup = enabled,
@@ -320,7 +346,11 @@ type PipeReply = mpsc::SyncSender<Reply>;
 
 enum Request {
     Pipe(Command, PipeReply),
-    Import(Result<Vec<Wallpaper>>, PipeReply),
+    Import(Result<(Vec<Wallpaper>, Vec<String>)>, PipeReply),
+    SeedExamples {
+        items: Vec<Wallpaper>,
+        dir_present: bool,
+    },
     ProxyReady(proxy::Job, std::result::Result<(), String>),
     Startup(bool),
     Tray(TrayAction),
@@ -1006,15 +1036,15 @@ impl Daemon {
         Ok(notice)
     }
 
-    fn save_import(&mut self, items: Vec<Wallpaper>) -> Result<Option<String>> {
+    fn save_import(
+        &mut self,
+        items: Vec<Wallpaper>,
+        errors: Vec<String>,
+    ) -> Result<Option<String>> {
         let mut config = self.config.clone();
         let mut accepted = Vec::new();
         for item in items {
-            if config
-                .library
-                .iter()
-                .any(|existing| existing.path == item.path)
-            {
+            if library_contains_path(&config.library, item.path.as_deref()) {
                 if let Some(path) = item.thumbnail {
                     let _ = fs::remove_file(path);
                 }
@@ -1028,11 +1058,46 @@ impl Daemon {
             return Err(error);
         }
         self.config = config;
+        if accepted.is_empty() && !errors.is_empty() {
+            bail!("{}", errors.join("\n"));
+        }
         Ok(Some(if accepted.is_empty() {
             "Already in your library".into()
-        } else {
+        } else if errors.is_empty() {
             format!("Added {} wallpaper(s)", accepted.len())
+        } else {
+            format!(
+                "Added {} wallpaper(s); {} failed: {}",
+                accepted.len(),
+                errors.len(),
+                errors.join("; ")
+            )
         }))
+    }
+
+    fn seed_examples(&mut self, items: Vec<Wallpaper>, dir_present: bool) {
+        if !dir_present && items.is_empty() {
+            return;
+        }
+        let mut config = self.config.clone();
+        let mut accepted = Vec::new();
+        for item in items {
+            if library_contains_path(&config.library, item.path.as_deref()) {
+                if let Some(path) = item.thumbnail {
+                    let _ = fs::remove_file(path);
+                }
+            } else {
+                accepted.push(item.clone());
+                config.library.push(item);
+            }
+        }
+        config.seeded_examples = true;
+        if let Err(error) = config.save() {
+            clear_thumbnails(&accepted);
+            log_error(&format!("Could not save seeded example shaders: {error:#}"));
+            return;
+        }
+        self.config = config;
     }
 }
 
@@ -1053,42 +1118,129 @@ fn item_mut<'a>(config: &'a mut Config, id: &str) -> Result<&'a mut Wallpaper> {
         .context("Wallpaper no longer exists")
 }
 
+fn library_contains_path(library: &[Wallpaper], candidate: Option<&Path>) -> bool {
+    let Some(candidate) = candidate else {
+        return false;
+    };
+    let candidate = candidate.to_string_lossy();
+    library.iter().any(|existing| {
+        existing
+            .path
+            .as_ref()
+            .is_some_and(|path| path.to_string_lossy().eq_ignore_ascii_case(&candidate))
+    })
+}
+
 fn clear_thumbnails(items: &[Wallpaper]) {
     for path in items.iter().filter_map(|item| item.thumbnail.as_deref()) {
         let _ = fs::remove_file(path);
     }
 }
 
-fn import_files(paths: Vec<PathBuf>) -> Result<Vec<Wallpaper>> {
+fn import_files(paths: Vec<PathBuf>) -> Result<(Vec<Wallpaper>, Vec<String>)> {
     if paths.is_empty() || paths.len() > 30 {
         bail!("Add between 1 and 30 wallpapers at a time.");
     }
     let directory = config_dir()?.join("thumbnails");
     fs::create_dir_all(&directory)?;
-    let _media = paths
-        .iter()
-        .any(|path| Kind::from_path(path).is_ok_and(Kind::video))
-        .then(|| {
-            video::MediaRuntime::start().context(
-                "Windows Media Foundation is unavailable. Install the Windows Media Feature Pack to use video wallpapers.",
-            )
-        })
-        .transpose()?;
+    let mut media: Option<std::result::Result<video::MediaRuntime, String>> = None;
     let mut items = Vec::new();
+    let mut errors = Vec::new();
     for path in paths {
+        if Kind::from_path(&path).is_ok_and(Kind::video) {
+            let state = media.get_or_insert_with(|| {
+                video::MediaRuntime::start()
+                    .context(
+                        "Windows Media Foundation is unavailable. Install the Windows Media Feature Pack to use video wallpapers.",
+                    )
+                    .map_err(|error| format!("{error:#}"))
+            });
+            if let Err(msg) = state {
+                errors.push(format!("Import {}: {msg}", path.display()));
+                continue;
+            }
+        }
         match prepare_item(&path, &directory).with_context(|| format!("Import {}", path.display()))
         {
             Ok(item) => items.push(item),
+            Err(error) => errors.push(format!("{error:#}")),
+        }
+    }
+    if items.is_empty() {
+        bail!("{}", errors.join("\n"));
+    }
+    Ok((items, errors))
+}
+
+fn seed_example_items(existing_paths: &HashSet<String>) -> Option<(Vec<Wallpaper>, bool)> {
+    const EXAMPLES: [&str; 3] = [
+        "anime_multiverse.hlsl",
+        "nebula_drift.hlsl",
+        "synthwave_grid.hlsl",
+    ];
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let examples_dir = exe_dir.join("shaders").join("examples");
+    if !examples_dir.is_dir() {
+        return Some((Vec::new(), false));
+    }
+    let thumb_dir = match config_dir() {
+        Ok(dir) => dir.join("thumbnails"),
+        Err(error) => {
+            log_error(&format!("Example seeding config dir: {error:#}"));
+            return None;
+        }
+    };
+    if let Err(error) = fs::create_dir_all(&thumb_dir) {
+        log_error(&format!("Example seeding thumbnails dir: {error:#}"));
+        return None;
+    }
+    let mut items = Vec::new();
+    for name in EXAMPLES {
+        let candidate = examples_dir.join(name);
+        if !candidate.is_file() {
+            continue;
+        }
+        let path = match validate_local_file(&candidate, Some(MAX_SHADER_BYTES)) {
+            Ok(path) => path,
             Err(error) => {
-                clear_thumbnails(&items);
-                return Err(error);
+                log_error(&format!(
+                    "Skip invalid example shader {}: {error:#}",
+                    candidate.display()
+                ));
+                continue;
+            }
+        };
+        if existing_paths.contains(&path.to_string_lossy().to_ascii_lowercase()) {
+            continue;
+        }
+        if let Err(error) = read_hlsl(&path) {
+            log_error(&format!(
+                "Skip invalid example shader {}: {error:#}",
+                path.display()
+            ));
+            continue;
+        }
+        match prepare_item(&path, &thumb_dir) {
+            Ok(item) => items.push(item),
+            Err(error) => {
+                log_error(&format!(
+                    "Example shader thumbnail for {} unavailable (seeding without thumbnail): {error:#}",
+                    path.display()
+                ));
+                match prepare_item_metadata(&path, &thumb_dir) {
+                    Ok((item, _)) => items.push(item),
+                    Err(meta_err) => log_error(&format!(
+                        "Could not seed example shader {}: {meta_err:#}",
+                        path.display()
+                    )),
+                }
             }
         }
     }
-    Ok(items)
+    Some((items, true))
 }
 
-fn prepare_item(path: &Path, directory: &Path) -> Result<Wallpaper> {
+fn prepare_item_metadata(path: &Path, directory: &Path) -> Result<(Wallpaper, tempfile::TempPath)> {
     const MAX_VIDEO_BYTES: u64 = 4 * 1024 * 1024 * 1024;
     let kind = Kind::from_path(path)?;
     let max_bytes = if kind.shader() {
@@ -1118,21 +1270,30 @@ fn prepare_item(path: &Path, directory: &Path) -> Result<Wallpaper> {
         .context("Missing generated ID")?
         .to_string_lossy()
         .into_owned();
-    let mut item = Wallpaper {
+    let item = Wallpaper {
         id,
         title,
         kind,
-        path: Some(path.clone()),
+        path: Some(path),
         favorite: false,
         width: 3840,
         height: 2160,
         fps: None,
         thumbnail: None,
     };
-    if kind.shader() {
+    Ok((item, thumbnail))
+}
+
+fn prepare_item(path: &Path, directory: &Path) -> Result<Wallpaper> {
+    let (mut item, thumbnail) = prepare_item_metadata(path, directory)?;
+    let source = item
+        .path
+        .as_deref()
+        .context("Wallpaper source file is unavailable")?;
+    if item.kind.shader() {
         shader::thumbnail(&item, &thumbnail)?;
     } else {
-        (item.width, item.height, item.fps) = video::thumbnail(&path, &thumbnail)?;
+        (item.width, item.height, item.fps) = video::thumbnail(source, &thumbnail)?;
     }
     item.thumbnail = Some(thumbnail.keep()?);
     Ok(item)
@@ -1170,8 +1331,16 @@ impl Engine {
             let item = config
                 .wallpaper(&config.current)
                 .context("No wallpaper selected")?;
-            let (layer, job) =
-                Self::layer(host, bounds, config, item, true, lite, &mut shared_gpu)?;
+            let (layer, job) = Self::layer(
+                host,
+                slot,
+                bounds,
+                config,
+                item,
+                true,
+                lite,
+                &mut shared_gpu,
+            )?;
             layers.push(layer);
             proxy_jobs.extend(job);
         } else {
@@ -1181,6 +1350,7 @@ impl Engine {
                     let audio = item.kind.video() && !sound;
                     let (layer, job) = Self::layer(
                         host,
+                        slot,
                         display.into(),
                         config,
                         item,
@@ -1198,10 +1368,7 @@ impl Engine {
             bail!("No wallpaper or display is available");
         }
         for layer in &layers {
-            shell::attach(&layer.window, slot, layer.bounds)?;
-        }
-        for layer in &layers {
-            // SAFETY: All layers are ready and own their child windows.
+            // SAFETY: All layers are attached, rendered, and own their child windows.
             let _ = unsafe { ShowWindow(layer.window.0, SW_SHOWNOACTIVATE) };
         }
         Ok(Self {
@@ -1215,11 +1382,13 @@ impl Engine {
     fn healthy(&self) -> bool {
         self.layers
             .iter()
-            .all(|layer| shell::slot_healthy(self.slot, &layer.window))
+            .all(|layer| shell::slot_healthy(self.slot, &layer.window, layer.bounds))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn layer(
         host: HWND,
+        slot: shell::DesktopSlot,
         bounds: shell::Bounds,
         config: &Config,
         item: &Wallpaper,
@@ -1227,7 +1396,19 @@ impl Engine {
         lite: bool,
         shared_gpu: &mut Option<Arc<shader::Gpu>>,
     ) -> Result<(Layer, Option<proxy::Job>)> {
+        let raw_source = item.path.as_deref().context(if item.kind.shader() {
+            "Wallpaper source file is unavailable"
+        } else {
+            "Video has no file path"
+        })?;
+        let max_bytes = item.kind.shader().then_some(MAX_SHADER_BYTES);
+        let source = validate_local_file(raw_source, max_bytes)?;
+
+        // Create and attach the hidden child window before constructing the
+        // DXGI/wgpu swapchain so DWM/DPI bounds are settled prior to surface init.
         let window = shell::wallpaper_window(host, bounds)?;
+        shell::attach(&window, slot, bounds)?;
+
         let (kind, proxy_job) = if item.kind.shader() {
             let (desktop_shader, gpu) =
                 shader::DesktopShader::new(shared_gpu.as_ref(), window.0, bounds, item, lite)?;
@@ -1236,8 +1417,6 @@ impl Engine {
             }
             (LayerKind::Shader(Box::new(desktop_shader)), None)
         } else {
-            let raw_source = item.path.as_deref().context("Video has no file path")?;
-            let source = validate_local_file(raw_source, None)?;
             // Weak GPUs get a lower proxy ceiling so decode stays cheap.
             let (plan_w, plan_h) = if lite {
                 proxy::fit_bounds(bounds.width, bounds.height, 1280, 720)

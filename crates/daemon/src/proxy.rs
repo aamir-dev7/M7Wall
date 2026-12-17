@@ -1,14 +1,15 @@
 use std::{
     fs::{self, OpenOptions},
-    os::windows::ffi::OsStrExt,
+    os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
 use windows::{
     Win32::{Media::MediaFoundation::*, System::Com::StructuredStorage::PROPVARIANT},
-    core::{GUID, Interface, PCWSTR},
+    core::{BOOL, GUID, Interface, PCWSTR},
 };
 
 use crate::video::{self, MediaRuntime};
@@ -58,7 +59,7 @@ pub(crate) fn plan(
     let fps = fps
         .filter(|rate| rate.is_finite())
         .unwrap_or(30.0)
-        .clamp(1.0, 60.0);
+        .clamp(1.0, 30.0);
     let job = Job {
         wallpaper_id: wallpaper_id.to_owned(),
         source: source.to_owned(),
@@ -99,20 +100,19 @@ pub(crate) fn build(job: &Job) -> Result<()> {
     let temporary = directory.join(format!("{stem}.partial-{}-{nonce}.mp4", std::process::id()));
 
     let result = (|| {
-        encode(job, &temporary)?;
-        let size = fs::metadata(&temporary)
-            .context("Media Foundation did not produce a proxy file")?
-            .len();
-        if size <= MIN_CACHE_BYTES {
-            bail!("Media Foundation produced an empty proxy file.");
+        let mf_result = encode(job, &temporary)
+            .and_then(|()| verify_temporary_proxy(&temporary, (job.width, job.height)));
+        if let Err(mf_err) = mf_result {
+            let _ = fs::remove_file(&temporary);
+            if let Some(ffmpeg) = find_ffmpeg() {
+                encode_with_ffmpeg(&ffmpeg, job, &temporary).with_context(|| {
+                    format!("Media Foundation failed ({mf_err:#}); ffmpeg fallback also failed")
+                })?;
+                verify_temporary_proxy(&temporary, (job.width, job.height))?;
+            } else {
+                return Err(mf_err);
+            }
         }
-        OpenOptions::new()
-            .write(true)
-            .open(&temporary)
-            .context("Open the encoded proxy for flushing")?
-            .sync_all()
-            .context("Flush the encoded proxy")?;
-        video::validate_proxy_with_runtime(&temporary, (job.width, job.height))?;
         if job.cache.exists() {
             fs::remove_file(&job.cache).context("Remove an incomplete cached proxy")?;
         }
@@ -124,6 +124,120 @@ pub(crate) fn build(job: &Job) -> Result<()> {
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+fn verify_temporary_proxy(temporary: &Path, expected: (u32, u32)) -> Result<()> {
+    let size = fs::metadata(temporary)
+        .context("Proxy encoder did not produce a file")?
+        .len();
+    if size <= MIN_CACHE_BYTES {
+        bail!("Proxy encoder produced an empty file.");
+    }
+    OpenOptions::new()
+        .write(true)
+        .open(temporary)
+        .context("Open the encoded proxy for flushing")?
+        .sync_all()
+        .context("Flush the encoded proxy")?;
+    video::validate_proxy_with_runtime(temporary, expected)
+}
+
+fn find_ffmpeg() -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let candidate = dir.join("ffmpeg.exe");
+        if let Ok(valid) = m7wall_shared::validate_local_file(&candidate, None) {
+            return Some(valid);
+        }
+    }
+    None
+}
+
+fn encode_with_ffmpeg(ffmpeg: &Path, job: &Job, output: &Path) -> Result<()> {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let source = m7wall_shared::validate_local_file(&job.source, None)?;
+    let vf = format!(
+        "scale={}:{}:flags=bilinear,format=yuv420p",
+        job.width, job.height
+    );
+    let fps = format!("{:.3}", job.fps);
+    let output_result = Command::new(ffmpeg)
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&source)
+        .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-vf",
+            &vf,
+            "-r",
+            &fps,
+            "-c:v",
+            "libx264",
+            "-profile:v",
+            "main",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "21",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ac",
+            "2",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+        ])
+        .arg(output)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .output()
+        .context("Launch ffmpeg.exe fallback")?;
+    if !output_result.status.success() {
+        let stderr = String::from_utf8_lossy(&output_result.stderr);
+        let msg = stderr.trim();
+        if msg.is_empty() {
+            bail!("ffmpeg.exe exited with {}", output_result.status);
+        }
+        bail!("{msg}");
+    }
+    Ok(())
+}
+
+unsafe fn has_audio_stream(source: &IMFMediaSource) -> bool {
+    // SAFETY: Caller passes a valid IMFMediaSource from this worker thread.
+    let Ok(pd) = (unsafe { source.CreatePresentationDescriptor() }) else {
+        return false;
+    };
+    let Ok(count) = (unsafe { pd.GetStreamDescriptorCount() }) else {
+        return false;
+    };
+    for index in 0..count {
+        let mut selected = BOOL::default();
+        let mut sd = None;
+        if unsafe { pd.GetStreamDescriptorByIndex(index, &mut selected, &mut sd) }.is_err() {
+            continue;
+        }
+        if !selected.as_bool() {
+            continue;
+        }
+        let Some(sd) = sd else {
+            continue;
+        };
+        let Ok(handler) = (unsafe { sd.GetMediaTypeHandler() }) else {
+            continue;
+        };
+        if unsafe { handler.GetMajorType() }.is_ok_and(|major| major == MFMediaType_Audio) {
+            return true;
+        }
+    }
+    false
 }
 
 fn encode(job: &Job, output: &Path) -> Result<()> {
@@ -171,24 +285,30 @@ fn encode(job: &Job, output: &Path) -> Result<()> {
         video_attributes.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
         profile.SetVideoAttributes(&video_attributes)?;
 
-        let mut audio_attributes = None;
-        MFCreateAttributes(&mut audio_attributes, 7)?;
-        let audio_attributes = audio_attributes.context("Create AAC profile attributes")?;
-        audio_attributes.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
-        audio_attributes.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-        audio_attributes.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
-        audio_attributes.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
-        audio_attributes.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
-        audio_attributes.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 1)?;
-        audio_attributes.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)?;
-        profile.SetAudioAttributes(&audio_attributes)?;
+        if has_audio_stream(&source) {
+            let mut audio_attributes = None;
+            MFCreateAttributes(&mut audio_attributes, 7)?;
+            let audio_attributes = audio_attributes.context("Create AAC profile attributes")?;
+            audio_attributes.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+            audio_attributes.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            audio_attributes.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000)?;
+            audio_attributes.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
+            audio_attributes.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000)?;
+            audio_attributes.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 1)?;
+            audio_attributes.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)?;
+            profile.SetAudioAttributes(&audio_attributes)?;
+        }
 
         let mut container_attributes = None;
-        MFCreateAttributes(&mut container_attributes, 1)?;
+        MFCreateAttributes(&mut container_attributes, 2)?;
         let container_attributes =
             container_attributes.context("Create MP4 container attributes")?;
         container_attributes
             .SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
+        container_attributes.SetUINT32(
+            &MF_TRANSCODE_TOPOLOGYMODE,
+            MF_TRANSCODE_TOPOLOGYMODE_HARDWARE_ALLOWED.0 as u32,
+        )?;
         profile.SetContainerAttributes(&container_attributes)?;
 
         let topology = MFCreateTranscodeTopology(&source, PCWSTR(output_wide.as_ptr()), &profile)

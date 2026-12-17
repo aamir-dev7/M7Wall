@@ -4,7 +4,7 @@ Thanks for helping improve M7Wallpaper. The project currently targets Windows x6
 
 Before opening a pull request:
 
-1. Keep the fresh library empty. Do not add wallpaper samples or shader presets.
+1. Fresh installs automatically seed the 3 shipped example shaders (`anime_multiverse`, `nebula_drift`, `synthwave_grid`) into the library once; do not add unapproved wallpaper samples or shader presets.
 2. Keep playback and the tray in the daemon. Studio stays a separate process and sends changes over the shared named pipe.
 3. Validate imported media and shaders before replacing the active wallpaper.
 4. Keep generated branding reproducible from `assets/brand/m7w_mark.svg`.

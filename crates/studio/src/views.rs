@@ -40,6 +40,7 @@ impl Studio {
                             Page::Settings => self.settings(ui),
                             _ => {}
                         }
+                        ui.add_space(44.0);
                     });
             }
         }
@@ -58,7 +59,7 @@ impl Studio {
         let search_width = if shaders {
             width
         } else {
-            (width - 391.0).max(150.0)
+            (width - 306.0).max(150.0)
         };
         let search = rect(x, y_search, search_width, 34.0);
         style::panel(ui.painter(), search, 6);
@@ -203,15 +204,11 @@ impl Studio {
                         let y = allocated.top() + 2.0 + row as f32 * (height + gap);
                         let r = rect(x, y, card_width, height);
                         if ui.clip_rect().intersects(r) {
-                            self.card(
-                                &mut child(ui, r.expand(1.0), &item.id),
-                                r,
-                                preview_height,
-                                item,
-                            );
+                            self.card(&mut child(ui, r, &item.id), r, preview_height, item);
                         }
                     }
                 }
+                ui.add_space(44.0);
             });
     }
 
@@ -244,8 +241,10 @@ impl Studio {
             sw: 0,
             se: 0,
         };
-        let live = ui.rect_contains_pointer(r)
+        let popup_open = egui::Popup::is_any_open(ui.ctx());
+        let live = !popup_open
             && self.dialog.is_none()
+            && ui.rect_contains_pointer(r)
             && self
                 .live
                 .as_mut()
@@ -297,8 +296,8 @@ impl Studio {
         if !small || resolution == "4K" {
             tag(ui, pos2(meta_x + offset, meta_y), &fps, 10.5);
         }
-        let star = rect(r.right() - 47.0, meta_y - 1.0, 22.0, 22.0);
-        if button(
+        let star = rect(r.right() - 50.0, meta_y - 1.0, 22.0, 22.0);
+        let star_resp = button(
             ui,
             star,
             "",
@@ -313,14 +312,13 @@ impl Studio {
             "Remove from Favorites"
         } else {
             "Add to Favorites"
-        })
-        .clicked()
-        {
+        });
+        if star_resp.clicked() {
             self.command(Command::Favorite(item.id.clone()));
         }
         let menu = button(
             ui,
-            rect(r.right() - 25.0, meta_y - 1.0, 21.0, 22.0),
+            rect(r.right() - 26.0, meta_y - 1.0, 22.0, 22.0),
             "",
             Some("more_dots"),
             Tone::Bare,
@@ -364,14 +362,15 @@ impl Studio {
                     ui.close();
                 }
             });
+        let card_hovered = !popup_open
+            && self.dialog.is_none()
+            && ui.rect_contains_pointer(r)
+            && !star_resp.hovered()
+            && !menu.hovered();
         if selected {
-            ui.painter().rect_stroke(
-                r.expand(1.0),
-                10,
-                Stroke::new(2.0, ACCENT),
-                StrokeKind::Inside,
-            );
-        } else if target.hovered() {
+            ui.painter()
+                .rect_stroke(r, 10, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+        } else if card_hovered {
             ui.painter()
                 .rect_stroke(r, 10, Stroke::new(1.0, MUTED), StrokeKind::Inside);
         }
@@ -781,6 +780,9 @@ impl Studio {
         } else {
             Some(("Connecting to the wallpaper daemon…", false))
         };
+        let dismissible = self.notice.as_ref().is_some_and(|(_, error, time)| {
+            time.elapsed() < Duration::from_secs(if *error { 14 } else { 4 })
+        });
         let current = self
             .notice
             .as_ref()
@@ -798,10 +800,22 @@ impl Studio {
             );
             let mut top = child(ui, r, "notice");
             top.set_clip_rect(r);
-            style::panel(top.painter(), r, 8);
+            top.painter().rect(
+                r,
+                8,
+                Color32::from_rgb(33, 30, 48),
+                Stroke::new(1.0, EDGE),
+                StrokeKind::Inside,
+            );
+            let text_rect = rect(
+                r.left() + 11.0,
+                r.top() + 1.0,
+                r.width() - if dismissible { 42.0 } else { 22.0 },
+                r.height() - 2.0,
+            );
             style::clipped_text(
                 top.painter(),
-                r.shrink2(vec2(11.0, 1.0)),
+                text_rect,
                 message,
                 12.0,
                 if error {
@@ -810,8 +824,21 @@ impl Studio {
                     TEXT
                 },
             );
-            top.interact(r, top.scope_id().with("message"), Sense::hover())
+            let mut dismiss = false;
+            if dismissible {
+                let close_rect = rect(r.right() - 28.0, r.top() + 5.0, 24.0, 24.0);
+                if button(&mut top, close_rect, "", Some("win_close"), Tone::Bare)
+                    .on_hover_text("Dismiss")
+                    .clicked()
+                {
+                    dismiss = true;
+                }
+            }
+            top.interact(text_rect, top.scope_id().with("message"), Sense::hover())
                 .on_hover_text(message);
+            if dismiss {
+                self.notice = None;
+            }
         }
     }
 
@@ -886,15 +913,29 @@ fn group(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
 }
 
 fn setting(ui: &mut Ui, label: &str, enabled: bool) -> bool {
-    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+    let bg = ui.painter().add(egui::Shape::Noop);
+    let switch = rect(r.right() - 40.0, r.center().y - 10.0, 34.0, 20.0);
+    let row_area = Rect::from_min_max(r.min, pos2(switch.left() - 6.0, r.bottom()));
+    let row_response = ui.interact(
+        row_area,
+        ui.scope_id().with(("setting-row", label)),
+        Sense::click(),
+    );
     text(
         ui.painter(),
-        pos2(r.left(), r.center().y),
+        pos2(r.left() + 6.0, r.center().y),
         Align2::LEFT_CENTER,
         label,
         14.0,
         TEXT,
     );
-    let switch = rect(r.right() - 36.0, r.center().y - 10.0, 34.0, 20.0);
-    toggle(ui, switch, label, enabled).clicked() || response.clicked()
+    let switch_response = toggle(ui, switch, label, enabled);
+    if row_response.hovered() || row_response.has_focus() || switch_response.hovered() {
+        ui.painter().set(
+            bg,
+            egui::Shape::rect_filled(r, CornerRadius::same(6), Color32::from_white_alpha(10)),
+        );
+    }
+    switch_response.clicked() || row_response.clicked()
 }

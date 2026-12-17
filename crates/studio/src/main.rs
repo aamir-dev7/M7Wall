@@ -25,17 +25,21 @@ use m7wall_shared::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
-    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND},
+    Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM},
     Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute},
-    System::Threading::{CreateMutexW, ReleaseMutex},
+    System::Threading::{
+        CreateMutexW, GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, ReleaseMutex,
+    },
     UI::{
         Shell::ShellExecuteW,
         WindowsAndMessaging::{
-            FindWindowW, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
+            EnumWindows, GetWindowTextW, GetWindowThreadProcessId, SW_RESTORE, SW_SHOWNORMAL,
+            SetForegroundWindow, ShowWindow,
         },
     },
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
 use style::{MUTED, TEXT, Tone, button, child, icon, rect, text};
 
@@ -64,12 +68,26 @@ fn launch() -> eframe::Result {
         let _ = unsafe { CloseHandle(mutex) };
         return Ok(());
     }
+    let result = run_studio(true).or_else(|error| {
+        eprintln!("Transparent Studio launch failed, retrying opaque: {error}");
+        run_studio(false)
+    });
+    // SAFETY: This process holds the mutex until its window loop exits.
+    unsafe {
+        let _ = ReleaseMutex(mutex);
+        let _ = CloseHandle(mutex);
+    }
+    result
+}
+
+fn build_native_options(transparent: bool) -> eframe::NativeOptions {
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 680.0])
-            .with_min_inner_size([960.0, 580.0])
+            .with_resizable(false)
+            .with_maximize_button(false)
             .with_decorations(false)
-            .with_transparent(true)
+            .with_transparent(transparent)
             .with_drag_and_drop(true),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
@@ -77,6 +95,8 @@ fn launch() -> eframe::Result {
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) =
         options.wgpu_options.wgpu_setup
     {
+        create_new.instance_descriptor.backends =
+            wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL;
         create_new.power_preference = wgpu::PowerPreference::LowPower;
         let base_descriptor = create_new.device_descriptor.clone();
         create_new.device_descriptor = Arc::new(move |adapter| {
@@ -97,13 +117,20 @@ fn launch() -> eframe::Result {
     )) {
         options.viewport = options.viewport.with_icon(icon);
     }
-    let result = eframe::run_native(
+    options
+}
+
+fn run_studio(transparent: bool) -> eframe::Result {
+    let options = build_native_options(transparent);
+    eframe::run_native(
         "M7Wallpaper",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             style::style(&cc.egui_ctx);
             egui_extras::install_image_loaders(&cc.egui_ctx);
-            let _ = window_vibrancy::apply_acrylic(cc, Some((18, 15, 28, 215)));
+            if transparent {
+                let _ = window_vibrancy::apply_acrylic(cc, Some((18, 15, 28, 215)));
+            }
             if let Ok(handle) = cc.window_handle()
                 && let RawWindowHandle::Win32(win32) = handle.as_raw()
             {
@@ -122,23 +149,73 @@ fn launch() -> eframe::Result {
             Ok(Box::new(Studio::new(
                 &cc.egui_ctx,
                 cc.wgpu_render_state.clone(),
+                transparent,
             )))
         }),
-    );
-    // SAFETY: This process holds the mutex until its window loop exits.
+    )
+}
+
+fn is_existing_studio_process(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    // SAFETY: `pid` and `buf` are valid stack-allocated outputs for process inspection.
     unsafe {
-        let _ = ReleaseMutex(mutex);
-        let _ = CloseHandle(mutex);
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return false;
+        }
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(process);
+        if !ok || len == 0 {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit(['\\', '/'])
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("m7wall-studio.exe"))
     }
-    result
+}
+
+fn find_existing_studio_window() -> Option<HWND> {
+    let mut found = HWND::default();
+    unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let mut buf = [0u16; 64];
+        // SAFETY: `buf` is a writable stack buffer of length 64.
+        let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if len <= 0 {
+            return BOOL(1);
+        }
+        let title = String::from_utf16_lossy(&buf[..len as usize]);
+        if title == "M7Wallpaper" && is_existing_studio_process(hwnd) {
+            // SAFETY: `lparam` points to `found` for the duration of `EnumWindows`.
+            unsafe {
+                *(lparam.0 as *mut HWND) = hwnd;
+            }
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    // SAFETY: `found` lives on the stack across the synchronous `EnumWindows` call.
+    unsafe {
+        let _ = EnumWindows(Some(enum_window), LPARAM(&mut found as *mut HWND as isize));
+    }
+    (!found.0.is_null()).then_some(found)
 }
 
 fn focus_existing_studio() {
     for _ in 0..20 {
-        if let Ok(window) = unsafe { FindWindowW(PCWSTR::null(), w!("M7Wallpaper")) }
-            && !window.0.is_null()
-        {
-            // SAFETY: FindWindowW returned the window used to focus Studio.
+        if let Some(window) = find_existing_studio_window() {
+            // SAFETY: `window` was verified to belong to another `m7wall-studio.exe` process.
             unsafe {
                 let _ = ShowWindow(window, SW_RESTORE);
                 let _ = SetForegroundWindow(window);
@@ -229,10 +306,15 @@ struct Studio {
     gain: f32,
     speed: f32,
     color: [u8; 3],
+    transparent: bool,
 }
 
 impl Studio {
-    fn new(ctx: &Context, render: Option<eframe::egui_wgpu::RenderState>) -> Self {
+    fn new(
+        ctx: &Context,
+        render: Option<eframe::egui_wgpu::RenderState>,
+        transparent: bool,
+    ) -> Self {
         let config = Config::default();
         let (requests, input) = mpsc::channel();
         let (output, replies) = mpsc::channel();
@@ -261,6 +343,7 @@ impl Studio {
             live: render.map(live_preview::Preview::new),
             requests,
             replies,
+            transparent,
         }
     }
 
@@ -484,27 +567,17 @@ impl Studio {
             rect(
                 r.left(),
                 r.top(),
-                r.width() - button_width * 3.0 - 3.0,
+                r.width() - button_width * 2.0 - 4.0,
                 r.height(),
             ),
         );
-        let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
         let chrome = [
             ("win_minimize", "Minimize", ViewportCommand::Minimized(true)),
-            (
-                if maximized {
-                    "win_restore"
-                } else {
-                    "win_maximize"
-                },
-                if maximized { "Restore" } else { "Maximize" },
-                ViewportCommand::Maximized(!maximized),
-            ),
             ("win_close", "Close Studio", ViewportCommand::Close),
         ];
         for (i, (symbol, tip, command)) in chrome.into_iter().enumerate() {
             let r = rect(
-                r.right() - (3 - i) as f32 * button_width,
+                r.right() - (2 - i) as f32 * button_width,
                 r.top() + 2.0,
                 button_width,
                 r.height() - 4.0,
@@ -521,7 +594,11 @@ impl Studio {
 
 impl eframe::App for Studio {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
-        [0.0; 4]
+        if self.transparent {
+            [0.0; 4]
+        } else {
+            [16.0 / 255.0, 17.0 / 255.0, 28.0 / 255.0, 1.0]
+        }
     }
 
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
@@ -633,63 +710,6 @@ impl eframe::App for Studio {
         self.inspector(&mut child(ui, right, "inspector"), right);
         self.draw_dialog(ui.ctx());
         self.notifications(ui, content);
-        resize_border(ui, root);
-    }
-}
-
-fn resize_border(ui: &mut Ui, root: Rect) {
-    use egui::{CursorIcon, ResizeDirection as R};
-    if ui.input(|i| i.viewport().maximized.unwrap_or(false)) {
-        return;
-    }
-    let (x, y, w, h) = (root.left(), root.top(), root.width(), root.height());
-    let edges = [
-        (
-            rect(x + 7.0, y, w - 14.0, 4.0),
-            R::North,
-            CursorIcon::ResizeVertical,
-        ),
-        (
-            rect(x + 7.0, y + h - 4.0, w - 14.0, 4.0),
-            R::South,
-            CursorIcon::ResizeVertical,
-        ),
-        (
-            rect(x, y + 7.0, 4.0, h - 14.0),
-            R::West,
-            CursorIcon::ResizeHorizontal,
-        ),
-        (
-            rect(x + w - 4.0, y + 7.0, 4.0, h - 14.0),
-            R::East,
-            CursorIcon::ResizeHorizontal,
-        ),
-        (rect(x, y, 7.0, 7.0), R::NorthWest, CursorIcon::ResizeNwSe),
-        (
-            rect(x + w - 7.0, y, 7.0, 7.0),
-            R::NorthEast,
-            CursorIcon::ResizeNeSw,
-        ),
-        (
-            rect(x, y + h - 7.0, 7.0, 7.0),
-            R::SouthWest,
-            CursorIcon::ResizeNeSw,
-        ),
-        (
-            rect(x + w - 7.0, y + h - 7.0, 7.0, 7.0),
-            R::SouthEast,
-            CursorIcon::ResizeNwSe,
-        ),
-    ];
-    for (i, (r, direction, cursor)) in edges.into_iter().enumerate() {
-        if ui
-            .interact(r, ui.scope_id().with(("resize", i)), egui::Sense::drag())
-            .on_hover_cursor(cursor)
-            .drag_started()
-        {
-            ui.ctx()
-                .send_viewport_cmd(ViewportCommand::BeginResize(direction));
-        }
     }
 }
 

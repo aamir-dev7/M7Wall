@@ -12,15 +12,24 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, RECT},
+        Foundation::{CloseHandle, HWND, LPARAM, RECT},
         Graphics::{
-            Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+            Dwm::{
+                DWMSBT_AUTO, DWMSBT_NONE, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+                DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_HOSTBACKDROPBRUSH, DwmGetWindowAttribute,
+            },
             Gdi::{
                 GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFOEXW,
                 MonitorFromRect, MonitorFromWindow,
             },
         },
-        System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
+        System::{
+            Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
+            Threading::{
+                GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32,
+                PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            },
+        },
         UI::{
             Shell::{
                 QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
@@ -28,13 +37,13 @@ use windows::{
             },
             WindowsAndMessaging::{
                 EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
-                GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, IsZoomed, WS_CAPTION,
-                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-                WS_EX_TRANSPARENT,
+                GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+                IsWindowVisible, IsZoomed, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+                WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
             },
         },
     },
-    core::BOOL,
+    core::{BOOL, PWSTR},
 };
 
 /// Never step below 5 FPS at a 30 FPS base.
@@ -158,21 +167,19 @@ pub(crate) fn is_hwnd_occluded(wallpaper_hwnd: HWND) -> bool {
         struct Search {
             wallpaper_hwnd: HWND,
             target: RECT,
-            single_monitor: bool,
             occluded: bool,
         }
 
         let mut search = Search {
             wallpaper_hwnd,
             target: target_rect,
-            single_monitor: target_rect != rect,
             occluded: false,
         };
 
         unsafe extern "system" fn check_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
             // SAFETY: `lparam` points to stack-owned `Search` for the duration of `EnumWindows`.
             let search = unsafe { &mut *(lparam.0 as *mut Search) };
-            if hwnd == search.wallpaper_hwnd {
+            if hwnd == search.wallpaper_hwnd || is_m7wall_window(hwnd) {
                 return BOOL(1);
             }
             if is_desktop_shell_window(hwnd) {
@@ -196,7 +203,7 @@ pub(crate) fn is_hwnd_occluded(wallpaper_hwnd: HWND) -> bool {
                 if (ex_style & skip_ex) != 0 {
                     return BOOL(1);
                 }
-                if is_ignored_system_overlay(hwnd) {
+                if is_ignored_system_overlay(hwnd) || has_system_backdrop(hwnd) {
                     return BOOL(1);
                 }
                 let Some(win_rect) = extended_frame_bounds(hwnd) else {
@@ -206,7 +213,7 @@ pub(crate) fn is_hwnd_occluded(wallpaper_hwnd: HWND) -> bool {
                     && win_rect.top <= search.target.top
                     && win_rect.right >= search.target.right
                     && win_rect.bottom >= search.target.bottom;
-                if covers_target && (!search.single_monitor || IsZoomed(hwnd).as_bool()) {
+                if covers_target && IsZoomed(hwnd).as_bool() {
                     search.occluded = true;
                     return BOOL(0);
                 }
@@ -258,6 +265,68 @@ fn is_ignored_system_overlay(hwnd: HWND) -> bool {
     )
 }
 
+fn is_m7wall_window(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    // SAFETY: `pid` and `buf` are valid stack-allocated outputs for process inspection.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        if pid == GetCurrentProcessId() {
+            return true;
+        }
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(process);
+        if !ok || len == 0 {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit(['\\', '/'])
+            .next()
+            .is_some_and(|name| name.eq_ignore_ascii_case("m7wall-studio.exe"))
+    }
+}
+
+fn has_system_backdrop(hwnd: HWND) -> bool {
+    // SAFETY: Stack-local `u32` and `BOOL` buffers match DWM attribute sizes.
+    unsafe {
+        let mut backdrop = 0u32;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&mut backdrop as *mut u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && backdrop != DWMSBT_AUTO.0 as u32
+            && backdrop != DWMSBT_NONE.0 as u32
+        {
+            return true;
+        }
+        let mut host_backdrop = BOOL(0);
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_USE_HOSTBACKDROPBRUSH,
+            (&mut host_backdrop as *mut BOOL).cast::<c_void>(),
+            std::mem::size_of::<BOOL>() as u32,
+        )
+        .is_ok()
+            && host_backdrop.as_bool()
+    }
+}
+
 fn is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked: u32 = 0;
     // SAFETY: `cloaked` is a valid writable `u32`.
@@ -304,6 +373,7 @@ fn fullscreen_app_running() -> bool {
         if foreground.0.is_null()
             || !IsWindowVisible(foreground).as_bool()
             || IsIconic(foreground).as_bool()
+            || is_m7wall_window(foreground)
         {
             return false;
         }

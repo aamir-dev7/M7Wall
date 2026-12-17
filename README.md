@@ -10,7 +10,7 @@
   <a href="https://github.com/aamir-dev7/M7Wall/actions/workflows/windows-build.yml">
     <img src="https://github.com/aamir-dev7/M7Wall/actions/workflows/windows-build.yml/badge.svg" alt="Windows build">
   </a>
-  <img src="https://img.shields.io/badge/Windows-11%20x64-0078D6?style=flat-square&logo=windows" alt="Windows 11 x64">
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=flat-square&logo=windows" alt="Windows 10 / 11 x64">
   <img src="https://img.shields.io/badge/Rust-2024-DEA584?style=flat-square&logo=rust" alt="Rust 2024">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License">
 </p>
@@ -38,7 +38,7 @@ M7Wallpaper plays your own **videos and shaders** as desktop wallpapers. A tiny 
 | <img src="assets/icons/settings.svg" width="20" alt=""> **Safe by design** | Broken media or shaders can never replace the wallpaper that's playing |
 | <img src="assets/icons/check.svg" width="20" alt=""> **Starts with Windows** | Per-user scheduled task at sign-in, no admin rights needed |
 
-Library cards show a **muted live preview on hover** — move away to stop it, click to apply. Three reactive HLSL examples ship in `shaders\examples` after install: `anime_multiverse` (night ocean, chakra orb, fire wisps), `nebula_drift` (parallax deep-space nebula) and `synthwave_grid` (retro sun + perspective grid).
+Library cards show a **muted live preview on hover** — move away to stop it, click to apply. On a fresh install, 3 shipped reactive example shaders are pre-loaded into your library (`shaders\examples`): `anime_multiverse` (night ocean, chakra orb, fire wisps), `nebula_drift` (parallax deep-space nebula) and `synthwave_grid` (retro sun + perspective grid).
 
 <div align="center">
   <img src="assets/screenshots/studio.png" width="860" alt="M7Wallpaper Studio — library with live shader previews">
@@ -79,10 +79,10 @@ Settings, library and thumbnails live in `%APPDATA%\M7Wall`. Oversized videos ar
 
 ## 🖥️ Requirements
 
-- **Windows 11 x64** (Windows 10 22H2 intended, not yet verified)
-- Direct3D 12-capable GPU for shaders
+- **Windows 10 (1809+) / Windows 11 x64**
+- Direct3D 12, Vulkan, or OpenGL-capable GPU for shaders (with software fallback)
 - Media Foundation codecs for video (support varies with installed codecs)
-- [Microsoft VC++ x64 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/) on a clean Windows install
+- **Standalone binary** — statically linked C runtime, no Microsoft VC++ Redistributable install needed
 
 Windows ARM64, macOS and Linux are not supported.
 
@@ -101,13 +101,13 @@ Executables land in `target\x86_64-pc-windows-msvc\release`. The logo, tray icon
 
 ### Build the installer
 
-Install [Inno Setup 7](https://jrsoftware.org/inno-setup/downloads), download the Windows archive from the [DXC v1.10.2611 release](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611), put `dxc.exe`, `dxcompiler.dll` and the license files in one folder, then:
+Install [Inno Setup 6 or 7](https://jrsoftware.org/inno-setup/downloads), then run:
 
 ```powershell
-.\installer\build.ps1 -DxcDirectory "C:\path\to\dxc" -InnoCompiler "C:\Program Files (x86)\Inno Setup 7\ISCC.exe"
+.\installer\build.ps1
 ```
 
-Output: **`dist\M7Wallpaper-Setup.exe`**. (Inno Setup has separate commercial-use terms — check before commercial builds. The M7Wallpaper source stays MIT.)
+`build.ps1` auto-locates `ISCC.exe`, downloads and SHA-256 verifies DXC v1.10.2611 if `-DxcDirectory` is omitted, precompiles the 3 example shaders to `.spv`, and builds **`dist\M7Wallpaper-Setup.exe`** within the 13 MiB size budget (automatically omitting `dxc.exe` / `dxcompiler.dll` if bundling them would exceed 13 MiB). You can also pass `-DxcDirectory` and `-InnoCompiler` explicitly. (Inno Setup has separate commercial-use terms — check before commercial builds. The M7Wallpaper source stays MIT.)
 
 ## 🗂️ Project layout
 

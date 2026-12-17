@@ -15,8 +15,8 @@ use eframe::{
 use m7wall_shared::{
     Kind, Scaling, Snapshot, Wallpaper,
     shaders::{
-        MAX_SHADER_BYTES, VERTEX, VERTEX_HLSL, compile_hlsl, read_hlsl, uniforms,
-        validate_wgsl_source,
+        MAX_SHADER_BYTES, VERTEX, VERTEX_HLSL, compile_hlsl, find_precompiled_spirv, read_hlsl,
+        uniforms, validate_wgsl_source,
     },
     validate_local_file,
 };
@@ -24,7 +24,7 @@ use wgpu::*;
 
 use crate::video_preview::VideoPreview;
 
-const HOVER_DEBOUNCE: Duration = Duration::from_millis(85);
+const HOVER_DEBOUNCE: Duration = Duration::from_millis(45);
 const SHADER_REPAINT_INTERVAL: Duration = Duration::from_millis(45);
 const MAX_PIPELINE_CACHE: usize = 16;
 
@@ -144,8 +144,13 @@ impl Preview {
             return false;
         }
         if !self.started {
+            if self.worker.as_ref().is_some_and(|w| w.is_finished())
+                && let Some(worker) = self.worker.take()
+            {
+                let _ = worker.join();
+            }
             let elapsed = self.start.elapsed();
-            if elapsed < HOVER_DEBOUNCE || self.worker.as_ref().is_some_and(|w| !w.is_finished()) {
+            if elapsed < HOVER_DEBOUNCE || self.worker.is_some() {
                 let wait = HOVER_DEBOUNCE
                     .saturating_sub(elapsed)
                     .max(Duration::from_millis(16));
@@ -275,12 +280,17 @@ fn compile_preview_pipeline(gpu: &RenderState, path: &PathBuf, kind: Kind) -> Op
         let source = fs::read_to_string(&path).ok()?;
         validate_wgsl_source(&source).ok()?;
         PreviewCode::Wgsl(source)
-    } else if let Ok(words) = compile_hlsl(&path) {
-        PreviewCode::SpirV(words)
-    } else if allow_passthrough {
-        PreviewCode::Hlsl(read_hlsl(&path).ok()?)
     } else {
-        return None;
+        let source = read_hlsl(&path).ok()?;
+        if let Some(words) = find_precompiled_spirv(&path) {
+            PreviewCode::SpirV(words)
+        } else if let Ok(words) = compile_hlsl(&path) {
+            PreviewCode::SpirV(words)
+        } else if allow_passthrough {
+            PreviewCode::Hlsl(source)
+        } else {
+            return None;
+        }
     };
     Pipeline::new(gpu, &code)
 }

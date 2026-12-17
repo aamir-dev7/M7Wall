@@ -183,14 +183,23 @@ pub fn button(ui: &mut Ui, r: Rect, label: &str, symbol: Option<&str>, tone: Ton
     };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, accessible));
     let p = ui.painter();
+    let radius = if tone == Tone::Selected { 7 } else { 6 };
     match tone {
-        Tone::Primary => purple(p, r, 6, false),
-        Tone::Selected => purple(p, r, 7, true),
-        Tone::Neutral => panel(p, r, 6),
+        Tone::Primary => purple(p, r, radius, false),
+        Tone::Selected => purple(p, r, radius, true),
+        Tone::Neutral => panel(p, r, radius),
         Tone::Bare => {}
     }
     if response.hovered() || response.has_focus() {
-        p.rect_filled(r, 6, HOVER);
+        p.rect_filled(r, radius, HOVER);
+        if tone != Tone::Bare {
+            p.rect_stroke(
+                r,
+                radius,
+                Stroke::new(1.0, Color32::from_white_alpha(45)),
+                StrokeKind::Inside,
+            );
+        }
     }
     let size = if tone == Tone::Selected { 15.0 } else { 13.5 };
     let icon_size = if label.is_empty() { 19.0 } else { 15.0 };
@@ -245,6 +254,14 @@ pub fn navigation(ui: &mut Ui, r: Rect, label: &str, symbol: &str, active: bool)
     }
     if response.hovered() || response.has_focus() {
         ui.painter().rect_filled(r, 7, HOVER);
+        if !active {
+            ui.painter().rect_stroke(
+                r,
+                7,
+                Stroke::new(1.0, Color32::from_white_alpha(28)),
+                StrokeKind::Inside,
+            );
+        }
     }
     icon(
         ui,
@@ -316,6 +333,14 @@ pub fn toggle(ui: &mut Ui, r: Rect, key: &str, selected: bool) -> Response {
     let off = Color32::from_rgb(76, 75, 95);
     let fill = egui::lerp(egui::Rgba::from(off)..=egui::Rgba::from(ACCENT), animation);
     ui.painter().rect_filled(r, 10, Color32::from(fill));
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_stroke(
+            r,
+            10,
+            Stroke::new(1.0, Color32::from_white_alpha(70)),
+            StrokeKind::Inside,
+        );
+    }
     ui.painter().circle_filled(
         pos2(
             r.left() + 10.0 + (r.width() - 20.0) * animation,
@@ -376,10 +401,5 @@ pub fn drag_region(ui: &mut Ui, r: Rect) {
     let drag = ui.interact(r, ui.scope_id().with("caption"), Sense::click_and_drag());
     if drag.drag_started() {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-    }
-    if drag.double_clicked() {
-        let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-        ui.ctx()
-            .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
     }
 }

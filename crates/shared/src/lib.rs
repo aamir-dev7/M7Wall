@@ -174,6 +174,9 @@ pub struct Config {
     pub pause_fullscreen: bool,
     /// Hold the wallpaper while the device runs on battery.
     pub pause_battery: bool,
+    /// Whether bundled example shaders have been seeded on initial setup.
+    #[serde(default)]
+    pub seeded_examples: bool,
 }
 
 impl Default for Config {
@@ -194,6 +197,7 @@ impl Default for Config {
             hotkey: true,
             pause_fullscreen: true,
             pause_battery: false,
+            seeded_examples: false,
         }
     }
 }
@@ -230,7 +234,7 @@ impl Config {
     }
 
     pub fn load() -> Result<Self> {
-        let path = config_dir()?.join("config.json");
+        let path = config_path()?;
         let mut config = match File::open(&path) {
             Ok(file) => {
                 let over_limit = file
@@ -400,6 +404,10 @@ pub fn config_dir() -> Result<PathBuf> {
         PathBuf::from(std::env::var_os("APPDATA").context("APPDATA is unavailable")?)
             .join("M7Wall"),
     )
+}
+
+pub fn config_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("config.json"))
 }
 
 /// Strip Windows verbatim (`\\?\`) and verbatim UNC prefixes for clean paths.
@@ -757,5 +765,53 @@ mod tests {
         assert!(shaders::validate_hlsl_source("  #include \"C:/secret.txt\"").is_err());
         assert!(shaders::validate_hlsl_source("float4 x;\0").is_err());
         assert!(shaders::validate_hlsl_source("   ").is_err());
+    }
+
+    #[test]
+    fn config_defaults_and_config_path() {
+        let cfg = Config::default();
+        assert!(!cfg.seeded_examples);
+        let parsed: Config = serde_json::from_str("{}").unwrap();
+        assert!(!parsed.seeded_examples);
+        let path = config_path().unwrap();
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("config.json")
+        );
+    }
+
+    #[test]
+    fn find_precompiled_spirv_validates_sibling_spv() {
+        let dir = tempfile::tempdir().unwrap();
+        let hlsl = dir.path().join("example.hlsl");
+        fs::write(&hlsl, "float4 fs_main() : SV_Target { return 0; }").unwrap();
+        assert!(shaders::find_precompiled_spirv(&hlsl).is_none());
+
+        let spv = dir.path().join("example.spv");
+        // Too short (< 20 bytes)
+        fs::write(&spv, &0x0723_0203u32.to_le_bytes()).unwrap();
+        assert!(shaders::find_precompiled_spirv(&hlsl).is_none());
+
+        // Wrong magic
+        let mut bad_magic = vec![0u8; 20];
+        bad_magic[..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        fs::write(&spv, &bad_magic).unwrap();
+        assert!(shaders::find_precompiled_spirv(&hlsl).is_none());
+
+        // Unaligned length
+        let mut unaligned = vec![0u8; 21];
+        unaligned[..4].copy_from_slice(&0x0723_0203u32.to_le_bytes());
+        fs::write(&spv, &unaligned).unwrap();
+        assert!(shaders::find_precompiled_spirv(&hlsl).is_none());
+
+        // Valid 20-byte SPIR-V header
+        let mut valid = vec![0u8; 20];
+        valid[..4].copy_from_slice(&0x0723_0203u32.to_le_bytes());
+        valid[4..8].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        fs::write(&spv, &valid).unwrap();
+        let words = shaders::find_precompiled_spirv(&hlsl).unwrap();
+        assert_eq!(words.len(), 5);
+        assert_eq!(words[0], 0x0723_0203);
+        assert_eq!(words[1], 0x0001_0000);
     }
 }

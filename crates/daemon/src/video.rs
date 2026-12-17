@@ -12,9 +12,12 @@ use anyhow::{Context, Result, bail};
 use m7wall_shared::{Config, Scaling, Wallpaper};
 use windows::{
     Win32::{
-        Foundation::{HMODULE, HWND, RECT},
+        Foundation::{HMODULE, HWND, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK},
         Graphics::{
-            Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+            Direct3D::{
+                D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN,
+                D3D_DRIVER_TYPE_WARP,
+            },
             Direct3D11::*,
             Dxgi::{Common::*, *},
         },
@@ -31,20 +34,37 @@ use windows::{
 use crate::governor;
 
 const OCCLUSION_POLL_INTERVAL: Duration = Duration::from_millis(300);
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
+const EVENT_LOADED_DATA: u32 = 1 << 0;
+const EVENT_CAN_PLAY: u32 = 1 << 1;
+const EVENT_FIRST_FRAME_READY: u32 = 1 << 2;
 
-pub struct MediaRuntime;
+pub struct MediaRuntime {
+    com_initialized: bool,
+}
 
 impl MediaRuntime {
     pub fn start() -> Result<Self> {
         // SAFETY: Called on the render thread before creating Media Foundation objects.
         unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let com_initialized = if hr == S_OK || hr == S_FALSE {
+                true
+            } else if hr == RPC_E_CHANGED_MODE {
+                // Keep running when the caller thread already initialized COM as STA.
+                false
+            } else {
+                hr.ok()?;
+                true
+            };
             if let Err(error) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
-                CoUninitialize();
+                if com_initialized {
+                    CoUninitialize();
+                }
                 return Err(error.into());
             }
+            Ok(Self { com_initialized })
         }
-        Ok(Self)
     }
 }
 
@@ -53,49 +73,169 @@ impl Drop for MediaRuntime {
         // SAFETY: This guard drops after the same-thread media engines.
         unsafe {
             let _ = MFShutdown();
-            CoUninitialize();
+            if self.com_initialized {
+                CoUninitialize();
+            }
         }
     }
 }
 
+#[derive(Default)]
+struct EngineState {
+    error: AtomicU32,
+    error_kind: AtomicU32,
+    events: AtomicU32,
+}
+
 #[implement(IMFMediaEngineNotify)]
-struct Notify(Arc<AtomicU32>);
+struct Notify(Arc<EngineState>);
 
 impl IMFMediaEngineNotify_Impl for Notify_Impl {
-    fn EventNotify(&self, event: u32, _: usize, error: u32) -> windows::core::Result<()> {
+    fn EventNotify(&self, event: u32, param1: usize, error: u32) -> windows::core::Result<()> {
         if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32 {
-            self.0.store(error.max(1), Ordering::Release);
+            self.0.error_kind.store(param1 as u32, Ordering::Release);
+            self.0.error.store(error.max(1), Ordering::Release);
+        } else if event == MF_MEDIA_ENGINE_EVENT_LOADEDDATA.0 as u32 {
+            self.0.events.fetch_or(EVENT_LOADED_DATA, Ordering::AcqRel);
+        } else if event == MF_MEDIA_ENGINE_EVENT_CANPLAY.0 as u32 {
+            self.0.events.fetch_or(EVENT_CAN_PLAY, Ordering::AcqRel);
+        } else if event == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY.0 as u32 {
+            self.0
+                .events
+                .fetch_or(EVENT_FIRST_FRAME_READY, Ordering::AcqRel);
         }
         Ok(())
     }
+}
+
+fn is_non_gpu_media_error(code: u32) -> bool {
+    matches!(code, 0xC00D_5212 | 0xC00D_36C4 | 0xC00D_36B4 | 0x8004_0154)
+}
+
+fn format_mf_error(code: u32, kind: u32) -> String {
+    match code {
+        0xC00D_5212 => "Windows Media Foundation is missing a decoder for this video (0xC00D5212). Install the required video codec extension (such as HEVC, VP9, or AV1 from the Microsoft Store) or the Windows Media Feature Pack.".into(),
+        0xC00D_36C4 => "This video container or file format is unsupported or the file is damaged (0xC00D36C4).".into(),
+        0xC00D_36B4 => "The video stream format is invalid or unsupported by the available decoder (0xC00D36B4).".into(),
+        0x8004_0154 => "A required Windows Media Foundation codec or component is not registered (0x80040154). Install the Windows Media Feature Pack or required codec extension.".into(),
+        _ if kind == MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED.0 as u32 => format!(
+            "Windows Media Foundation cannot decode this video format (0x{code:08X}). Install the required codec extension (HEVC, VP9, or AV1) or the Windows Media Feature Pack."
+        ),
+        _ if kind == MF_MEDIA_ENGINE_ERR_DECODE.0 as u32 => format!(
+            "Windows Media Foundation failed while decoding this video (0x{code:08X}). The file may be damaged or require a missing codec."
+        ),
+        _ => format!(
+            "Windows Media Foundation could not play this file (0x{code:08X}). Check the file and its codec."
+        ),
+    }
+}
+
+unsafe fn try_d3d11_device(
+    adapter: Option<&IDXGIAdapter>,
+    driver: D3D_DRIVER_TYPE,
+    flags: D3D11_CREATE_DEVICE_FLAG,
+) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+    let (mut device, mut context) = (None, None);
+    // SAFETY: Caller ensures COM/D3D11 state is valid; output options receive COM interfaces.
+    unsafe {
+        D3D11CreateDevice(
+            adapter,
+            driver,
+            HMODULE::default(),
+            flags,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+        .ok()?;
+    }
+    Some((device?, context?))
+}
+
+unsafe fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext, bool)> {
+    let bgra_video = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    let bgra_only = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    if let Some((dev, ctx)) =
+        unsafe { try_d3d11_device(None, D3D_DRIVER_TYPE_HARDWARE, bgra_video) }
+    {
+        return Ok((dev, ctx, false));
+    }
+    if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
+        let mut adapters = Vec::new();
+        let mut index = 0;
+        while let Ok(adapter) = unsafe { factory.EnumAdapters1(index) } {
+            index += 1;
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+                continue;
+            };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            if let Ok(base) = adapter.cast::<IDXGIAdapter>() {
+                adapters.push(base);
+            }
+        }
+        for flags in [bgra_video, bgra_only] {
+            for adapter in &adapters {
+                if let Some((dev, ctx)) =
+                    unsafe { try_d3d11_device(Some(adapter), D3D_DRIVER_TYPE_UNKNOWN, flags) }
+                {
+                    return Ok((dev, ctx, false));
+                }
+            }
+        }
+    }
+    if let Some((dev, ctx)) = unsafe { try_d3d11_device(None, D3D_DRIVER_TYPE_HARDWARE, bgra_only) }
+    {
+        return Ok((dev, ctx, false));
+    }
+    if let Some((dev, ctx)) = unsafe { try_d3d11_device(None, D3D_DRIVER_TYPE_WARP, bgra_video) } {
+        return Ok((dev, ctx, true));
+    }
+    if let Some((dev, ctx)) = unsafe { try_d3d11_device(None, D3D_DRIVER_TYPE_WARP, bgra_only) } {
+        return Ok((dev, ctx, true));
+    }
+    bail!(
+        "Create Media Foundation Direct3D 11 device: no compatible hardware or WARP adapter found"
+    )
+}
+
+unsafe fn create_warp_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext, bool)> {
+    let (dev, ctx) =
+        unsafe { try_d3d11_device(None, D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_BGRA_SUPPORT) }
+            .context("Create WARP Direct3D 11 device for software video decode")?;
+    Ok((dev, ctx, true))
 }
 
 struct Source {
     engine: IMFMediaEngine,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    error: Arc<AtomicU32>,
+    state: Arc<EngineState>,
+    is_warp: bool,
 }
 
 impl Source {
     fn new(path: &Path, muted: bool, volume: u8, looping: bool) -> Result<Self> {
+        Self::new_with_mode(path, muted, volume, looping, false)
+    }
+
+    fn new_with_mode(
+        path: &Path,
+        muted: bool,
+        volume: u8,
+        looping: bool,
+        force_warp: bool,
+    ) -> Result<Self> {
         // SAFETY: COM/MF, output pointers, and the DXGI device reference stay live for the call.
         unsafe {
-            let (mut device, mut context) = (None, None);
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-            .context("Create Media Foundation Direct3D 11 device")?;
-            let device = device.context("Missing Direct3D device")?;
-            let context = context.context("Missing Direct3D context")?;
+            let (device, context, is_warp) = if force_warp {
+                create_warp_d3d11_device()?
+            } else {
+                create_d3d11_device()?
+            };
             if let Ok(dxgi1) = device.cast::<IDXGIDevice1>() {
                 let _ = dxgi1.SetMaximumFrameLatency(1);
             }
@@ -108,8 +248,8 @@ impl Source {
             let mut attributes = None;
             MFCreateAttributes(&mut attributes, 4)?;
             let attributes = attributes.context("Missing Media Foundation attributes")?;
-            let error = Arc::new(AtomicU32::new(0));
-            let notify: IMFMediaEngineNotify = Notify(error.clone()).into();
+            let state = Arc::new(EngineState::default());
+            let notify: IMFMediaEngineNotify = Notify(state.clone()).into();
             attributes.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
             attributes.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &manager)?;
             attributes.SetUINT32(
@@ -123,7 +263,8 @@ impl Source {
                 engine,
                 device,
                 context,
-                error,
+                state,
+                is_warp,
             };
             source.engine.SetMuted(muted)?;
             source.engine.SetVolume(f64::from(volume) / 100.0)?;
@@ -134,12 +275,84 @@ impl Source {
         }
     }
 
+    fn open_ready(
+        path: &Path,
+        muted: bool,
+        volume: u8,
+        looping: bool,
+        timeout: Duration,
+    ) -> Result<(Self, i64)> {
+        let primary = match Self::new(path, muted, volume, looping) {
+            Ok(source) => {
+                let is_warp = source.is_warp;
+                match source.wait_first_frame(timeout) {
+                    Ok(ts) => Ok((source, ts)),
+                    Err((err, retry_warp)) => Err((err, retry_warp && !is_warp)),
+                }
+            }
+            Err(err) => Err((err, true)),
+        };
+        match primary {
+            Ok(ready) => Ok(ready),
+            Err((err, false)) => Err(err),
+            Err((first_err, true)) => {
+                let warp = Self::new_with_mode(path, muted, volume, looping, true)
+                    .map_err(|_| first_err)?;
+                match warp.wait_first_frame(timeout) {
+                    Ok(ts) => Ok((warp, ts)),
+                    Err((err, _)) => Err(err),
+                }
+            }
+        }
+    }
+
+    fn wait_first_frame(
+        &self,
+        timeout: Duration,
+    ) -> std::result::Result<i64, (anyhow::Error, bool)> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some((code, kind)) = self.error_info() {
+                let retry_warp = !is_non_gpu_media_error(code);
+                return Err((anyhow::anyhow!(format_mf_error(code, kind)), retry_warp));
+            }
+            match self.tick() {
+                Ok(Some(ts)) => return Ok(ts),
+                Ok(None) => {}
+                Err(err) => {
+                    let retry_warp = self
+                        .error_info()
+                        .is_none_or(|(code, _)| !is_non_gpu_media_error(code));
+                    return Err((err, retry_warp));
+                }
+            }
+            if Instant::now() >= deadline {
+                let events = self.state.events.load(Ordering::Acquire);
+                let detail = if events == 0 {
+                    format!(
+                        "Timed out waiting for the first video frame ({}s; media did not finish loading).",
+                        timeout.as_secs()
+                    )
+                } else {
+                    format!(
+                        "Timed out waiting for the first video frame ({}s).",
+                        timeout.as_secs()
+                    )
+                };
+                return Err((anyhow::anyhow!(detail), false));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn error_info(&self) -> Option<(u32, u32)> {
+        let code = self.state.error.load(Ordering::Acquire);
+        (code != 0).then(|| (code, self.state.error_kind.load(Ordering::Acquire)))
+    }
+
     fn check(&self) -> Result<()> {
-        let error = self.error.load(Ordering::Acquire);
-        if error != 0 {
-            bail!(
-                "Windows Media Foundation could not play this file (0x{error:08X}). Check the file and its codec."
-            );
+        if let Some((code, kind)) = self.error_info() {
+            bail!("{}", format_mf_error(code, kind));
         }
         Ok(())
     }
@@ -260,17 +473,8 @@ impl DesktopVideo {
     ) -> Result<Self> {
         let sound = (true, config.volume);
         item.path.as_deref().context("Video has no file path")?;
-        let source = Source::new(playback_path, sound.0, sound.1, true)?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let first_ts = loop {
-            if let Some(ts) = source.tick()? {
-                break ts;
-            }
-            if Instant::now() >= deadline {
-                bail!("Timed out waiting for the first video frame.");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
+        let (source, first_ts) =
+            Source::open_ready(playback_path, sound.0, sound.1, true, FIRST_FRAME_TIMEOUT)?;
         let video_size = source.dimensions()?;
         let (sc_w, sc_h) = swapchain_dimensions(width, height, video_size.0, video_size.1);
         // SAFETY: The device and window outlive the swapchain.
@@ -500,76 +704,76 @@ fn rectangles(
 }
 
 pub fn thumbnail(path: &Path, output: &Path) -> Result<(u32, u32, Option<f32>)> {
-    let source = Source::new(path, true, 0, false)?;
-    let until = Instant::now() + Duration::from_secs(5);
-    while source.tick()?.is_none() {
-        if Instant::now() >= until {
-            bail!("Timed out while waiting for the first video frame.");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let (w, h) = source.dimensions()?;
-    let width = w.min(640);
-    let height = (u64::from(width) * u64::from(h) / u64::from(w)).clamp(1, 640) as u32;
-    let mut desc = D3D11_TEXTURE2D_DESC {
-        Width: width,
-        Height: height,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-        ..Default::default()
-    };
-    // SAFETY: Mapped rows stay within texture bounds and row pitch; unmap before release.
-    let pixels = unsafe {
-        let mut texture = None;
-        source
-            .device
-            .CreateTexture2D(&desc, None, Some(&mut texture))?;
-        let texture = texture.context("Missing thumbnail texture")?;
-        let (src, dst) = rectangles(w, h, width, height, Scaling::Stretch);
-        source.transfer(&texture, &src, &dst)?;
-        desc.Usage = D3D11_USAGE_STAGING;
-        desc.BindFlags = 0;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-        let mut staging = None;
-        source
-            .device
-            .CreateTexture2D(&desc, None, Some(&mut staging))?;
-        let staging = staging.context("Missing thumbnail staging texture")?;
-        source.context.CopyResource(&staging, &texture);
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        source
-            .context
-            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-        let data = std::slice::from_raw_parts(
-            mapped.pData.cast::<u8>(),
-            mapped.RowPitch as usize * height as usize,
-        );
-        let row_bytes = (width * 4) as usize;
-        let mut pixels = vec![255u8; row_bytes * height as usize];
-        for (src_row, dst_row) in data
-            .chunks_exact(mapped.RowPitch as usize)
-            .zip(pixels.chunks_exact_mut(row_bytes))
-        {
-            for (bgra, rgba) in src_row[..row_bytes]
-                .chunks_exact(4)
-                .zip(dst_row.chunks_exact_mut(4))
+    let media_engine_result = (|| -> Result<(u32, u32)> {
+        let (source, _) = Source::open_ready(path, true, 0, false, FIRST_FRAME_TIMEOUT)?;
+        let (w, h) = source.dimensions()?;
+        let width = w.min(640);
+        let height = (u64::from(width) * u64::from(h) / u64::from(w)).clamp(1, 640) as u32;
+        let mut desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        // SAFETY: Mapped rows stay within texture bounds and row pitch; unmap before release.
+        let pixels = unsafe {
+            let mut texture = None;
+            source
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut texture))?;
+            let texture = texture.context("Missing thumbnail texture")?;
+            let (src, dst) = rectangles(w, h, width, height, Scaling::Stretch);
+            source.transfer(&texture, &src, &dst)?;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut staging = None;
+            source
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut staging))?;
+            let staging = staging.context("Missing thumbnail staging texture")?;
+            source.context.CopyResource(&staging, &texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            source
+                .context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let data = std::slice::from_raw_parts(
+                mapped.pData.cast::<u8>(),
+                mapped.RowPitch as usize * height as usize,
+            );
+            let row_bytes = (width * 4) as usize;
+            let mut pixels = vec![255u8; row_bytes * height as usize];
+            for (src_row, dst_row) in data
+                .chunks_exact(mapped.RowPitch as usize)
+                .zip(pixels.chunks_exact_mut(row_bytes))
             {
-                rgba[0] = bgra[2];
-                rgba[1] = bgra[1];
-                rgba[2] = bgra[0];
+                for (bgra, rgba) in src_row[..row_bytes]
+                    .chunks_exact(4)
+                    .zip(dst_row.chunks_exact_mut(4))
+                {
+                    rgba[0] = bgra[2];
+                    rgba[1] = bgra[1];
+                    rgba[2] = bgra[0];
+                }
             }
-        }
-        source.context.Unmap(&staging, 0);
-        pixels
+            source.context.Unmap(&staging, 0);
+            pixels
+        };
+        crate::shader::save_png(output, width, height, &pixels)?;
+        Ok((w, h))
+    })();
+    let (w, h) = match media_engine_result {
+        Ok(dims) => dims,
+        Err(engine_err) => thumbnail_software_reader(path, output).map_err(|_| engine_err)?,
     };
-    crate::shader::save_png(output, width, height, &pixels)?;
     let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     // SAFETY: The path stays live; this reader only queries metadata.
     let fps = unsafe {
@@ -587,26 +791,104 @@ pub fn thumbnail(path: &Path, output: &Path) -> Result<(u32, u32, Option<f32>)> 
     Ok((w, h, fps))
 }
 
-pub(crate) fn validate_proxy_with_runtime(path: &Path, expected: (u32, u32)) -> Result<()> {
-    let source = Source::new(path, true, 0, false)?;
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if source.tick()?.is_some() {
-            let actual = source.dimensions()?;
-            if actual != expected {
-                bail!(
-                    "The encoded proxy is {}x{}, expected {}x{}.",
-                    actual.0,
-                    actual.1,
-                    expected.0,
-                    expected.1
-                );
+fn thumbnail_software_reader(path: &Path, output: &Path) -> Result<(u32, u32)> {
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: Local path stays live; MFSourceReader uses software transforms only.
+    unsafe {
+        let mut attrs = None;
+        MFCreateAttributes(&mut attrs, 2)?;
+        let attrs = attrs.context("Missing source reader attributes")?;
+        attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0)?;
+        attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
+        let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), Some(&attrs))?;
+        let out_type = MFCreateMediaType()?;
+        out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+        reader.SetCurrentMediaType(
+            MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+            None,
+            &out_type,
+        )?;
+        let actual_type =
+            reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)?;
+        let frame_size = actual_type.GetUINT64(&MF_MT_FRAME_SIZE)?;
+        let w = (frame_size >> 32) as u32;
+        let h = frame_size as u32;
+        if w == 0 || h == 0 {
+            bail!("The file does not contain usable video.");
+        }
+        let mut sample = None;
+        for _ in 0..16 {
+            let mut flags = 0u32;
+            let mut next = None;
+            reader.ReadSample(
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
+                0,
+                None,
+                Some(&mut flags),
+                None,
+                Some(&mut next),
+            )?;
+            if let Some(s) = next {
+                sample = Some(s);
+                break;
             }
-            return Ok(());
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                break;
+            }
         }
-        if Instant::now() >= deadline {
-            bail!("Media Foundation did not decode a frame from the encoded proxy.");
-        }
-        std::thread::sleep(Duration::from_millis(25));
+        let sample = sample.context("No decoded video sample")?;
+        let buffer = sample.ConvertToContiguousBuffer()?;
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0u32;
+        buffer.Lock(&mut ptr, None, Some(&mut len))?;
+        let width = w.min(640);
+        let height = (u64::from(width) * u64::from(h) / u64::from(w)).clamp(1, 640) as u32;
+        let raw_stride = actual_type
+            .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+            .map(|v| v as i32)
+            .unwrap_or((w * 4) as i32);
+        let bottom_up = raw_stride < 0;
+        let src_stride = raw_stride.unsigned_abs().max(w * 4) as usize;
+        let needed = src_stride * h as usize;
+        let result = (|| {
+            if (len as usize) < needed {
+                bail!("Decoded frame buffer smaller than expected");
+            }
+            let raw = std::slice::from_raw_parts(ptr, needed);
+            let mut pixels = vec![255u8; (width * height * 4) as usize];
+            for y in 0..height {
+                let sy = ((u64::from(y) * u64::from(h)) / u64::from(height)) as usize;
+                let src_y = if bottom_up { (h as usize - 1) - sy } else { sy };
+                let row = &raw[src_y * src_stride..src_y * src_stride + (w * 4) as usize];
+                for x in 0..width {
+                    let sx = ((u64::from(x) * u64::from(w)) / u64::from(width)) as usize;
+                    let src_px = &row[sx * 4..sx * 4 + 4];
+                    let dst_idx = ((y * width + x) * 4) as usize;
+                    pixels[dst_idx] = src_px[2];
+                    pixels[dst_idx + 1] = src_px[1];
+                    pixels[dst_idx + 2] = src_px[0];
+                }
+            }
+            crate::shader::save_png(output, width, height, &pixels)?;
+            Ok((w, h))
+        })();
+        let _ = buffer.Unlock();
+        result
     }
+}
+
+pub(crate) fn validate_proxy_with_runtime(path: &Path, expected: (u32, u32)) -> Result<()> {
+    let (source, _) = Source::open_ready(path, true, 0, false, Duration::from_secs(20))?;
+    let actual = source.dimensions()?;
+    if actual != expected {
+        bail!(
+            "The encoded proxy is {}x{}, expected {}x{}.",
+            actual.0,
+            actual.1,
+            expected.0,
+            expected.1
+        );
+    }
+    Ok(())
 }

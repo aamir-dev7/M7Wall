@@ -48,6 +48,11 @@ foreach ($name in 'anime_multiverse', 'nebula_drift', 'synthwave_grid') {
 
 $dist = Join-Path $root 'dist'
 $setup = Join-Path $dist 'M7Wallpaper-Setup.exe'
+$maxSetupBytes = 13631488
+$setupLength = (Get-Item -LiteralPath $setup).Length
+if ($setupLength -gt $maxSetupBytes) {
+    throw "M7Wallpaper-Setup.exe exceeds 13 MiB limit ($setupLength > $maxSetupBytes bytes)"
+}
 $checksum = (Get-FileHash -LiteralPath $setup).Hash.ToLowerInvariant()
 
 $arguments = '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'
@@ -63,21 +68,33 @@ foreach ($file in Get-ChildItem -LiteralPath $stage -Recurse -File) {
     }
 }
 
-$task = Get-ScheduledTask -TaskName 'M7Wallpaper'
-if ($task.State -eq 'Disabled' -or $task.Actions.Execute -ne (Join-Path $app 'm7wall-daemon.exe') -or
-    $task.Settings.DisallowStartIfOnBatteries -or $task.Settings.StopIfGoingOnBatteries -or
-    $task.Settings.ExecutionTimeLimit -ne 'PT0S' -or $task.Triggers[0].CimClass.CimClassName -ne 'MSFT_TaskLogonTrigger') {
-    throw 'Unexpected M7Wallpaper startup task'
+$expectedDaemon = Join-Path $app 'm7wall-daemon.exe'
+$task = Get-ScheduledTask -TaskName 'M7Wallpaper' -ErrorAction SilentlyContinue
+if ($task) {
+    if ($task.State -eq 'Disabled' -or $task.Actions.Execute -ne $expectedDaemon -or
+        $task.Settings.DisallowStartIfOnBatteries -or $task.Settings.StopIfGoingOnBatteries -or
+        $task.Settings.ExecutionTimeLimit -ne 'PT0S' -or $task.Triggers[0].CimClass.CimClassName -ne 'MSFT_TaskLogonTrigger') {
+        throw 'Unexpected M7Wallpaper startup task'
+    }
+    Write-Host 'Installed file hashes and startup scheduled task verified.'
+} else {
+    $runKeyPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $runValue = (Get-ItemProperty -Path $runKeyPath -Name 'M7Wallpaper' -ErrorAction SilentlyContinue).M7Wallpaper
+    if (-not $runValue -or $runValue.Trim('"') -ne $expectedDaemon) {
+        throw 'Missing M7Wallpaper startup scheduled task and HKCU Run fallback'
+    }
+    Write-Host 'Installed file hashes and HKCU Run startup fallback verified.'
 }
-Write-Host 'Installed file hashes and startup task verified.'
 
 $uninstaller = Join-Path $app 'unins000.exe'
 $uninstall = Start-Process -FilePath $uninstaller -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
-if ($uninstall.ExitCode -ne 0 -or (Get-ScheduledTask -TaskName 'M7Wallpaper' -ErrorAction SilentlyContinue) -or
-    (Test-Path -LiteralPath (Join-Path $app 'm7wall-daemon.exe'))) {
-    throw 'M7Wallpaper uninstall did not remove the app and startup task'
+$remainingTask = Get-ScheduledTask -TaskName 'M7Wallpaper' -ErrorAction SilentlyContinue
+$remainingRunValue = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'M7Wallpaper' -ErrorAction SilentlyContinue).M7Wallpaper
+if ($uninstall.ExitCode -ne 0 -or $remainingTask -or $remainingRunValue -or
+    (Test-Path -LiteralPath $expectedDaemon)) {
+    throw 'M7Wallpaper uninstall did not remove the app and startup entry'
 }
-Write-Host 'Uninstall removed the application and startup task.'
+Write-Host 'Uninstall removed the application and startup entry.'
 
 if ((Get-FileHash -LiteralPath $setup).Hash.ToLowerInvariant() -ne $checksum) {
     throw 'Setup hash changed during verification'

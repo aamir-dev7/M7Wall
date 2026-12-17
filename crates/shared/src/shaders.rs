@@ -135,6 +135,28 @@ pub fn read_hlsl(path: &Path) -> Result<String> {
     Ok(source)
 }
 
+/// Parse and validate a raw little-endian SPIR-V byte slice.
+fn parse_spirv_bytes(bytes: &[u8]) -> Option<Vec<u32>> {
+    if bytes.len() < 20 || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect();
+    (words.first().copied() == Some(SPIRV_MAGIC)).then_some(words)
+}
+
+/// Load a precompiled sibling `<stem>.spv` file next to an `.hlsl` shader,
+/// returning `None` if absent or invalid SPIR-V.
+pub fn find_precompiled_spirv(hlsl_path: &Path) -> Option<Vec<u32>> {
+    hlsl_path.file_stem()?;
+    let spv_path = hlsl_path.with_extension("spv");
+    let validated = crate::validate_local_file(&spv_path, Some(4 * 1024 * 1024)).ok()?;
+    let bytes = fs::read(&validated).ok()?;
+    parse_spirv_bytes(&bytes)
+}
+
 /// Return all local `dxc.exe` candidates in priority order (bundled first).
 pub fn find_dxc_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
@@ -240,18 +262,10 @@ pub fn compile_hlsl(path: &Path) -> Result<Vec<u32>> {
             bail!("{msg}");
         }
         let bytes = fs::read(&output).context("DXC did not produce a SPIR-V output")?;
-        if bytes.len() < 20 || bytes.len() % 4 != 0 {
+        let Some(words) = parse_spirv_bytes(&bytes) else {
             last_error = Some("DXC produced an invalid SPIR-V module.".into());
             continue;
-        }
-        let words: Vec<u32> = bytes
-            .chunks_exact(4)
-            .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-            .collect();
-        if words.first().copied() != Some(SPIRV_MAGIC) {
-            last_error = Some("DXC output is not a valid SPIR-V binary.".into());
-            continue;
-        }
+        };
         return Ok(words);
     }
     bail!(
