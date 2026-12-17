@@ -37,8 +37,19 @@ impl Audio {
                         if state.0.load(Ordering::Acquire) {
                             break;
                         }
+                        if let Ok(mut value) = state.1.0.lock() {
+                            *value = [0.0; 4];
+                        }
+                        let msg = format!("{error:#}");
                         if let Ok(mut slot) = state.1.1.lock() {
-                            *slot = Some(format!("WASAPI loopback: {error:#}"));
+                            // Do not spam a visible error banner if a laptop simply has no audio device attached.
+                            *slot = if msg.contains("0x80070490")
+                                || msg.contains("Element not found")
+                            {
+                                None
+                            } else {
+                                Some(format!("WASAPI loopback: {msg}"))
+                            };
                         }
                         // Poll the stop flag in short slices so shutdown
                         // never waits longer than 100 ms.
@@ -112,20 +123,46 @@ fn capture(stop: &AtomicBool, levels: &Levels) -> Result<()> {
     let enumerator = DeviceEnumerator::new()?;
     let device = enumerator.get_default_device(Direction::Render)?;
     let mut client = device.get_iaudioclient()?;
-    let format = WaveFormat::new(32, 32, SampleType::Float, 48000, 2, None);
+    let preferred = WaveFormat::new(32, 32, SampleType::Float, 48000, 2, None);
     let (_, minimum) = client.get_device_period()?;
-    client.initialize_client(
-        &format,
-        Direction::Capture,
-        StreamMode::EventsShared {
-            autoconvert: true,
-            buffer_duration_hns: minimum,
-        },
-        None,
-    )?;
+    let (format, channels, block_align, is_float, bits) = if client
+        .initialize_client(
+            &preferred,
+            Direction::Capture,
+            StreamMode::EventsShared {
+                autoconvert: true,
+                buffer_duration_hns: minimum,
+            },
+            None,
+        )
+        .is_ok()
+    {
+        (preferred, 2usize, 8usize, true, 32u16)
+    } else {
+        // Fallback to the device's native mix format (handles spatial audio,
+        // surround setups, and mono Bluetooth headsets cleanly).
+        let mut client2 = device.get_iaudioclient()?;
+        let mix = client2.get_mixformat()?;
+        let ch = mix.get_nchannels().max(1) as usize;
+        let align = mix.get_blockalign().max(1) as usize;
+        let bps = mix.get_bitspersample();
+        let float = matches!(mix.get_subformat(), Ok(SampleType::Float));
+        client2.initialize_client(
+            &mix,
+            Direction::Capture,
+            StreamMode::EventsShared {
+                autoconvert: false,
+                buffer_duration_hns: minimum,
+            },
+            None,
+        )?;
+        client = client2;
+        (mix, ch, align, float, bps)
+    };
+    let _ = &format;
     let events = client.set_get_eventhandle()?;
     let reader = client.get_audiocaptureclient()?;
-    let mut data = vec![0; client.get_buffer_size()? as usize * 8];
+    let mut data = vec![0; client.get_buffer_size()? as usize * block_align];
     let n = 2048;
     let fft = FftPlanner::new().plan_fft_forward(n);
     let mut spectrum = vec![Complex32::default(); n];
@@ -152,15 +189,12 @@ fn capture(stop: &AtomicBool, levels: &Levels) -> Result<()> {
         }
         while reader.get_next_packet_size()?.unwrap_or(0) > 0 {
             let (count, info) = reader.read_from_device(&mut data)?;
-            let byte_len = (count as usize).saturating_mul(8).min(data.len());
-            for frame in data[..byte_len].as_chunks::<8>().0 {
+            let byte_len = (count as usize).saturating_mul(block_align).min(data.len());
+            for frame in data[..byte_len].chunks_exact(block_align) {
                 let sample = if info.flags.silent {
                     0.0
                 } else {
-                    let left = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
-                    let right = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
-                    let avg = (left + right) * 0.5;
-                    if avg.is_finite() { avg } else { 0.0 }
+                    decode_mono_sample(frame, channels, is_float, bits)
                 };
                 spectrum[written] = Complex32::new(sample.clamp(-1.0, 1.0) * window[written], 0.0);
                 written += 1;
@@ -198,4 +232,27 @@ fn capture(stop: &AtomicBool, levels: &Levels) -> Result<()> {
     }
     client.stop_stream()?;
     Ok(())
+}
+
+fn decode_mono_sample(frame: &[u8], channels: usize, is_float: bool, bits: u16) -> f32 {
+    if channels == 0 {
+        return 0.0;
+    }
+    let mut sum = 0.0f32;
+    let mut count = 0usize;
+    if is_float && bits == 32 {
+        for ch in frame.chunks_exact(4).take(channels) {
+            let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+            if v.is_finite() {
+                sum += v;
+            }
+            count += 1;
+        }
+    } else if bits == 16 {
+        for ch in frame.chunks_exact(2).take(channels) {
+            sum += f32::from(i16::from_le_bytes([ch[0], ch[1]])) / 32768.0;
+            count += 1;
+        }
+    }
+    if count == 0 { 0.0 } else { sum / count as f32 }
 }

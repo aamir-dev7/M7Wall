@@ -450,11 +450,12 @@ impl DesktopShader {
         let frame = match self.surface.get_current_texture() {
             Success(frame) | Suboptimal(frame) => frame,
             Timeout | Occluded => return Ok(()),
-            Outdated | Lost => {
+            Outdated => {
                 self.surface
                     .configure(&self.gpu.device, &self.surface_config);
                 return Ok(());
             }
+            Lost => bail!("The desktop graphics surface was lost"),
             Validation => bail!("The desktop graphics surface failed validation"),
         };
         let (w, h) = (self.surface_config.width, self.surface_config.height);

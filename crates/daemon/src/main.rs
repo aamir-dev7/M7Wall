@@ -634,7 +634,8 @@ impl Daemon {
                 }
             }
         }
-        if self.config.audio_reactive {
+        let has_shader = self.engine.as_ref().is_some_and(Engine::has_shader);
+        if self.config.audio_reactive && has_shader {
             self.audio.get_or_insert_with(audio::Audio::start);
         } else {
             self.audio.take();
@@ -750,16 +751,18 @@ impl Daemon {
             .map_or([0.0; 4], |audio| audio.levels(self.config.audio_gain));
         let started = Instant::now();
         let draw_result = engine.draw(now, &self.config, audio, self.governor.scale());
-        // Feed the governor once per drawn second so it can react to load.
-        let frame_period = Duration::from_secs_f64(1.0 / 60.0);
+        let frame_period = engine.frame_period(&self.config, self.governor.scale());
         let gpu = self.sampler.update().gpu;
-        self.governor.feed(gpu, started.elapsed(), frame_period);
-        if let Err(error) = draw_result {
-            let detail = format!("{error:#}");
-            log_error(&detail);
-            self.error = Some(detail);
-            self.engine.take();
-            self.retry = Some(now + Duration::from_secs(3));
+        match draw_result {
+            Ok(true) => self.governor.feed(gpu, started.elapsed(), frame_period),
+            Ok(false) => {}
+            Err(error) => {
+                let detail = format!("{error:#}");
+                log_error(&detail);
+                self.error = Some(detail);
+                self.engine.take();
+                self.retry = Some(now + Duration::from_secs(3));
+            }
         }
     }
 
@@ -1489,7 +1492,37 @@ impl Engine {
         }
     }
 
-    fn draw(&mut self, now: Instant, config: &Config, audio: [f32; 4], scale: f32) -> Result<()> {
+    fn has_shader(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|layer| matches!(layer.kind, LayerKind::Shader(_)))
+    }
+
+    fn layer_period(&self, layer: &Layer, config: &Config, scale: f32) -> Duration {
+        let fps = match config.fps {
+            Fps::Thirty => 30.0,
+            Fps::Sixty => 60.0,
+            Fps::Auto => match layer.kind {
+                LayerKind::Shader(_) => 30.0,
+                LayerKind::Video(_, fps) => f64::from(fps.unwrap_or(30.0).clamp(1.0, 60.0)),
+            },
+        }
+        .min(if self.lite { 30.0 } else { f64::INFINITY })
+            * f64::from(scale.max(1.0 / 6.0));
+        Duration::from_secs_f64(fps.clamp(1.0, 60.0).recip())
+    }
+
+    fn frame_period(&self, config: &Config, scale: f32) -> Duration {
+        self.layers
+            .iter()
+            .map(|layer| self.layer_period(layer, config, scale))
+            .min()
+            .unwrap_or_else(|| Duration::from_secs_f64(1.0 / 30.0))
+    }
+
+    fn draw(&mut self, now: Instant, config: &Config, audio: [f32; 4], scale: f32) -> Result<bool> {
+        let mut drew = false;
+        let lite = self.lite;
         for layer in &mut self.layers {
             if now < layer.next_frame {
                 continue;
@@ -1502,17 +1535,17 @@ impl Engine {
                     LayerKind::Video(_, fps) => f64::from(fps.unwrap_or(30.0).clamp(1.0, 60.0)),
                 },
             }
-            .min(if self.lite { 30.0 } else { f64::INFINITY })
+            .min(if lite { 30.0 } else { f64::INFINITY })
                 * f64::from(scale.max(1.0 / 6.0));
-            let poll_hz = fps.clamp(1.0, 60.0);
-            let period = Duration::from_secs_f64(poll_hz.recip());
+            let period = Duration::from_secs_f64(fps.clamp(1.0, 60.0).recip());
             let next = layer.next_frame + period;
             layer.next_frame = if next > now { next } else { now + period };
+            drew = true;
             match &mut layer.kind {
                 LayerKind::Shader(shader) => shader.draw(config, audio)?,
                 LayerKind::Video(video, _) => video.draw(config)?,
             }
         }
-        Ok(())
+        Ok(drew)
     }
 }
