@@ -1,5 +1,5 @@
 #define AppName "M7Wallpaper"
-#define AppVersion "0.1.2"
+#define AppVersion "0.1.3"
 #define AppPublisher "Minato Dev7"
 
 [Setup]
@@ -63,12 +63,18 @@ Name: "{autodesktop}\M7Wallpaper"; Filename: "{app}\m7wall-studio.exe"; WorkingD
 Filename: "{app}\m7wall-daemon.exe"; Parameters: "--enable-startup"; Tasks: startup; Flags: runhidden waituntilterminated
 Filename: "{app}\m7wall-daemon.exe"; WorkingDir: "{app}"; Flags: nowait skipifnotsilent
 Filename: "{app}\m7wall-studio.exe"; Description: "Launch M7Wallpaper"; WorkingDir: "{app}"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\m7wall-studio.exe"; WorkingDir: "{app}"; Flags: nowait; Check: ShouldRelaunchStudio
 
 [UninstallRun]
 Filename: "{app}\m7wall-daemon.exe"; Parameters: "--exit"; RunOnceId: "StopM7WallpaperDaemon"; Flags: runhidden waituntilterminated
 Filename: "{app}\m7wall-daemon.exe"; Parameters: "--disable-startup"; RunOnceId: "RemoveM7WallpaperStartup"; Flags: runhidden waituntilterminated
 
 [Code]
+function ShouldRelaunchStudio(): Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCHSTUDIO|0}') = '1';
+end;
+
 const
   WM_CLOSE = $0010;
 

@@ -9,7 +9,7 @@ use m7wall_shared::{
 };
 
 use crate::{
-    Dialog, Filter, Page, Studio,
+    Dialog, Filter, Page, Studio, UpdateState,
     style::{self, ACCENT, EDGE, MUTED, TEXT, Tone, button, child, icon, rect, tag, text, toggle},
 };
 
@@ -668,15 +668,95 @@ impl Studio {
             if setting(ui, "Next wallpaper hotkey · Ctrl+Alt+Right", hotkey) {
                 self.command(Command::SetHotkey(!hotkey));
             }
-            if ui.button("Open configuration folder").clicked()
-                && let Err(error) = config_dir().and_then(|path| {
-                    std::fs::create_dir_all(&path)?;
-                    let explorer = system_executable("explorer.exe")?;
-                    Process::new(explorer).arg(path).spawn()?;
-                    Ok(())
-                })
-            {
-                self.external_error(error.to_string());
+            ui.horizontal(|ui| {
+                if ui.button("Open configuration folder").clicked()
+                    && let Err(error) = config_dir().and_then(|path| {
+                        std::fs::create_dir_all(&path)?;
+                        let explorer = system_executable("explorer.exe")?;
+                        Process::new(explorer).arg(path).spawn()?;
+                        Ok(())
+                    })
+                {
+                    self.external_error(error.to_string());
+                }
+                if ui.button("Open diagnostic logs").clicked()
+                    && let Err(error) = m7wall_shared::logs_dir().and_then(|path| {
+                        std::fs::create_dir_all(&path)?;
+                        let explorer = system_executable("explorer.exe")?;
+                        Process::new(explorer).arg(path).spawn()?;
+                        Ok(())
+                    })
+                {
+                    self.external_error(error.to_string());
+                }
+            });
+        });
+        group(ui, "Updates", |ui| {
+            let auto_update = self.snapshot.config.auto_update;
+            if setting(
+                ui,
+                "Check & install updates automatically on launch",
+                auto_update,
+            ) {
+                self.command(Command::SetAutoUpdate(!auto_update));
+            }
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "Installed version: v{}",
+                    m7wall_shared::updater::CURRENT_VERSION
+                ));
+                let busy = matches!(
+                    self.update_state,
+                    UpdateState::Checking
+                        | UpdateState::Downloading { .. }
+                        | UpdateState::Installing { .. }
+                );
+                if ui
+                    .add_enabled(!busy, egui::Button::new("Check for updates"))
+                    .clicked()
+                {
+                    self.trigger_update_check(true, self.snapshot.config.auto_update);
+                }
+            });
+            match &self.update_state {
+                UpdateState::Idle => {}
+                UpdateState::Checking => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Checking GitHub releases for updates...");
+                    });
+                }
+                UpdateState::Downloading {
+                    version,
+                    downloaded,
+                    total,
+                } => {
+                    let fraction = if *total > 0 {
+                        (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    ui.label(format!(
+                        "Downloading v{version} ({:.1} / {:.1} MiB)...",
+                        *downloaded as f64 / (1024.0 * 1024.0),
+                        (*total).max(1) as f64 / (1024.0 * 1024.0),
+                    ));
+                    ui.add(egui::ProgressBar::new(fraction).show_percentage());
+                }
+                UpdateState::Installing { version } => {
+                    ui.label(format!("Installing verified update v{version}..."));
+                }
+                UpdateState::UpToDate => {
+                    ui.label("You are running the latest M7Wallpaper release.");
+                }
+                UpdateState::PortableAvailable { version } => {
+                    ui.label(format!(
+                        "Update v{version} is available on GitHub (run Setup.exe to upgrade portable builds)."
+                    ));
+                }
+                UpdateState::Failed(message) => {
+                    ui.colored_label(Color32::from_rgb(245, 130, 130), message);
+                }
             }
         });
         group(ui, "Automatic pausing", |ui| {

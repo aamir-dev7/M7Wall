@@ -20,13 +20,16 @@ use eframe::egui::{
     self, Align2, Color32, Context, Image, Rect, Ui, Vec2, ViewportCommand, pos2, vec2,
 };
 use m7wall_shared::{
-    Command, Config, Reply, Snapshot, Wallpaper, config_dir, dpi_awareness, send,
-    validate_thumbnail_path,
+    Command, Config, Reply, Snapshot, Wallpaper, append_log, config_dir, dpi_awareness, send,
+    updater, validate_thumbnail_path,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM},
-    Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute},
+    Graphics::Dwm::{
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmIsCompositionEnabled,
+        DwmSetWindowAttribute,
+    },
     System::Threading::{
         CreateMutexW, GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, ReleaseMutex,
@@ -34,8 +37,8 @@ use windows::Win32::{
     UI::{
         Shell::ShellExecuteW,
         WindowsAndMessaging::{
-            EnumWindows, GetWindowTextW, GetWindowThreadProcessId, SW_RESTORE, SW_SHOWNORMAL,
-            SetForegroundWindow, ShowWindow,
+            EnumWindows, GetWindowTextW, GetWindowThreadProcessId, MB_ICONERROR, MB_OK,
+            MessageBoxW, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
         },
     },
 };
@@ -45,16 +48,147 @@ use style::{MUTED, TEXT, Tone, button, child, icon, rect, text};
 
 fn main() {
     dpi_awareness();
+    install_panic_hook();
     if let Err(error) = launch() {
-        eprintln!("{error}");
+        let message = error.to_string();
+        eprintln!("{message}");
+        append_log("studio.log", "ERROR", &format!("launch failed: {message}"));
         if let Ok(dir) = config_dir() {
             let _ = fs::create_dir_all(&dir);
-            let _ = fs::write(dir.join("studio-error.log"), error.to_string());
+            let _ = fs::write(dir.join("studio-error.log"), &message);
+        }
+        show_fatal_error(&format!(
+            "M7Wallpaper Studio could not start.\n\n{message}\n\nCheck %APPDATA%\\M7Wall\\logs\\studio.log for details."
+        ));
+    }
+}
+
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = format!("panic: {info}");
+        append_log("studio.log", "PANIC", &message);
+        if let Ok(dir) = config_dir() {
+            let _ = fs::create_dir_all(&dir);
+            let _ = fs::write(dir.join("studio-error.log"), &message);
+        }
+        default_hook(info);
+    }));
+}
+
+fn show_fatal_error(message: &str) {
+    let title: Vec<u16> = "M7Wallpaper Studio\0".encode_utf16().collect();
+    let mut body: Vec<u16> = message.encode_utf16().collect();
+    body.push(0);
+    // SAFETY: Both pointers reference null-terminated UTF-16 buffers valid for the call.
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            windows::core::PCWSTR(body.as_ptr()),
+            windows::core::PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+fn dwm_composition_enabled() -> bool {
+    // SAFETY: Standard Win32 DWM query with no caller pointers.
+    unsafe { DwmIsCompositionEnabled() }
+        .map(|enabled| enabled.as_bool())
+        .unwrap_or(false)
+}
+
+fn poll_ready_future<F: std::future::Future>(future: F) -> F::Output {
+    use std::pin::pin;
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+    fn noop(_: *const ()) {}
+    fn clone(data: *const ()) -> RawWaker {
+        RawWaker::new(data, &VTABLE)
+    }
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+
+    // SAFETY: The raw waker uses static no-op vtable functions and null data.
+    let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+    let mut cx = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(value) => return value,
+            Poll::Pending => std::thread::yield_now(),
         }
     }
 }
 
+fn probe_wgpu_backends() -> wgpu::Backends {
+    let mut desc =
+        eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle().instance_descriptor;
+    desc.backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
+    let instance = wgpu::Instance::new(desc);
+    let adapters = poll_ready_future(
+        instance.enumerate_adapters(wgpu::Backends::DX12 | wgpu::Backends::VULKAN),
+    );
+    if !adapters.is_empty() {
+        let has_dx12 = adapters
+            .iter()
+            .any(|adapter| adapter.get_info().backend == wgpu::Backend::Dx12);
+        let has_vulkan = adapters
+            .iter()
+            .any(|adapter| adapter.get_info().backend == wgpu::Backend::Vulkan);
+        if has_dx12 && has_vulkan {
+            wgpu::Backends::DX12 | wgpu::Backends::VULKAN
+        } else if has_dx12 {
+            wgpu::Backends::DX12
+        } else {
+            wgpu::Backends::VULKAN
+        }
+    } else {
+        append_log(
+            "studio.log",
+            "WARN",
+            "No DX12 or Vulkan adapters found; falling back to all wgpu backends",
+        );
+        wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL
+    }
+}
+
+fn select_best_adapter(
+    adapters: &[wgpu::Adapter],
+    surface: Option<&wgpu::Surface<'_>>,
+) -> Result<wgpu::Adapter, String> {
+    let compatible: Vec<&wgpu::Adapter> = adapters
+        .iter()
+        .filter(|adapter| surface.is_none_or(|surf| adapter.is_surface_supported(surf)))
+        .collect();
+    let pool = if compatible.is_empty() {
+        adapters.iter().collect::<Vec<_>>()
+    } else {
+        compatible
+    };
+    let score = |adapter: &&wgpu::Adapter| -> u8 {
+        let info = adapter.get_info();
+        let hardware_bonus = match info.device_type {
+            wgpu::DeviceType::IntegratedGpu => 30,
+            wgpu::DeviceType::DiscreteGpu => 25,
+            wgpu::DeviceType::VirtualGpu => 15,
+            wgpu::DeviceType::Other => 10,
+            wgpu::DeviceType::Cpu => 0,
+        };
+        let backend_bonus = match info.backend {
+            wgpu::Backend::Dx12 => 4,
+            wgpu::Backend::Vulkan => 2,
+            _ => 0,
+        };
+        hardware_bonus + backend_bonus
+    };
+    pool.into_iter()
+        .max_by_key(score)
+        .cloned()
+        .ok_or_else(|| "No compatible graphics adapter found for M7Wallpaper Studio".to_string())
+}
+
 fn launch() -> eframe::Result {
+    let force_opaque = std::env::args().any(|arg| arg == "--opaque");
     // The daemon and Studio use separate singleton mutexes.
     let mutex = match unsafe { CreateMutexW(None, true, w!("Local\\M7WallpaperStudio")) } {
         Ok(handle) => handle,
@@ -68,19 +202,51 @@ fn launch() -> eframe::Result {
         let _ = unsafe { CloseHandle(mutex) };
         return Ok(());
     }
-    let result = run_studio(true).or_else(|error| {
-        eprintln!("Transparent Studio launch failed, retrying opaque: {error}");
-        run_studio(false)
-    });
-    // SAFETY: This process holds the mutex until its window loop exits.
+
+    let dwm_enabled = dwm_composition_enabled();
+    let want_transparent = !force_opaque && dwm_enabled;
+    let backends = probe_wgpu_backends();
+    append_log(
+        "studio.log",
+        "INFO",
+        &format!(
+            "Launching Studio (version={}, transparent={}, dwm_enabled={}, backends={:?})",
+            updater::CURRENT_VERSION,
+            want_transparent,
+            dwm_enabled,
+            backends
+        ),
+    );
+
+    let result = run_studio(want_transparent, backends);
+    // SAFETY: Release the singleton mutex before either exiting or spawning an opaque fallback child
+    // (winit forbids creating a second EventLoop in the same process).
     unsafe {
         let _ = ReleaseMutex(mutex);
         let _ = CloseHandle(mutex);
     }
+
+    if let Err(ref error) = result
+        && want_transparent
+    {
+        append_log(
+            "studio.log",
+            "WARN",
+            &format!("Transparent Studio launch failed, spawning --opaque fallback: {error}"),
+        );
+        if let Ok(exe) = std::env::current_exe()
+            && std::process::Command::new(exe)
+                .arg("--opaque")
+                .spawn()
+                .is_ok()
+        {
+            return Ok(());
+        }
+    }
     result
 }
 
-fn build_native_options(transparent: bool) -> eframe::NativeOptions {
+fn build_native_options(transparent: bool, backends: wgpu::Backends) -> eframe::NativeOptions {
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 680.0])
@@ -95,9 +261,11 @@ fn build_native_options(transparent: bool) -> eframe::NativeOptions {
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) =
         options.wgpu_options.wgpu_setup
     {
-        create_new.instance_descriptor.backends =
-            wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL;
+        create_new.instance_descriptor.backends = backends;
         create_new.power_preference = wgpu::PowerPreference::LowPower;
+        create_new.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+            select_best_adapter(adapters, surface)
+        }));
         let base_descriptor = create_new.device_descriptor.clone();
         create_new.device_descriptor = Arc::new(move |adapter| {
             let mut desc = base_descriptor(adapter);
@@ -120,8 +288,8 @@ fn build_native_options(transparent: bool) -> eframe::NativeOptions {
     options
 }
 
-fn run_studio(transparent: bool) -> eframe::Result {
-    let options = build_native_options(transparent);
+fn run_studio(transparent: bool, backends: wgpu::Backends) -> eframe::Result {
+    let options = build_native_options(transparent, backends);
     eframe::run_native(
         "M7Wallpaper",
         options,
@@ -286,6 +454,47 @@ enum Dialog {
     Remove { id: String, title: String },
 }
 
+enum UpdateState {
+    Idle,
+    Checking,
+    Downloading {
+        version: String,
+        downloaded: u64,
+        total: u64,
+    },
+    Installing {
+        version: String,
+    },
+    UpToDate,
+    PortableAvailable {
+        version: String,
+    },
+    Failed(String),
+}
+
+enum UpdateEvent {
+    Checking,
+    Downloading {
+        version: String,
+        downloaded: u64,
+        total: u64,
+    },
+    ReadyToInstall {
+        version: String,
+        installer_path: PathBuf,
+    },
+    UpToDate {
+        manual: bool,
+    },
+    PortableAvailable {
+        version: String,
+    },
+    Failed {
+        manual: bool,
+        message: String,
+    },
+}
+
 struct Studio {
     page: Page,
     filter: Filter,
@@ -302,6 +511,12 @@ struct Studio {
     live: Option<live_preview::Preview>,
     requests: mpsc::Sender<Command>,
     replies: mpsc::Receiver<(bool, anyhow::Result<Reply>)>,
+    update_cmds: mpsc::Sender<(bool, bool)>,
+    update_events: mpsc::Receiver<UpdateEvent>,
+    update_state: UpdateState,
+    auto_check_sent: bool,
+    started_at: Instant,
+    pending_install: Option<(String, PathBuf, Instant)>,
     volume: u8,
     gain: f32,
     speed: f32,
@@ -315,11 +530,16 @@ impl Studio {
         render: Option<eframe::egui_wgpu::RenderState>,
         transparent: bool,
     ) -> Self {
+        updater::cleanup_old_updates();
         let config = Config::default();
         let (requests, input) = mpsc::channel();
         let (output, replies) = mpsc::channel();
-        let ctx = ctx.clone();
-        thread::spawn(move || connection(input, output, ctx));
+        let conn_ctx = ctx.clone();
+        thread::spawn(move || connection(input, output, conn_ctx));
+        let (update_cmds, update_rx) = mpsc::channel();
+        let (update_tx, update_events) = mpsc::channel();
+        let update_ctx = ctx.clone();
+        thread::spawn(move || update_worker(update_rx, update_tx, update_ctx));
         Self {
             page: Page::Library,
             filter: Filter::All,
@@ -343,8 +563,51 @@ impl Studio {
             live: render.map(live_preview::Preview::new),
             requests,
             replies,
+            update_cmds,
+            update_events,
+            update_state: UpdateState::Idle,
+            auto_check_sent: false,
+            started_at: Instant::now(),
+            pending_install: None,
             transparent,
         }
+    }
+
+    fn trigger_update_check(&mut self, manual: bool, auto_update: bool) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking
+                | UpdateState::Downloading { .. }
+                | UpdateState::Installing { .. }
+        ) {
+            return;
+        }
+        if self.update_cmds.send((manual, auto_update)).is_err() && manual {
+            self.update_state = UpdateState::Failed("Update worker stopped".into());
+        }
+    }
+
+    fn draw_update_overlay(&self, ctx: &Context) {
+        let UpdateState::Installing { version } = &self.update_state else {
+            return;
+        };
+        egui::Window::new("Installing Update")
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(340.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.add_space(10.0);
+                    ui.heading(format!("Installing M7Wallpaper v{version}..."));
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    "Applying verified update in the background. Studio will reopen automatically.",
+                );
+            });
     }
 
     fn command(&mut self, command: Command) {
@@ -439,7 +702,14 @@ impl Studio {
                     }
                     self.connected = true;
                     self.connection_error = None;
+                    let auto_update = reply.snapshot.config.auto_update;
                     self.snapshot = reply.snapshot;
+                    if !self.auto_check_sent {
+                        self.auto_check_sent = true;
+                        if auto_update {
+                            self.trigger_update_check(false, true);
+                        }
+                    }
                     if let Some(error) = reply.error {
                         self.notice = Some((error, true, Instant::now()));
                     } else if let Some(message) = reply.message {
@@ -608,6 +878,87 @@ impl eframe::App for Studio {
             live.clear();
         }
         self.receive(ctx, ctx.input(|i| i.pointer.any_down()));
+        if !self.auto_check_sent && self.started_at.elapsed() >= Duration::from_secs(3) {
+            self.auto_check_sent = true;
+            let auto_update = self.snapshot.config.auto_update;
+            if auto_update {
+                self.trigger_update_check(false, true);
+            }
+        }
+        while let Ok(event) = self.update_events.try_recv() {
+            match event {
+                UpdateEvent::Checking => {
+                    self.update_state = UpdateState::Checking;
+                }
+                UpdateEvent::Downloading {
+                    version,
+                    downloaded,
+                    total,
+                } => {
+                    self.update_state = UpdateState::Downloading {
+                        version,
+                        downloaded,
+                        total,
+                    };
+                }
+                UpdateEvent::ReadyToInstall {
+                    version,
+                    installer_path,
+                } => {
+                    self.update_state = UpdateState::Installing {
+                        version: version.clone(),
+                    };
+                    self.pending_install = Some((version, installer_path, Instant::now()));
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+                UpdateEvent::UpToDate { manual } => {
+                    self.update_state = UpdateState::UpToDate;
+                    if manual {
+                        self.notice =
+                            Some(("M7Wallpaper is up to date.".into(), false, Instant::now()));
+                    }
+                }
+                UpdateEvent::PortableAvailable { version } => {
+                    self.update_state = UpdateState::PortableAvailable { version };
+                }
+                UpdateEvent::Failed { manual, message } => {
+                    if manual {
+                        self.update_state = UpdateState::Failed(message.clone());
+                        self.notice = Some((
+                            format!("Update check failed: {message}"),
+                            true,
+                            Instant::now(),
+                        ));
+                    } else {
+                        // Keep automatic offline/network failures silent in the UI; they are logged.
+                        self.update_state = UpdateState::Idle;
+                    }
+                }
+            }
+        }
+        if let Some((version, installer_path, queued_at)) = self.pending_install.clone() {
+            if queued_at.elapsed() >= Duration::from_millis(180) {
+                self.pending_install = None;
+                append_log(
+                    "studio.log",
+                    "INFO",
+                    &format!("Handing off to silent installer for v{version}"),
+                );
+                match updater::launch_silent_installer(&installer_path) {
+                    Ok(()) => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(error) => {
+                        let message = format!("Could not start update installer: {error}");
+                        append_log("studio.log", "ERROR", &message);
+                        self.update_state = UpdateState::Failed(message.clone());
+                        self.notice = Some((message, true, Instant::now()));
+                    }
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
         let drops = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -709,6 +1060,7 @@ impl eframe::App for Studio {
         let right = inspector.shrink2(vec2(14.0, 15.0));
         self.inspector(&mut child(ui, right, "inspector"), right);
         self.draw_dialog(ui.ctx());
+        self.draw_update_overlay(ui.ctx());
         self.notifications(ui, content);
     }
 }
@@ -791,4 +1143,122 @@ fn last_daemon_log() -> Option<String> {
         .rev()
         .find(|line| !line.trim().is_empty())
         .map(|line| line.trim().to_owned())
+}
+
+fn update_worker(
+    commands: mpsc::Receiver<(bool, bool)>,
+    events: mpsc::Sender<UpdateEvent>,
+    ctx: Context,
+) {
+    while let Ok((mut manual, mut auto_update)) = commands.recv() {
+        while let Ok((next_manual, next_auto)) = commands.try_recv() {
+            manual |= next_manual;
+            auto_update |= next_auto;
+        }
+        if !manual && !auto_update {
+            continue;
+        }
+        let _ = events.send(UpdateEvent::Checking);
+        ctx.request_repaint();
+
+        match updater::check_latest() {
+            Ok(None) => {
+                let _ = events.send(UpdateEvent::UpToDate { manual });
+            }
+            Ok(Some(info)) => {
+                append_log(
+                    "studio.log",
+                    "INFO",
+                    &format!("Found GitHub release update v{}", info.version),
+                );
+                if !updater::is_installed_copy() {
+                    let _ = events.send(UpdateEvent::PortableAvailable {
+                        version: info.version,
+                    });
+                    ctx.request_repaint();
+                    continue;
+                }
+                if !manual && updater::recently_failed(&info.version) {
+                    append_log(
+                        "studio.log",
+                        "WARN",
+                        &format!(
+                            "Skipping auto-update to v{} due to recent failed attempt",
+                            info.version
+                        ),
+                    );
+                    let _ = events.send(UpdateEvent::UpToDate { manual: false });
+                    ctx.request_repaint();
+                    continue;
+                }
+
+                updater::record_attempt(&info.version);
+                let _ = events.send(UpdateEvent::Downloading {
+                    version: info.version.clone(),
+                    downloaded: 0,
+                    total: info.installer_size,
+                });
+                ctx.request_repaint();
+
+                let mut last_report = Instant::now();
+                let mut last_bytes = 0u64;
+                let download_result = updater::download_and_verify(&info, |downloaded, total| {
+                    if downloaded.saturating_sub(last_bytes) >= 128 * 1024
+                        || last_report.elapsed() >= Duration::from_millis(120)
+                        || (total > 0 && downloaded >= total)
+                    {
+                        last_bytes = downloaded;
+                        last_report = Instant::now();
+                        let _ = events.send(UpdateEvent::Downloading {
+                            version: info.version.clone(),
+                            downloaded,
+                            total,
+                        });
+                        ctx.request_repaint();
+                    }
+                });
+
+                match download_result {
+                    Ok(installer_path) => {
+                        append_log(
+                            "studio.log",
+                            "INFO",
+                            &format!(
+                                "Downloaded and verified installer for v{} at {}",
+                                info.version,
+                                installer_path.display()
+                            ),
+                        );
+                        let _ = events.send(UpdateEvent::ReadyToInstall {
+                            version: info.version,
+                            installer_path,
+                        });
+                    }
+                    Err(error) => {
+                        append_log(
+                            "studio.log",
+                            "ERROR",
+                            &format!("Update download/verification failed: {error:#}"),
+                        );
+                        let _ = events.send(UpdateEvent::Failed {
+                            manual,
+                            message: error.to_string(),
+                        });
+                    }
+                }
+            }
+            Err(error) => {
+                append_log(
+                    "studio.log",
+                    "WARN",
+                    &format!("Update check failed: {error:#}"),
+                );
+                let _ = events.send(UpdateEvent::Failed {
+                    manual,
+                    message: error.to_string(),
+                });
+            }
+        }
+        ctx.request_repaint();
+    }
 }

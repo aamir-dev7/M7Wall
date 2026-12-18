@@ -1,11 +1,11 @@
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Component, Path, PathBuf},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
@@ -18,6 +18,7 @@ mod desktop;
 pub use desktop::{Display, displays, dpi_awareness, set_startup, startup_enabled};
 pub mod playback_cache;
 pub mod shaders;
+pub mod updater;
 
 pub const PIPE_NAME: &str = "m7wall_ipc";
 pub const ALL_DISPLAYS: &str = "";
@@ -177,6 +178,13 @@ pub struct Config {
     /// Whether bundled example shaders have been seeded on initial setup.
     #[serde(default)]
     pub seeded_examples: bool,
+    /// Automatically check, download, and install verified GitHub updates on Studio launch.
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Config {
@@ -198,6 +206,7 @@ impl Default for Config {
             pause_fullscreen: true,
             pause_battery: false,
             seeded_examples: false,
+            auto_update: true,
         }
     }
 }
@@ -410,6 +419,39 @@ pub fn config_path() -> Result<PathBuf> {
     Ok(config_dir()?.join("config.json"))
 }
 
+pub fn logs_dir() -> Result<PathBuf> {
+    Ok(config_dir()?.join("logs"))
+}
+
+/// Append a bounded diagnostic log line (`<= 1 MiB` before `.old` rotation).
+pub fn append_log(file_name: &str, level: &str, message: &str) {
+    if file_name.is_empty() || file_name.contains(['\\', '/', ':', '\0']) {
+        return;
+    }
+    let Ok(dir) = logs_dir() else {
+        return;
+    };
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = dir.join(file_name);
+    if fs::metadata(&path).is_ok_and(|meta| meta.len() > 1_000_000) {
+        let _ = fs::rename(&path, dir.join(format!("{file_name}.old")));
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let clean: String = message
+        .chars()
+        .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
+        .take(2000)
+        .collect();
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(file, "[{secs}] [{level}] {clean}");
+    }
+}
+
 /// Strip Windows verbatim (`\\?\`) and verbatim UNC prefixes for clean paths.
 pub fn regular_path(path: &Path) -> PathBuf {
     let units: Vec<_> = path.as_os_str().encode_wide().collect();
@@ -611,6 +653,7 @@ pub enum Command {
     SetHotkey(bool),
     SetFullscreenPause(bool),
     SetBatteryPause(bool),
+    SetAutoUpdate(bool),
     ClearAssignment(String),
     Exit,
 }

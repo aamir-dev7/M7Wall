@@ -3,7 +3,7 @@ members = ["crates/shared", "crates/daemon", "crates/studio"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Minato Dev7"]
@@ -24,7 +24,7 @@ winres = "0.1"
 [profile.release]
 lto = "fat"
 codegen-units = 1
-opt-level = "z"
+opt-level = 2
 strip = true
 
 [profile.dev]

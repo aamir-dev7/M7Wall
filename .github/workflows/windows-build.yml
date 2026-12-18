@@ -81,11 +81,12 @@ jobs:
             Verify checksum: `Get-FileHash M7Wallpaper-Setup.exe` should match `SHA256SUMS.txt`.
 
             ### What's New in ${{ github.ref_name }}
+            - **Zero-Click Auto-Updater**: Studio automatically checks GitHub Releases over native WinHTTP TLS, verifies `M7Wallpaper-Setup.exe` with Windows CNG SHA-256 (`SHA256SUMS.txt`), silently updates in the background, and relaunches Studio automatically (toggleable in Settings -> Updates)
+            - **Studio Launch & GPU Fallback Fixes**: Fixed silent launch failures and double-EventLoop crashes on PCs with DWM transparency disabled or tricky GPU drivers by pre-probing DX12/Vulkan/WARP adapters, isolating `--opaque` fallback, and showing a clear native error dialog if startup fails
+            - **Beginner-Friendly Diagnostic Logs**: Added rotating `<= 1 MiB` logs in `%APPDATA%\M7Wall\logs\` (`studio.log`, `daemon.log`) with an **Open diagnostic logs** button in Settings
+            - **Security & Lower AV False-Positive Profile**: Uses pure WinHTTP + CNG SHA-256 (zero external downloader subprocesses) and `opt-level = 2` release optimization to avoid dense packed-binary heuristics
             - **Universal Windows 10/11 & Modified OS support**: reliable desktop parenting across Windows 10 (1809+), Windows 11 24H2–26H2, and modified builds (e.g. AtlasOS/ReviOS with animations disabled)
-            - **All-GPU & Codec resilience**: DX12, Vulkan, OpenGL, and WARP fallbacks, hardware-accelerated proxy encoding (`MF_TRANSCODE_TOPOLOGYMODE_HARDWARE_ALLOWED`), silent-video & optional `ffmpeg` fallback
-            - **Full-screen sizing & multi-DPI fixes**: fixed partial/half-screen rendering on integrated GPUs and mixed-DPI setups
-            - **Studio UI & reliability**: fixed 1120×680 window, overlap-free hover/menus, non-transparent fallback, and 3 pre-loaded example shaders (`anime_multiverse`, `nebula_drift`, `synthwave_grid`)
-            - **Audio & Sleep/Wake**: native WASAPI mix-format fallback and automatic GPU surface loss recovery
+            - **Full-screen sizing, codecs & multi-DPI**: hardware-accelerated proxy encoding, WASAPI fallback, GPU sleep/wake recovery, and 3 pre-loaded shaders (`anime_multiverse`, `nebula_drift`, `synthwave_grid`)
 
             Requires Windows 10 (1809+) or Windows 11 x64. Unsigned releases may trigger generic heuristic notices in some AV scanners while building reputation.
         run: |

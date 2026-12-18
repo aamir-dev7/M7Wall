@@ -26,8 +26,8 @@ use std::{
 use anyhow::{Context, Result, bail};
 use m7wall_shared::{
     ALL_DISPLAYS, Command, Config, Display, Fps, Kind, RESUME_MESSAGE, Reply, Scaling, Snapshot,
-    Wallpaper, config_dir, config_path, displays, dpi_awareness, listen, read_message, send,
-    set_startup,
+    Wallpaper, append_log, config_dir, config_path, displays, dpi_awareness, listen, read_message,
+    send, set_startup,
     shaders::{MAX_SHADER_BYTES, read_hlsl},
     startup_enabled, validate_local_file, validate_safe_id, validate_thumbnail_path, write_message,
 };
@@ -56,6 +56,9 @@ use windows::core::w;
 const HOTKEY: i32 = 1;
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        append_log("daemon.log", "PANIC", &info.to_string());
+    }));
     dpi_awareness();
     if let Err(error) = run() {
         eprintln!("{error:#}");
@@ -329,6 +332,7 @@ fn run() -> Result<()> {
 }
 
 fn log_error(error: &str) {
+    append_log("daemon.log", "ERROR", error);
     if let Ok(dir) = config_dir() {
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("m7wall.log");
@@ -978,6 +982,10 @@ impl Daemon {
                 config.pause_battery = value;
                 None
             }
+            Command::SetAutoUpdate(value) => {
+                config.auto_update = value;
+                None
+            }
             Command::SetStartup(value) => {
                 set_startup(value.then(std::env::current_exe).transpose()?.as_deref())?;
                 self.startup = value;
@@ -1325,6 +1333,25 @@ struct Engine {
 impl Engine {
     fn new(config: &Config, displays: &[Display], host: HWND) -> Result<Self> {
         let slot = shell::ensure_desktop_slot()?;
+        let slot_desc = match slot {
+            shell::DesktopSlot::WorkerW(_) => "WorkerW",
+            shell::DesktopSlot::Raised {
+                expect_worker: true,
+                ..
+            } => "Raised(WorkerW)",
+            shell::DesktopSlot::Raised {
+                expect_worker: false,
+                ..
+            } => "Raised(Fallback)",
+        };
+        append_log(
+            "daemon.log",
+            "INFO",
+            &format!(
+                "Attaching engine using desktop slot {slot_desc} across {} display(s)",
+                displays.len()
+            ),
+        );
         let lite = video::dedicated_vram_mb().is_some_and(|mb| mb < 2048);
         let mut layers = Vec::new();
         let mut proxy_jobs = Vec::new();
