@@ -81,7 +81,8 @@ jobs:
             Verify checksum: `Get-FileHash M7Wallpaper-Setup.exe` should match `SHA256SUMS.txt`.
 
             ### What's New in ${{ github.ref_name }}
-            - **Zero-Click Auto-Updater**: Studio automatically checks GitHub Releases over native WinHTTP TLS, verifies `M7Wallpaper-Setup.exe` with Windows CNG SHA-256 (`SHA256SUMS.txt`), silently updates in the background, and relaunches Studio automatically (toggleable in Settings -> Updates)
+            - **Privacy-Safe Bug Report & Setup Logging**: Added one-click **Copy bug report** in Settings (automatically redacting usernames/paths and omitting private library files) plus Inno Setup `SetupLogging=yes` diagnostics
+            - **Zero-Click Auto-Updater**: Studio checks GitHub Releases over native WinHTTP TLS, verifies `M7Wallpaper-Setup.exe` with Windows CNG SHA-256 (`SHA256SUMS.txt`), silently updates, and relaunches Studio automatically
             - **Studio Launch & GPU Fallback Fixes**: Fixed silent launch failures and double-EventLoop crashes on PCs with DWM transparency disabled or tricky GPU drivers by pre-probing DX12/Vulkan/WARP adapters, isolating `--opaque` fallback, and showing a clear native error dialog if startup fails
             - **Beginner-Friendly Diagnostic Logs**: Added rotating `<= 1 MiB` logs in `%APPDATA%\M7Wall\logs\` (`studio.log`, `daemon.log`) with an **Open diagnostic logs** button in Settings
             - **Security & Lower AV False-Positive Profile**: Uses pure WinHTTP + CNG SHA-256 (zero external downloader subprocesses) and `opt-level = 2` release optimization to avoid dense packed-binary heuristics

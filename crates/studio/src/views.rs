@@ -689,6 +689,19 @@ impl Studio {
                 {
                     self.external_error(error.to_string());
                 }
+                if ui.button("Copy bug report").clicked() {
+                    let snap = self.connected.then_some(&self.snapshot);
+                    let report = m7wall_shared::build_support_report(
+                        m7wall_shared::updater::CURRENT_VERSION,
+                        snap,
+                    );
+                    ui.ctx().copy_text(report);
+                    self.notice = Some((
+                        "Bug report copied (paths redacted). Paste in Discord or GitHub.".into(),
+                        false,
+                        std::time::Instant::now(),
+                    ));
+                }
             });
         });
         group(ui, "Updates", |ui| {

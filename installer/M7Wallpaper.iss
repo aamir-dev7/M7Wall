@@ -1,5 +1,5 @@
 #define AppName "M7Wallpaper"
-#define AppVersion "0.1.3"
+#define AppVersion "0.1.4"
 #define AppPublisher "Minato Dev7"
 
 [Setup]
@@ -27,6 +27,7 @@ SolidCompression=yes
 CloseApplications=yes
 CloseApplicationsFilter=*.exe
 RestartApplications=no
+SetupLogging=yes
 Uninstallable=yes
 VersionInfoDescription=M7Wallpaper Setup
 VersionInfoProductName=M7Wallpaper

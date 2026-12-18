@@ -452,6 +452,269 @@ pub fn append_log(file_name: &str, level: &str, message: &str) {
     }
 }
 
+/// Redact Windows account names and `%USERPROFILE%` paths before sharing logs.
+pub fn redact_user_paths(text: &str) -> String {
+    let mut out = text.to_owned();
+    if let Ok(profile) = std::env::var("USERPROFILE")
+        && !profile.is_empty()
+    {
+        out = replace_ascii_case_insensitive(&out, &profile, "%USERPROFILE%");
+    }
+    if let Ok(username) = std::env::var("USERNAME")
+        && username.len() >= 2
+    {
+        out = replace_ascii_case_insensitive(&out, &username, "<user>");
+    }
+    out
+}
+
+fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() || !needle.is_ascii() {
+        return haystack.replace(needle, replacement);
+    }
+    let hay_bytes = haystack.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    if hay_bytes.len() < needle_bytes.len() {
+        return haystack.to_owned();
+    }
+    let mut result = String::with_capacity(haystack.len());
+    let mut i = 0;
+    while i <= hay_bytes.len() - needle_bytes.len() {
+        if haystack.is_char_boundary(i)
+            && haystack.is_char_boundary(i + needle_bytes.len())
+            && hay_bytes[i..i + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes)
+        {
+            result.push_str(replacement);
+            i += needle_bytes.len();
+        } else {
+            let ch = haystack[i..].chars().next().unwrap();
+            result.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    result.push_str(&haystack[i..]);
+    result
+}
+
+fn read_windows_reg_string(subkey: &[u16], value_name: &[u16]) -> Option<String> {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    use windows::core::PCWSTR;
+
+    let mut size = 0u32;
+    // SAFETY: Querying registry buffer size with null output pointer.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+    };
+    if status.is_err() || size < 2 {
+        return None;
+    }
+    let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+    // SAFETY: Buffer is sized to `size` bytes returned by RegGetValueW.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let val = String::from_utf16_lossy(&buf[..len]).trim().to_owned();
+    (!val.is_empty()).then_some(val)
+}
+
+fn read_windows_reg_dword(subkey: &[u16], value_name: &[u16]) -> Option<u32> {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::PCWSTR;
+
+    let mut value = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `value` is a valid 4-byte stack buffer matching RRF_RT_REG_DWORD.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    status.is_ok().then_some(value)
+}
+
+fn windows_version_summary() -> String {
+    let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\0"
+        .encode_utf16()
+        .collect();
+    let product_name =
+        read_windows_reg_string(&subkey, &"ProductName\0".encode_utf16().collect::<Vec<_>>())
+            .unwrap_or_else(|| "Windows".to_owned());
+    let display_ver = read_windows_reg_string(
+        &subkey,
+        &"DisplayVersion\0".encode_utf16().collect::<Vec<_>>(),
+    );
+    let build = read_windows_reg_string(
+        &subkey,
+        &"CurrentBuildNumber\0".encode_utf16().collect::<Vec<_>>(),
+    )
+    .or_else(|| {
+        read_windows_reg_string(
+            &subkey,
+            &"CurrentBuild\0".encode_utf16().collect::<Vec<_>>(),
+        )
+    });
+    let ubr = read_windows_reg_dword(&subkey, &"UBR\0".encode_utf16().collect::<Vec<_>>());
+    let build_str = match (build, ubr) {
+        (Some(b), Some(u)) => format!("build {b}.{u}"),
+        (Some(b), None) => format!("build {b}"),
+        _ => "unknown build".to_owned(),
+    };
+    match display_ver {
+        Some(ver) => format!(
+            "{product_name} {ver} ({build_str}, {})",
+            std::env::consts::ARCH
+        ),
+        None => format!("{product_name} ({build_str}, {})", std::env::consts::ARCH),
+    }
+}
+
+fn tail_log_lines(path: &Path, limit: usize) -> Vec<String> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(redact_user_paths)
+        .collect();
+    if lines.len() > limit {
+        lines.drain(0..lines.len() - limit);
+    }
+    lines
+}
+
+fn latest_setup_log() -> Option<(String, Vec<String>)> {
+    let temp_dir = std::env::temp_dir();
+    let entries = fs::read_dir(&temp_dir).ok()?;
+    let newest = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("Setup Log ") && name.ends_with(".txt")
+        })
+        .filter_map(|entry| {
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((modified, entry.path()))
+        })
+        .max_by_key(|(modified, _)| *modified)?;
+    let name = newest.1.file_name()?.to_string_lossy().into_owned();
+    let lines = tail_log_lines(&newest.1, 15);
+    (!lines.is_empty()).then_some((name, lines))
+}
+
+/// Build a privacy-safe diagnostic report (redacting usernames/paths and omitting library files)
+/// ready to paste into Discord or GitHub Issues.
+pub fn build_support_report(version: &str, snapshot: Option<&Snapshot>) -> String {
+    let mut out = String::new();
+    out.push_str("M7Wallpaper Diagnostic Report\n");
+    out.push_str("===========================\n");
+    out.push_str(&format!(
+        "App Version : v{version} (installed: {})\n",
+        updater::is_installed_copy()
+    ));
+    out.push_str(&format!("OS          : {}\n", windows_version_summary()));
+
+    if let Some(snap) = snapshot {
+        let err = snap
+            .telemetry
+            .error
+            .as_deref()
+            .map(redact_user_paths)
+            .unwrap_or_else(|| "none".to_owned());
+        out.push_str(&format!(
+            "Daemon      : {} (error: {err})\n",
+            snap.telemetry.status
+        ));
+        out.push_str(&format!(
+            "Settings    : fps={:?}, scaling={:?}, paused={}, audio_reactive={}, auto_update={}, startup={}, library_items={}\n",
+            snap.config.fps,
+            snap.config.scaling,
+            snap.config.paused,
+            snap.config.audio_reactive,
+            snap.config.auto_update,
+            snap.startup,
+            snap.config.library.len()
+        ));
+        if snap.displays.is_empty() {
+            out.push_str("Displays    : none reported\n");
+        } else {
+            let summary: Vec<String> = snap
+                .displays
+                .iter()
+                .map(|d| {
+                    format!(
+                        "{}x{} @ {} DPI{}",
+                        d.width,
+                        d.height,
+                        d.dpi,
+                        if d.primary { " (primary)" } else { "" }
+                    )
+                })
+                .collect();
+            out.push_str(&format!("Displays    : {}\n", summary.join(", ")));
+        }
+    } else {
+        out.push_str("Daemon      : not connected\n");
+    }
+
+    if let Ok(dir) = logs_dir() {
+        for file_name in ["studio.log", "daemon.log"] {
+            let lines = tail_log_lines(&dir.join(file_name), 25);
+            out.push_str(&format!(
+                "\n--- {file_name} (last {} lines) ---\n",
+                lines.len()
+            ));
+            if lines.is_empty() {
+                out.push_str("(empty)\n");
+            } else {
+                for line in lines {
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+
+    if let Some((name, lines)) = latest_setup_log() {
+        out.push_str(&format!("\n--- {name} (last {} lines) ---\n", lines.len()));
+        for line in lines {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+
+    redact_user_paths(&out)
+}
+
 /// Strip Windows verbatim (`\\?\`) and verbatim UNC prefixes for clean paths.
 pub fn regular_path(path: &Path) -> PathBuf {
     let units: Vec<_> = path.as_os_str().encode_wide().collect();
@@ -856,5 +1119,31 @@ mod tests {
         assert_eq!(words.len(), 5);
         assert_eq!(words[0], 0x0723_0203);
         assert_eq!(words[1], 0x0001_0000);
+    }
+
+    #[test]
+    fn support_report_redacts_username_and_userprofile() {
+        let mut snap = Snapshot::default();
+        snap.config.library.push(Wallpaper {
+            id: "secret-id".into(),
+            title: "MyPrivateVideoTitle".into(),
+            kind: Kind::Mp4,
+            path: Some(PathBuf::from("C:\\SecretFolder\\PrivateMovie.mp4")),
+            favorite: false,
+            width: 1920,
+            height: 1080,
+            fps: Some(60.0),
+            thumbnail: None,
+        });
+        snap.telemetry.status = "Wallpaper playing".into();
+        let report = build_support_report("0.1.3", Some(&snap));
+        assert!(report.contains("App Version : v0.1.3"));
+        assert!(!report.contains("MyPrivateVideoTitle"));
+        assert!(!report.contains("PrivateMovie.mp4"));
+        if let Ok(user) = std::env::var("USERNAME")
+            && user.len() >= 2
+        {
+            assert!(!report.to_lowercase().contains(&user.to_lowercase()));
+        }
     }
 }
