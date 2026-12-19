@@ -214,18 +214,19 @@ fn run() -> Result<()> {
                         let st = ipc_state.clone();
                         let au = ipc_audio.clone();
                         let cnt = ipc_count.clone();
-                        let _ = thread::Builder::new()
-                            .name("m7wall-ipc-req".into())
-                            .spawn(move || {
-                                struct Guard(Arc<AtomicUsize>);
-                                impl Drop for Guard {
-                                    fn drop(&mut self) {
-                                        self.0.fetch_sub(1, Ordering::AcqRel);
+                        let _ =
+                            thread::Builder::new()
+                                .name("m7wall-ipc-req".into())
+                                .spawn(move || {
+                                    struct Guard(Arc<AtomicUsize>);
+                                    impl Drop for Guard {
+                                        fn drop(&mut self) {
+                                            self.0.fetch_sub(1, Ordering::AcqRel);
+                                        }
                                     }
-                                }
-                                let _guard = Guard(cnt);
-                                let _ = handle_client(stream, &st, &au);
-                            });
+                                    let _guard = Guard(cnt);
+                                    let _ = handle_client(stream, &st, &au);
+                                });
                     }
                     Err(err) if err.kind() == ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(45));
@@ -276,8 +277,10 @@ fn run() -> Result<()> {
                     guard.telemetry.cpu = cpu_sample;
                 }
                 guard.telemetry.audio = audio.read();
-                if matches!(server, DisplayServer::WaylandLayerShell | DisplayServer::X11)
-                    && gpu.is_some()
+                if matches!(
+                    server,
+                    DisplayServer::WaylandLayerShell | DisplayServer::X11
+                ) && gpu.is_some()
                 {
                     guard.telemetry.status = if guard.config.paused {
                         "Paused".to_owned()
@@ -335,7 +338,10 @@ fn run() -> Result<()> {
             let mut last_shader_err: Option<String> = None;
 
             for renderer in &mut renderers {
-                if let Some(disp) = current_displays.iter().find(|d| d.id == renderer.display_id) {
+                if let Some(disp) = current_displays
+                    .iter()
+                    .find(|d| d.id == renderer.display_id)
+                {
                     renderer.resize(gpu_ctx, disp.width, disp.height);
                 }
                 let assigned_id = cfg.assigned(&renderer.display_id);
@@ -497,7 +503,9 @@ fn handle_client(
     let cmd: Command = read_ipc_json(&mut stream)?;
 
     let reply = {
-        let mut guard = state.lock().map_err(|_| anyhow::anyhow!("State poisoned"))?;
+        let mut guard = state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("State poisoned"))?;
         guard.message = None;
         guard.error = None;
         if let Err(err) = apply_command(&mut guard, cmd, audio) {
@@ -616,7 +624,10 @@ fn apply_command(state: &mut DaemonState, cmd: Command, audio: &AudioLevels) -> 
                 }
                 remove_proxy_cache(&id);
                 state.config.library.remove(i);
-                state.config.assignments.retain(|_, assigned| assigned != &id);
+                state
+                    .config
+                    .assignments
+                    .retain(|_, assigned| assigned != &id);
                 if state.config.current == id {
                     state.config.current = "anime_multiverse".to_owned();
                 }

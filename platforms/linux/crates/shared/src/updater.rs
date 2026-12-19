@@ -200,9 +200,10 @@ fn get_following_trusted_redirects(url: &str) -> Result<ureq::Response> {
         if !is_trusted_github_url(&current) {
             bail!("Blocked untrusted update URL");
         }
-        let mut req = http
-            .get(&current)
-            .set("User-Agent", &format!("M7Wallpaper-Linux/{CURRENT_VERSION}"));
+        let mut req = http.get(&current).set(
+            "User-Agent",
+            &format!("M7Wallpaper-Linux/{CURRENT_VERSION}"),
+        );
         if current.starts_with("https://api.github.com/") {
             req = req.set("Accept", "application/vnd.github+json");
         }
@@ -245,9 +246,7 @@ fn parse_checksum(sums_text: &str, file_name: &str) -> Option<String> {
             continue;
         };
         let clean = name.trim_start_matches('*').trim_start_matches("./");
-        if clean == file_name
-            && digest.len() == 64
-            && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        if clean == file_name && digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Some(digest.to_ascii_lowercase());
         }
@@ -289,10 +288,7 @@ pub fn check_latest() -> Result<Option<UpdateInfo>> {
         .iter()
         .find(|a| a.name == CHECKSUM_NAME)
         .context("Linux release is missing SHA256SUMS.txt")?;
-    let appimage_asset = rel
-        .assets
-        .iter()
-        .find(|a| a.name.ends_with(".AppImage"));
+    let appimage_asset = rel.assets.iter().find(|a| a.name.ends_with(".AppImage"));
     let deb_asset = rel.assets.iter().find(|a| a.name.ends_with(".deb"));
     let asset = if prefer_appimage {
         appimage_asset.or(deb_asset)

@@ -696,8 +696,8 @@ pub fn listen_ipc() -> Result<UnixListener> {
     if path.exists() {
         let _ = fs::remove_file(&path);
     }
-    let listener = UnixListener::bind(&path)
-        .with_context(|| format!("Bind IPC socket {}", path.display()))?;
+    let listener =
+        UnixListener::bind(&path).with_context(|| format!("Bind IPC socket {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

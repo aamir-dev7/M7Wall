@@ -443,7 +443,10 @@ fn preview_file_url(path: &Path) -> Result<BSTR> {
     let clean = m7wall_shared::regular_path(path);
     let wide: Vec<u16> = clean.as_os_str().encode_wide().collect();
     if wide.len() >= 259 {
-        anyhow::bail!("Video path is too long for preview ({} characters)", wide.len());
+        anyhow::bail!(
+            "Video path is too long for preview ({} characters)",
+            wide.len()
+        );
     }
     let mut terminated = Vec::with_capacity(wide.len() + 1);
     terminated.extend_from_slice(&wide);

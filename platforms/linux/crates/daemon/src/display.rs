@@ -145,10 +145,7 @@ fn wayland_compositor_fullscreen() -> bool {
         return false;
     }
     if std::env::var_os("SWAYSOCK").is_some() {
-        let Ok(out) = Command::new("swaymsg")
-            .args(["-t", "get_tree"])
-            .output()
-        else {
+        let Ok(out) = Command::new("swaymsg").args(["-t", "get_tree"]).output() else {
             return false;
         };
         if out.status.success() {
@@ -491,12 +488,8 @@ impl X11Backend {
         let atom_fullscreen = intern(&conn, b"_NET_WM_STATE_FULLSCREEN")?;
         let atom_active = intern(&conn, b"_NET_ACTIVE_WINDOW")?;
 
-        let infos = enumerate_x11_displays(
-            &conn,
-            root,
-            screen.width_in_pixels,
-            screen.height_in_pixels,
-        );
+        let infos =
+            enumerate_x11_displays(&conn, root, screen.width_in_pixels, screen.height_in_pixels);
         if infos.is_empty() {
             bail!("No X11 outputs detected");
         }
@@ -616,14 +609,10 @@ impl X11Backend {
         if active == 0 || self.windows.iter().any(|w| w.window == active) {
             return false;
         }
-        let Ok(state_cookie) = self.conn.get_property(
-            false,
-            active,
-            self.atom_wm_state,
-            AtomEnum::ATOM,
-            0,
-            16,
-        ) else {
+        let Ok(state_cookie) =
+            self.conn
+                .get_property(false, active, self.atom_wm_state, AtomEnum::ATOM, 0, 16)
+        else {
             return false;
         };
         let Ok(state_reply) = state_cookie.reply() else {

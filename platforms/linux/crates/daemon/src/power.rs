@@ -66,8 +66,7 @@ pub fn process_cpu_percent() -> Option<f64> {
         if elapsed <= 0.1 {
             return None;
         }
-        let cpus = std::thread::available_parallelism()
-            .map_or(1, |n| n.get()) as f64;
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
         // Standard Linux USER_HZ is 100 ticks/sec.
         let cpu_secs = total_ticks.saturating_sub(prev_ticks) as f64 / 100.0;
         Some(((cpu_secs / elapsed) / cpus * 100.0).clamp(0.0, 100.0))

@@ -27,8 +27,7 @@ use crate::{Fps, Scaling, Snapshot, config_dir, redact_user_paths, updater::Vers
 
 const TELEMETRY_HOST: &str = "firestore.googleapis.com";
 const DEFAULT_FIREBASE_PROJECT_ID: &str = "gen-lang-client-0098076593";
-const DEFAULT_FIREBASE_DATABASE_ID: &str =
-    "ai-studio-m7wall-c805aa1d-496c-4277-bc4b-68d054047366";
+const DEFAULT_FIREBASE_DATABASE_ID: &str = "ai-studio-m7wall-c805aa1d-496c-4277-bc4b-68d054047366";
 
 const MAX_MESSAGE_CHARS: usize = 400;
 const MAX_BANNER_CHARS: usize = 140;
@@ -324,9 +323,8 @@ fn redact_paths_with_spaces(input: &str) -> String {
 }
 
 fn looks_like_windows_drive_path(lower: &str) -> bool {
-    let trimmed = lower.trim_matches(|c: char| {
-        matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';')
-    });
+    let trimmed =
+        lower.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';'));
     let bytes = trimmed.as_bytes();
     bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
@@ -338,9 +336,8 @@ fn looks_like_private_filename(lower: &str) -> bool {
     const EXTENSIONS: [&str; 10] = [
         ".mp4", ".webm", ".mkv", ".avi", ".mov", ".wgsl", ".hlsl", ".spv", ".png", ".jpg",
     ];
-    let trimmed = lower.trim_matches(|c: char| {
-        matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | ':')
-    });
+    let trimmed = lower
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | ':'));
     EXTENSIONS.iter().any(|ext| trimmed.ends_with(ext))
 }
 

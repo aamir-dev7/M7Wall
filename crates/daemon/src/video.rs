@@ -847,9 +847,7 @@ pub fn thumbnail(path: &Path, output: &Path) -> Result<(u32, u32, Option<f32>)> 
     let (w, h) = match media_engine_result {
         Ok(dims) => dims,
         Err(engine_err) => thumbnail_software_reader(path, output).map_err(|fallback_err| {
-            anyhow::anyhow!(
-                "{engine_err:#} (software fallback also failed: {fallback_err:#})"
-            )
+            anyhow::anyhow!("{engine_err:#} (software fallback also failed: {fallback_err:#})")
         })?,
     };
     // SAFETY: The URL buffer stays live; this reader only queries metadata.

@@ -300,7 +300,10 @@ impl StudioApp {
 
     fn pick_files(&mut self) {
         let files = rfd::FileDialog::new()
-            .add_filter("Media & Shaders", &["mp4", "webm", "mkv", "wgsl", "glsl", "frag"])
+            .add_filter(
+                "Media & Shaders",
+                &["mp4", "webm", "mkv", "wgsl", "glsl", "frag"],
+            )
             .pick_files();
         if let Some(paths) = files {
             let clean: Vec<PathBuf> = paths
@@ -373,12 +376,11 @@ impl eframe::App for StudioApp {
                     } else {
                         Color32::from_rgb(209, 213, 219)
                     };
-                    let btn = egui::Button::new(
-                        RichText::new(tab.label()).color(text_col).size(14.0),
-                    )
-                    .fill(fill)
-                    .min_size(Vec2::new(ui.available_width(), 34.0))
-                    .corner_radius(CornerRadius::same(8));
+                    let btn =
+                        egui::Button::new(RichText::new(tab.label()).color(text_col).size(14.0))
+                            .fill(fill)
+                            .min_size(Vec2::new(ui.available_width(), 34.0))
+                            .corner_radius(CornerRadius::same(8));
                     if ui.add(btn).clicked() {
                         self.tab = tab;
                     }
@@ -437,11 +439,7 @@ impl eframe::App for StudioApp {
                         );
                     } else {
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Daemon offline")
-                                    .size(11.0)
-                                    .color(WARN_AMBER),
-                            );
+                            ui.label(RichText::new("Daemon offline").size(11.0).color(WARN_AMBER));
                             if ui.small_button("Start").clicked() {
                                 spawn_daemon();
                             }
@@ -552,7 +550,12 @@ impl StudioApp {
     fn ui_library(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, shaders_only: bool) {
         let heading = if shaders_only { "Shaders" } else { "Library" };
         ui.horizontal(|ui| {
-            ui.label(RichText::new(heading).size(22.0).strong().color(Color32::WHITE));
+            ui.label(
+                RichText::new(heading)
+                    .size(22.0)
+                    .strong()
+                    .color(Color32::WHITE),
+            );
             ui.add_space(14.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.search)
@@ -608,10 +611,8 @@ impl StudioApp {
                         .show(ui, |ui| {
                             ui.set_width(236.0);
                             if let Some(tex_id) = self.load_thumbnail(ctx, &wp) {
-                                let sized = egui::load::SizedTexture::new(
-                                    tex_id,
-                                    Vec2::new(236.0, 128.0),
-                                );
+                                let sized =
+                                    egui::load::SizedTexture::new(tex_id, Vec2::new(236.0, 128.0));
                                 ui.image(sized);
                             } else {
                                 let (rect, _) = ui.allocate_exact_size(
@@ -679,8 +680,7 @@ impl StudioApp {
                 .resizable(false)
                 .show(ctx, |ui| {
                     let resp = ui.text_edit_singleline(&mut draft);
-                    let enter = resp.lost_focus()
-                        && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                    let enter = resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.horizontal(|ui| {
                         if ui.button("Save").clicked() || enter {
                             self.dispatch(Command::Rename {
@@ -701,7 +701,12 @@ impl StudioApp {
     }
 
     fn ui_audio(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Audio Reactivity").size(22.0).strong().color(Color32::WHITE));
+        ui.label(
+            RichText::new("Audio Reactivity")
+                .size(22.0)
+                .strong()
+                .color(Color32::WHITE),
+        );
         ui.label(
             RichText::new("Uses PipeWire / PulseAudio monitor output (parec or pw-record).")
                 .size(12.0)
@@ -713,7 +718,10 @@ impl StudioApp {
             return;
         };
         let mut enabled = snap.config.audio_reactive;
-        if ui.checkbox(&mut enabled, "Enable audio-reactive shaders").changed() {
+        if ui
+            .checkbox(&mut enabled, "Enable audio-reactive shaders")
+            .changed()
+        {
             self.dispatch(Command::SetAudio(enabled));
         }
         let mut gain = snap.config.audio_gain;
@@ -739,7 +747,12 @@ impl StudioApp {
     }
 
     fn ui_displays(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Displays").size(22.0).strong().color(Color32::WHITE));
+        ui.label(
+            RichText::new("Displays")
+                .size(22.0)
+                .strong()
+                .color(Color32::WHITE),
+        );
         ui.add_space(12.0);
         let Some(snap) = self.snapshot.clone() else {
             return;
@@ -787,11 +800,14 @@ impl StudioApp {
                             );
                         });
                         if snap.config.assignments.contains_key(&d.id) {
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("Reset to shared").clicked() {
-                                    self.dispatch(Command::ClearAssignment(d.id.clone()));
-                                }
-                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Reset to shared").clicked() {
+                                        self.dispatch(Command::ClearAssignment(d.id.clone()));
+                                    }
+                                },
+                            );
                         }
                     });
                 });
@@ -800,7 +816,12 @@ impl StudioApp {
     }
 
     fn ui_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.label(RichText::new("Settings").size(22.0).strong().color(Color32::WHITE));
+        ui.label(
+            RichText::new("Settings")
+                .size(22.0)
+                .strong()
+                .color(Color32::WHITE),
+        );
         ui.add_space(12.0);
         let Some(snap) = self.snapshot.clone() else {
             return;
@@ -810,7 +831,10 @@ impl StudioApp {
             .selected_text(snap.config.fps.label())
             .show_ui(ui, |ui| {
                 for fps in Fps::ALL {
-                    if ui.selectable_label(snap.config.fps == fps, fps.label()).clicked() {
+                    if ui
+                        .selectable_label(snap.config.fps == fps, fps.label())
+                        .clicked()
+                    {
                         self.dispatch(Command::SetFps(fps));
                     }
                 }
@@ -866,11 +890,17 @@ impl StudioApp {
             self.dispatch(Command::SetFullscreenPause(pause_fs));
         }
         let mut pause_bat = snap.config.pause_battery;
-        if ui.checkbox(&mut pause_bat, "Pause on battery power").changed() {
+        if ui
+            .checkbox(&mut pause_bat, "Pause on battery power")
+            .changed()
+        {
             self.dispatch(Command::SetBatteryPause(pause_bat));
         }
         let mut autostart = snap.autostart;
-        if ui.checkbox(&mut autostart, "Launch daemon at login (XDG autostart)").changed() {
+        if ui
+            .checkbox(&mut autostart, "Launch daemon at login (XDG autostart)")
+            .changed()
+        {
             self.dispatch(Command::SetAutostart(autostart));
         }
         let mut auto_update = snap.config.auto_update;
@@ -881,7 +911,10 @@ impl StudioApp {
             self.dispatch(Command::SetAutoUpdate(auto_update));
         }
         let mut diag = snap.config.diagnostics_enabled;
-        if ui.checkbox(&mut diag, "Share anonymous diagnostics (opt-in)").changed() {
+        if ui
+            .checkbox(&mut diag, "Share anonymous diagnostics (opt-in)")
+            .changed()
+        {
             self.dispatch(Command::SetDiagnostics(diag));
         }
 
@@ -896,7 +929,10 @@ impl StudioApp {
             } else {
                 "Check for updates"
             };
-            if ui.add_enabled(!busy, egui::Button::new(check_lbl)).clicked() {
+            if ui
+                .add_enabled(!busy, egui::Button::new(check_lbl))
+                .clicked()
+            {
                 self.start_update_check(true);
             }
             if ui.button("Copy bug report (redacted)").clicked() {
@@ -1062,10 +1098,7 @@ fn draw_shader_card_preview(painter: &egui::Painter, rect: egui::Rect, wp: &Wall
         ),
     };
     painter.rect_filled(rect, CornerRadius::same(6), top);
-    let bottom_half = egui::Rect::from_min_max(
-        egui::pos2(rect.min.x, rect.center().y),
-        rect.max,
-    );
+    let bottom_half = egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.center().y), rect.max);
     painter.rect_filled(bottom_half, CornerRadius::same(6), bot);
     painter.circle_filled(
         egui::pos2(rect.center().x, rect.center().y - 6.0),

@@ -141,8 +141,8 @@ impl GpuContext {
             &wgpu::DeviceDescriptor {
                 label: Some("m7wall-device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_webgl2_defaults()
-                    .using_resolution(adapter.limits()),
+                required_limits:
+                    wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
             },
             None,
@@ -218,10 +218,7 @@ impl SurfaceRenderer {
             .find(|f| !f.is_srgb())
             .or_else(|| caps.formats.first().copied())
             .context("Surface reports no supported texture formats")?;
-        let alpha_mode = if caps
-            .alpha_modes
-            .contains(&wgpu::CompositeAlphaMode::Opaque)
-        {
+        let alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
             wgpu::CompositeAlphaMode::Opaque
         } else {
             caps.alpha_modes
@@ -316,14 +313,8 @@ impl SurfaceRenderer {
                     },
                 ],
             });
-        let (video_tex, video_bg) = create_video_texture_and_bg(
-            &gpu.device,
-            &video_bgl,
-            &uniform_buf,
-            &sampler,
-            16,
-            16,
-        );
+        let (video_tex, video_bg) =
+            create_video_texture_and_bg(&gpu.device, &video_bgl, &uniform_buf, &sampler, 16, 16);
 
         let vert_module = gpu
             .device
