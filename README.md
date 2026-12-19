@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/brand/social-preview.png" width="880" alt="M7Wallpaper — Your desktop, alive.">
+<img src="assets/brand/m7wall-hero.jpg" width="880" alt="M7Wallpaper — Your desktop, alive.">
 
 <br><br>
 
@@ -51,7 +51,7 @@ Most live wallpaper apps bundle a whole browser engine in the background and qui
 It's a small native **Rust** app split into two processes: a feather-light **daemon** that owns playback and the tray icon, and **Studio** — a separate UI for your library, live hover previews, and settings. Close Studio whenever you want; your wallpaper keeps running smoothly with almost no overhead.
 
 <div align="center">
-  <img src="assets/screenshots/studio.png" width="880" alt="M7Wallpaper Studio">
+  <img src="assets/screenshots/m7wall-showcase.jpg" width="880" alt="M7Wallpaper across desktop, laptop, and mobile">
 </div>
 
 ---
