@@ -15,6 +15,7 @@ type Levels = (Arc<Mutex<[f32; 4]>>, Arc<Mutex<Option<String>>>);
 
 pub struct Audio {
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     levels: Levels,
     thread: Option<JoinHandle<()>>,
 }
@@ -22,8 +23,9 @@ pub struct Audio {
 impl Audio {
     pub fn start() -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
         let levels = Levels::default();
-        let state = (stop.clone(), levels.clone());
+        let state = (stop.clone(), paused.clone(), levels.clone());
         let thread = thread::spawn(move || {
             // Loopback capture ends when the default device changes or the
             // audio stack resets; keep reconnecting so audio-reactive
@@ -31,17 +33,17 @@ impl Audio {
             let mut backoff = Duration::from_millis(500);
             while !state.0.load(Ordering::Acquire) {
                 let attempt = Instant::now();
-                match capture(&state.0, &state.1) {
+                match capture(&state.0, &state.1, &state.2) {
                     Ok(()) => break,
                     Err(error) => {
                         if state.0.load(Ordering::Acquire) {
                             break;
                         }
-                        if let Ok(mut value) = state.1.0.lock() {
+                        if let Ok(mut value) = state.2.0.lock() {
                             *value = [0.0; 4];
                         }
                         let msg = format!("{error:#}");
-                        if let Ok(mut slot) = state.1.1.lock() {
+                        if let Ok(mut slot) = state.2.1.lock() {
                             // Do not spam a visible error banner if a laptop simply has no audio device attached.
                             *slot = if msg.contains("0x80070490")
                                 || msg.contains("Element not found")
@@ -71,8 +73,17 @@ impl Audio {
         });
         Self {
             stop,
+            paused,
             levels,
             thread: Some(thread),
+        }
+    }
+
+    pub fn set_paused(&self, is_paused: bool) {
+        if self.paused.swap(is_paused, Ordering::Release) != is_paused && is_paused {
+            if let Ok(mut value) = self.levels.0.lock() {
+                *value = [0.0; 4];
+            }
         }
     }
 
@@ -108,7 +119,7 @@ impl Drop for Audio {
     }
 }
 
-fn capture(stop: &AtomicBool, levels: &Levels) -> Result<()> {
+fn capture(stop: &AtomicBool, paused: &AtomicBool, levels: &Levels) -> Result<()> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -177,6 +188,11 @@ fn capture(stop: &AtomicBool, levels: &Levels) -> Result<()> {
         *slot = None;
     }
     while !stop.load(Ordering::Acquire) {
+        if paused.load(Ordering::Acquire) {
+            written = 0;
+            thread::sleep(Duration::from_millis(200));
+            continue;
+        }
         match events.wait_for_event(65) {
             Ok(()) => {}
             Err(WasapiError::EventTimeout) => {

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">M7Wallpaper</string>
+    <string name="wallpaper_description">Lightweight live video and audio-reactive shader wallpaper engine.</string>
+    <string name="audio_channel_name">Audio-Reactive Capture</string>
+    <string name="audio_notif_title">M7Wallpaper audio sync active</string>
+    <string name="audio_notif_body">Listening to playback audio bands for shader visuals.</string>
+</resources>

@@ -172,12 +172,9 @@ pub fn span(displays: &[Display]) -> Option<Bounds> {
 /// Where the wallpaper surface is parented inside the desktop.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DesktopSlot {
-    /// Classic Explorer layout (Windows 10, Windows 11 up to 23H2):
-    /// a top-level WorkerW behind the desktop icons.
+    /// Top-level WorkerW behind desktop icons (Win 10 / Win 11 22H2–23H2).
     WorkerW(HWND),
-    /// Raised desktop layout (Windows 11 24H2+, build 26100/26200+):
-    /// Progman hosts the icon layer, so the wallpaper becomes a Progman
-    /// child slotted directly below SHELLDLL_DefView.
+    /// Direct child of Progman between SHELLDLL_DefView and WorkerW (Win 11 24H2+).
     Raised { hwnd: HWND, expect_worker: bool },
 }
 
@@ -189,9 +186,26 @@ impl DesktopSlot {
     }
 }
 
-fn has_progman_worker(progman: HWND) -> bool {
-    // SAFETY: Read-only child window lookup inside Progman.
-    unsafe { FindWindowExW(Some(progman), None, w!("WorkerW"), None).is_ok() }
+unsafe fn progman_worker_behind_icons(
+    progman: HWND,
+    min_width: i32,
+    min_height: i32,
+) -> Option<HWND> {
+    // SAFETY: Read-only child window lookups inside Progman.
+    unsafe {
+        let icons = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None).ok()?;
+        let mut cur = icons;
+        while let Ok(worker) = FindWindowExW(Some(progman), Some(cur), w!("WorkerW"), None) {
+            if usable_worker(worker, min_width, min_height) {
+                return Some(worker);
+            }
+            if worker == cur {
+                break;
+            }
+            cur = worker;
+        }
+        None
+    }
 }
 
 unsafe fn window_size(hwnd: HWND) -> (i32, i32) {
@@ -253,15 +267,10 @@ pub fn desktop_slot() -> Result<DesktopSlot> {
         let (prog_w, prog_h) = window_size(progman);
         let min_w = (prog_w * 9 / 10).max(320);
         let min_h = (prog_h * 9 / 10).max(240);
-        // Prefer Raised Desktop (Windows 11 24H2/25H2+) when Progman carries
-        // WS_EX_NOREDIRECTIONBITMAP, hosts SHELLDLL_DefView directly, and has
-        // already spawned its child WorkerW via 0x052C: without that WorkerW,
-        // Explorer keeps painting the static wallpaper over M7WallFrame.
-        let style = GetWindowLongPtrW(progman, GWL_EXSTYLE);
-        if style & WS_EX_NOREDIRECTIONBITMAP.0 as isize != 0
-            && IsWindowVisible(progman).as_bool()
-            && FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None).is_ok()
-            && has_progman_worker(progman)
+        // Win 11 24H2+: attach between SHELLDLL_DefView and WorkerW inside Progman.
+        // Nesting inside the child WorkerW lets Explorer paint over our surface.
+        if IsWindowVisible(progman).as_bool()
+            && progman_worker_behind_icons(progman, min_w, min_h).is_some()
         {
             return Ok(DesktopSlot::Raised {
                 hwnd: progman,
@@ -279,24 +288,11 @@ pub fn desktop_slot() -> Result<DesktopSlot> {
         if !args.worker.0.is_null() {
             return Ok(DesktopSlot::WorkerW(args.worker));
         }
-        // Fallback: visible full-desktop WorkerW child positioned behind SHELLDLL_DefView inside Progman.
-        if let Ok(icons) = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None) {
-            let mut cur = icons;
-            while let Ok(worker) = FindWindowExW(Some(progman), Some(cur), w!("WorkerW"), None) {
-                if usable_worker(worker, min_w, min_h) {
-                    return Ok(DesktopSlot::WorkerW(worker));
-                }
-                if worker == cur {
-                    break;
-                }
-                cur = worker;
-            }
-        }
         bail!("Explorer has no compatible wallpaper layer")
     }
 }
 
-pub fn request_desktop(legacy: bool) {
+fn request_desktop_msg(wparam: usize, lparam: isize) {
     struct ClientAreaAnimationGuard(bool);
 
     impl Drop for ClientAreaAnimationGuard {
@@ -338,7 +334,6 @@ pub fn request_desktop(legacy: bool) {
                 .is_ok();
             let _anim_guard = ClientAreaAnimationGuard(enabled_temporarily);
 
-            let (wparam, lparam) = if legacy { (0, 0) } else { (0xD, 1) };
             let mut result = 0usize;
             let _ = SendMessageTimeoutW(
                 progman,
@@ -353,27 +348,30 @@ pub fn request_desktop(legacy: bool) {
     }
 }
 
-/// Find a compatible desktop slot, asking Explorer to spawn WorkerW on demand
-/// if needed (e.g. first apply on Windows 10 / Windows 11 22H2-26H2).
+pub fn request_desktop(legacy: bool) {
+    if legacy {
+        request_desktop_msg(0, 0);
+    } else {
+        request_desktop_msg(0xD, 1);
+    }
+}
+
+// Find a desktop slot, asking Explorer to split WorkerW if needed.
 pub fn ensure_desktop_slot() -> Result<DesktopSlot> {
     if let Ok(slot) = desktop_slot() {
         return Ok(slot);
     }
     // SAFETY: Read-only Progman lookup.
     if let Ok(progman) = unsafe { FindWindowW(w!("Progman"), None) } {
-        request_desktop(false);
-        for _ in 0..10 {
-            if let Ok(slot) = desktop_slot() {
-                return Ok(slot);
+        // Try Win 11 24H2+ (0xD, 1), classic Win 10/11 (0xD, 0), and legacy (0, 0).
+        for (wparam, lparam) in [(0xD, 1), (0xD, 0), (0, 0)] {
+            request_desktop_msg(wparam, lparam);
+            for _ in 0..8 {
+                if let Ok(slot) = desktop_slot() {
+                    return Ok(slot);
+                }
+                thread::sleep(Duration::from_millis(40));
             }
-            thread::sleep(Duration::from_millis(40));
-        }
-        request_desktop(true);
-        for _ in 0..10 {
-            if let Ok(slot) = desktop_slot() {
-                return Ok(slot);
-            }
-            thread::sleep(Duration::from_millis(40));
         }
         // Ultimate Modified-OS fallback: if 0x052C still did not spawn any
         // WorkerW anywhere, attach directly under SHELLDLL_DefView inside Progman.
@@ -485,6 +483,41 @@ pub fn attach(window: &Window, slot: DesktopSlot, bounds: Bounds) -> Result<()> 
     Ok(())
 }
 
+/// Re-assert wallpaper Z-order and physical bounds after `ShowWindow` in case
+/// Explorer shuffled desktop children while the first media frame loaded.
+pub fn ensure_zorder(window: &Window, slot: DesktopSlot, bounds: Bounds) {
+    // SAFETY: Read-only parent query and SetWindowPos on our own child window.
+    unsafe {
+        let parent = slot.hwnd();
+        let mut origin = POINT::default();
+        if !ClientToScreen(parent, &mut origin).as_bool() {
+            return;
+        }
+        let x = bounds.x - origin.x;
+        let y = bounds.y - origin.y;
+        let w = bounds.width as i32;
+        let h = bounds.height as i32;
+        let insert_after = match slot {
+            DesktopSlot::WorkerW(_) => HWND_TOP,
+            DesktopSlot::Raised { .. } => {
+                match FindWindowExW(Some(parent), None, w!("SHELLDLL_DefView"), None) {
+                    Ok(icons) => icons,
+                    Err(_) => return,
+                }
+            }
+        };
+        let _ = SetWindowPos(
+            window.0,
+            Some(insert_after),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
 /// Verify the wallpaper window is still attached, visible, sized to `bounds`,
 /// and correctly layered relative to Explorer's desktop icons.
 pub fn slot_healthy(slot: DesktopSlot, window: &Window, bounds: Bounds) -> bool {
@@ -515,7 +548,11 @@ pub fn slot_healthy(slot: DesktopSlot, window: &Window, bounds: Bounds) -> bool 
             expect_worker,
         } = slot
         {
-            if expect_worker && !has_progman_worker(parent) {
+            let (prog_w, prog_h) = window_size(parent);
+            let min_w = (prog_w * 9 / 10).max(320);
+            let min_h = (prog_h * 9 / 10).max(240);
+            let has_worker = progman_worker_behind_icons(parent, min_w, min_h).is_some();
+            if expect_worker != has_worker {
                 return false;
             }
             let Ok(icons) = FindWindowExW(Some(parent), None, w!("SHELLDLL_DefView"), None) else {

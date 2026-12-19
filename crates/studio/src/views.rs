@@ -1,4 +1,4 @@
-use std::{process::Command as Process, time::Duration};
+use std::{os::windows::process::CommandExt, process::Command as Process, time::Duration};
 
 use eframe::egui::{
     self, Align2, Button, Color32, ComboBox, CornerRadius, Key, Rect, RichText, ScrollArea, Sense,
@@ -340,12 +340,13 @@ impl Studio {
                 {
                     let result = system_executable("explorer.exe").and_then(|explorer| {
                         let safe_path = validate_local_file(path, None)?;
-                        let arg = safe_path
+                        let display_path = m7wall_shared::regular_path(&safe_path);
+                        let arg = display_path
                             .to_str()
                             .filter(|s| !s.contains('"'))
                             .ok_or_else(|| anyhow::anyhow!("Invalid file path"))?;
                         Process::new(explorer)
-                            .arg(format!("/select,{arg}"))
+                            .raw_arg(format!("/select,\"{arg}\""))
                             .spawn()
                             .map_err(anyhow::Error::from)
                     });
@@ -659,6 +660,11 @@ impl Studio {
     }
 
     fn settings(&mut self, ui: &mut Ui) {
+        if self.remote_flags.banner_enabled && !self.remote_flags.banner_text.is_empty() {
+            group(ui, "Notice", |ui| {
+                ui.label(RichText::new(&self.remote_flags.banner_text).color(TEXT));
+            });
+        }
         group(ui, "Windows integration", |ui| {
             let startup = self.snapshot.startup;
             if setting(ui, "Start M7Wallpaper with Windows", startup) {
@@ -772,6 +778,22 @@ impl Studio {
                 }
             }
         });
+        group(ui, "Diagnostics & privacy", |ui| {
+            let diagnostics_enabled = self.snapshot.config.diagnostics_enabled;
+            if setting(
+                ui,
+                "Share anonymous crash reports & hardware info",
+                diagnostics_enabled,
+            ) {
+                self.command(Command::SetDiagnostics(!diagnostics_enabled));
+            }
+            ui.label(
+                RichText::new(
+                    "Default off. Redacts paths, usernames, hostnames, and filenames before sending.",
+                )
+                .color(MUTED),
+            );
+        });
         group(ui, "Automatic pausing", |ui| {
             let fullscreen = self.snapshot.config.pause_fullscreen;
             if setting(ui, "Pause for fullscreen apps", fullscreen) {
@@ -858,6 +880,52 @@ impl Studio {
             self.command(command);
         } else if keep {
             self.dialog = Some(dialog);
+        }
+    }
+
+    pub(super) fn draw_diagnostics_prompt(&mut self, ctx: &egui::Context) {
+        if !self.connected
+            || self.snapshot.config.diagnostics_prompt_shown
+            || self.snapshot.config.diagnostics_enabled
+            || self.dialog.is_some()
+            || matches!(self.update_state, UpdateState::Installing { .. })
+        {
+            return;
+        }
+        let mut action: Option<Command> = None;
+        egui::Window::new("Anonymous diagnostics")
+            .collapsible(false)
+            .resizable(false)
+            .title_bar(false)
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -56.0))
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.label(
+                    RichText::new("Help improve M7Wallpaper?")
+                        .size(14.5)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Share optional anonymous crash reports and OS/GPU info (paths and filenames redacted) to fix issues faster. You can change this anytime in Settings.",
+                    )
+                    .size(12.0)
+                    .color(MUTED),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Allow").clicked() {
+                        action = Some(Command::SetDiagnostics(true));
+                    }
+                    if ui.button("No thanks").clicked() {
+                        action = Some(Command::DismissDiagnosticsPrompt);
+                    }
+                });
+            });
+        if let Some(cmd) = action {
+            self.command(cmd);
         }
     }
 

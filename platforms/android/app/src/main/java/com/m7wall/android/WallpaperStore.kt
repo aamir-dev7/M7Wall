@@ -1,0 +1,342 @@
+package com.m7wall.android
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+
+class WallpaperStore(private val context: Context) {
+
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val listeners = mutableSetOf<() -> Unit>()
+
+    fun load(): AppConfig {
+        val raw = prefs.getString(KEY_CONFIG, null) ?: return AppConfig()
+        return parseConfigJson(raw)
+    }
+
+    fun save(config: AppConfig) {
+        val sanitized = sanitizeConfig(config)
+        prefs.edit().putString(KEY_CONFIG, encodeConfigJson(sanitized)).apply()
+        listeners.forEach { it() }
+    }
+
+    fun setLastError(error: String?) {
+        val clean = error?.let { redactUserText(it) }
+        prefs.edit().putString(KEY_LAST_ERROR, clean).apply()
+    }
+
+    fun getLastError(): String? = prefs.getString(KEY_LAST_ERROR, null)
+
+    fun addListener(listener: () -> Unit) {
+        listeners.add(listener)
+    }
+
+    fun removeListener(listener: () -> Unit) {
+        listeners.remove(listener)
+    }
+
+    fun persistUriPermission(uri: Uri) {
+        try {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+            context.contentResolver.takePersistableUriPermission(uri, flags)
+        } catch (_: SecurityException) {
+            // transient provider grant; private copy handles reboot persistence
+        }
+    }
+
+    // Atomic copy into app-private storage so files survive reboots and expired URIs.
+    fun copyToPrivateStorage(id: String, uri: Uri, kind: WallpaperKind): String? {
+        if (!isValidSafeId(id) || kind == WallpaperKind.BUILTIN) return null
+        val maxBytes = if (kind == WallpaperKind.VIDEO) MAX_VIDEO_COPY_BYTES else MAX_SHADER_BYTES
+        val ext = if (kind == WallpaperKind.VIDEO) "mp4" else "frag"
+        val dir = File(context.filesDir, "wallpapers").apply { mkdirs() }
+        val target = File(dir, "$id.$ext")
+        val tmp = File(dir, "$id.$ext.tmp")
+        return try {
+            val copied = context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(tmp).use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > maxBytes) {
+                            return@use -1L
+                        }
+                        output.write(buf, 0, n)
+                    }
+                    output.fd.sync()
+                    total
+                }
+            } ?: return null
+            if (copied <= 0L) {
+                tmp.delete()
+                return null
+            }
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                tmp.delete()
+                return null
+            }
+            target.absolutePath
+        } catch (_: Exception) {
+            tmp.delete()
+            null
+        }
+    }
+
+    fun generateVideoThumbnail(id: String, sourcePathOrUri: String): String? {
+        if (!isValidSafeId(id)) return null
+        val dir = File(context.filesDir, "thumbs").apply { mkdirs() }
+        val out = File(dir, "$id.jpg")
+        val retriever = MediaMetadataRetriever()
+        return try {
+            if (sourcePathOrUri.startsWith("content://")) {
+                retriever.setDataSource(context, Uri.parse(sourcePathOrUri))
+            } else {
+                retriever.setDataSource(sourcePathOrUri)
+            }
+            val raw = retriever.getFrameAtTime(500_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: return null
+            val scaled = Bitmap.createScaledBitmap(raw, 320, 180, true)
+            if (scaled != raw) raw.recycle()
+            FileOutputStream(out).use { stream ->
+                scaled.compress(Bitmap.CompressFormat.JPEG, 82, stream)
+            }
+            scaled.recycle()
+            out.absolutePath
+        } catch (_: Exception) {
+            out.delete()
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    fun deleteItemFiles(item: WallpaperItem) {
+        item.localPath?.let { path ->
+            runCatching {
+                val f = File(path)
+                if (f.canonicalPath.startsWith(context.filesDir.canonicalPath)) f.delete()
+            }
+        }
+        item.thumbPath?.let { path ->
+            runCatching {
+                val f = File(path)
+                if (f.canonicalPath.startsWith(context.filesDir.canonicalPath)) f.delete()
+            }
+        }
+    }
+
+    fun readShaderText(item: WallpaperItem): String? {
+        return try {
+            when (item.kind) {
+                WallpaperKind.BUILTIN -> {
+                    val asset = item.assetName ?: return null
+                    context.assets.open(asset).bufferedReader().use { it.readText() }
+                }
+                WallpaperKind.SHADER -> {
+                    val local = item.localPath?.let { File(it) }
+                    if (local != null && local.isFile && local.length() <= MAX_SHADER_BYTES) {
+                        return local.readText(Charsets.UTF_8)
+                    }
+                    val uri = item.uri?.let { Uri.parse(it) } ?: return null
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        val bytes = stream.readBytes()
+                        if (bytes.size > MAX_SHADER_BYTES) null else bytes.toString(Charsets.UTF_8)
+                    }
+                }
+                WallpaperKind.VIDEO -> null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun buildRedactedReport(config: AppConfig, lastError: String?): String {
+        val err = (lastError ?: getLastError())?.let { redactUserText(it) } ?: "none"
+        return buildString {
+            appendLine("M7Wallpaper Android Diagnostic Report")
+            appendLine("=====================================")
+            appendLine("App Version : v0.1.0")
+            appendLine("Android API : ${android.os.Build.VERSION.SDK_INT}")
+            appendLine("Device ABI  : ${android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"}")
+            appendLine(
+                "Settings    : fps=${config.fpsMode}, scaling=${config.scalingMode}, " +
+                    "audio=${config.audioReactive}, batteryPause=${config.pauseOnBatterySaver}"
+            )
+            appendLine("Library     : ${config.library.size} items")
+            appendLine("Last Error  : $err")
+        }
+    }
+
+    companion object {
+        private const val PREFS_NAME = "m7wall_prefs"
+        private const val KEY_CONFIG = "config_v1"
+        private const val KEY_LAST_ERROR = "last_error_v1"
+        private const val MAX_SHADER_BYTES = 2 * 1024 * 1024L
+        private const val MAX_VIDEO_COPY_BYTES = 250 * 1024 * 1024L
+
+        fun isValidSafeId(id: String): Boolean {
+            return id.isNotEmpty() && id.length <= 128 &&
+                id.all { it.isLetterOrDigit() || it == '-' || it == '_' }
+        }
+
+        fun redactUserText(raw: String): String {
+            var text = raw.replace(Regex("[\\u0000-\\u001F\\u007F]"), " ")
+            text = text.replace(Regex("content://\\S+"), "<uri>")
+            text = text.replace(Regex("file://\\S+"), "<uri>")
+            text = text.replace(Regex("/(storage|data|sdcard|mnt)/\\S+"), "<path>")
+            text = text.replace(
+                Regex("\\b\\S+\\.(mp4|webm|mkv|frag|glsl|wgsl|png|jpg)\\b", RegexOption.IGNORE_CASE),
+                "<file>"
+            )
+            return text.trim().ifEmpty { "unspecified error" }.take(400)
+        }
+
+        fun sanitizeConfig(config: AppConfig): AppConfig {
+            val builtins = builtinWallpapers()
+            val cleaned = config.library.filter { item ->
+                isValidSafeId(item.id) &&
+                    item.title.trim().isNotEmpty() &&
+                    (item.kind == WallpaperKind.BUILTIN ||
+                        !item.localPath.isNullOrBlank() ||
+                        !item.uri.isNullOrBlank())
+            }.map { item ->
+                item.copy(title = item.title.trim().take(80))
+            }.toMutableList()
+
+            for (b in builtins) {
+                if (cleaned.none { it.id == b.id }) {
+                    cleaned.add(0, b)
+                }
+            }
+            val safeCurrent = if (cleaned.any { it.id == config.currentId }) {
+                config.currentId
+            } else {
+                builtins.first().id
+            }
+            return config.copy(
+                currentId = safeCurrent,
+                shaderSpeed = if (config.shaderSpeed.isFinite()) {
+                    config.shaderSpeed.coerceIn(0.1f, 3.0f)
+                } else 1.0f,
+                audioGain = if (config.audioGain.isFinite()) {
+                    config.audioGain.coerceIn(0.0f, 3.0f)
+                } else 1.0f,
+                library = cleaned,
+            )
+        }
+
+        fun encodeConfigJson(config: AppConfig): String {
+            val arr = JSONArray()
+            for (item in config.library) {
+                val obj = JSONObject()
+                    .put("id", item.id)
+                    .put("title", item.title)
+                    .put("kind", item.kind.name)
+                    .put("favorite", item.favorite)
+                if (item.uri != null) obj.put("uri", item.uri)
+                if (item.localPath != null) obj.put("localPath", item.localPath)
+                if (item.thumbPath != null) obj.put("thumbPath", item.thumbPath)
+                if (item.assetName != null) obj.put("assetName", item.assetName)
+                arr.put(obj)
+            }
+            return JSONObject()
+                .put("currentId", config.currentId)
+                .put("fpsMode", config.fpsMode.name)
+                .put("scalingMode", config.scalingMode.name)
+                .put("shaderSpeed", config.shaderSpeed.toDouble())
+                .put("tintColor", config.tintColor)
+                .put("muted", config.muted)
+                .put("pauseOnBatterySaver", config.pauseOnBatterySaver)
+                .put("audioReactive", config.audioReactive)
+                .put("audioGain", config.audioGain.toDouble())
+                .put("autoUpdate", config.autoUpdate)
+                .put("diagnosticsEnabled", config.diagnosticsEnabled)
+                .put("diagnosticsPromptShown", config.diagnosticsPromptShown)
+                .put("library", arr)
+                .toString()
+        }
+
+        fun parseConfigJson(raw: String): AppConfig {
+            return try {
+                val root = JSONObject(raw)
+                val items = mutableListOf<WallpaperItem>()
+                val arr = root.optJSONArray("library") ?: JSONArray()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id", "")
+                    val title = obj.optString("title", "")
+                    val kind = runCatching {
+                        WallpaperKind.valueOf(obj.optString("kind", "BUILTIN"))
+                    }.getOrDefault(WallpaperKind.BUILTIN)
+                    val uri = obj.optString("uri", "").ifBlank { null }
+                    val localPath = obj.optString("localPath", "").ifBlank { null }
+                    val thumbPath = obj.optString("thumbPath", "").ifBlank { null }
+                    val asset = obj.optString("assetName", "").ifBlank { null }
+                    val fav = obj.optBoolean("favorite", false)
+                    items.add(WallpaperItem(id, title, kind, uri, localPath, thumbPath, asset, fav))
+                }
+                sanitizeConfig(
+                    AppConfig(
+                        currentId = root.optString("currentId", "anime_multiverse"),
+                        fpsMode = runCatching {
+                            FpsMode.valueOf(root.optString("fpsMode", "AUTO"))
+                        }.getOrDefault(FpsMode.AUTO),
+                        scalingMode = runCatching {
+                            ScalingMode.valueOf(root.optString("scalingMode", "FILL"))
+                        }.getOrDefault(ScalingMode.FILL),
+                        shaderSpeed = root.optDouble("shaderSpeed", 1.0).toFloat(),
+                        tintColor = root.optInt("tintColor", 0xFFFFFFFF.toInt()),
+                        muted = root.optBoolean("muted", true),
+                        pauseOnBatterySaver = root.optBoolean("pauseOnBatterySaver", true),
+                        audioReactive = root.optBoolean("audioReactive", false),
+                        audioGain = root.optDouble("audioGain", 1.0).toFloat(),
+                        autoUpdate = root.optBoolean("autoUpdate", true),
+                        diagnosticsEnabled = root.optBoolean("diagnosticsEnabled", false),
+                        diagnosticsPromptShown = root.optBoolean("diagnosticsPromptShown", false),
+                        library = items,
+                    )
+                )
+            } catch (_: Exception) {
+                AppConfig()
+            }
+        }
+
+        fun computeGeometry(
+            viewW: Int,
+            viewH: Int,
+            mediaW: Int,
+            mediaH: Int,
+            scaling: ScalingMode,
+        ): Pair<Float, Float> {
+            val vw = viewW.coerceAtLeast(1).toFloat()
+            val vh = viewH.coerceAtLeast(1).toFloat()
+            val mw = mediaW.coerceAtLeast(1).toFloat()
+            val mh = mediaH.coerceAtLeast(1).toFloat()
+            val viewAspect = vw / vh
+            val mediaAspect = mw / mh
+            return when (scaling) {
+                ScalingMode.STRETCH -> 1.0f to 1.0f
+                ScalingMode.FILL -> if (viewAspect > mediaAspect) {
+                    1.0f to (mediaAspect / viewAspect)
+                } else {
+                    (viewAspect / mediaAspect) to 1.0f
+                }
+                ScalingMode.FIT -> if (viewAspect > mediaAspect) {
+                    (viewAspect / mediaAspect) to 1.0f
+                } else {
+                    1.0f to (mediaAspect / viewAspect)
+                }
+            }
+        }
+    }
+}

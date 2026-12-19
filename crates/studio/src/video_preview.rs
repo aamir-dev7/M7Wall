@@ -16,7 +16,7 @@ use eframe::egui::{
     ColorImage, Context, CornerRadius, Image, Rect, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 use windows::Win32::{
-    Foundation::{HMODULE, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK},
+    Foundation::{E_POINTER, HMODULE, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK},
     Graphics::{
         Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
         Direct3D11::*,
@@ -360,17 +360,7 @@ impl Source {
             let factory: IMFMediaEngineClassFactory =
                 CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
             let engine = factory.CreateInstance(0, &attributes)?;
-            let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-            let mut url = vec![0; wide.len() * 4 + 16];
-            let mut length = url.len() as u32;
-            UrlCreateFromPathW(
-                PCWSTR(wide.as_ptr()),
-                PWSTR(url.as_mut_ptr()),
-                &mut length,
-                0,
-            )?;
-            let end = url.iter().position(|unit| *unit == 0).unwrap_or(url.len());
-            let source = BSTR::from_wide(&url[..end]);
+            let source = preview_file_url(path)?;
             engine.SetMuted(true)?;
             engine.SetLoop(true)?;
             engine.SetSource(&source)?;
@@ -449,6 +439,51 @@ impl Source {
     }
 }
 
+fn preview_file_url(path: &Path) -> Result<BSTR> {
+    let clean = m7wall_shared::regular_path(path);
+    let wide: Vec<u16> = clean.as_os_str().encode_wide().collect();
+    if wide.len() >= 259 {
+        anyhow::bail!("Video path is too long for preview ({} characters)", wide.len());
+    }
+    let mut terminated = Vec::with_capacity(wide.len() + 1);
+    terminated.extend_from_slice(&wide);
+    terminated.push(0);
+
+    let mut url = vec![0u16; terminated.len().saturating_mul(9).saturating_add(64)];
+    let mut length = url.len() as u32;
+    // SAFETY: Input is null-terminated and UTF-16 output buffer is writable.
+    let first = unsafe {
+        UrlCreateFromPathW(
+            PCWSTR(terminated.as_ptr()),
+            PWSTR(url.as_mut_ptr()),
+            &mut length,
+            0,
+        )
+    };
+    if let Err(err) = first {
+        if err.code() == E_POINTER {
+            let needed = (length as usize)
+                .max(url.len().saturating_mul(2))
+                .saturating_add(64);
+            url.resize(needed, 0);
+            length = url.len() as u32;
+            // SAFETY: Resized output buffer is writable for the retry.
+            unsafe {
+                UrlCreateFromPathW(
+                    PCWSTR(terminated.as_ptr()),
+                    PWSTR(url.as_mut_ptr()),
+                    &mut length,
+                    0,
+                )?;
+            }
+        } else {
+            return Err(err.into());
+        }
+    }
+    let end = url.iter().position(|unit| *unit == 0).unwrap_or(url.len());
+    Ok(BSTR::from_wide(&url[..end]))
+}
+
 impl Drop for Source {
     fn drop(&mut self) {
         // SAFETY: This is the last owner; no engine calls follow Shutdown.
@@ -521,12 +556,21 @@ fn read_staging(source: &Source, staging: &ID3D11Texture2D, rgba: &mut Vec<u8>) 
         source
             .context
             .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-        let data = slice::from_raw_parts(
-            mapped.pData.cast::<u8>(),
-            mapped.RowPitch as usize * PREVIEW_HEIGHT as usize,
-        );
+        if mapped.pData.is_null() {
+            source.context.Unmap(staging, 0);
+            anyhow::bail!("Preview staging texture returned null data");
+        }
+        let row_pitch = mapped.RowPitch as usize;
+        if row_pitch < row_bytes {
+            source.context.Unmap(staging, 0);
+            anyhow::bail!("Preview staging texture pitch is smaller than row width");
+        }
+        let total_bytes = row_pitch
+            .checked_mul(PREVIEW_HEIGHT as usize)
+            .context("Preview staging buffer size overflow")?;
+        let data = slice::from_raw_parts(mapped.pData.cast::<u8>(), total_bytes);
         for (src_row, dst_row) in data
-            .chunks_exact(mapped.RowPitch as usize)
+            .chunks_exact(row_pitch)
             .zip(rgba.chunks_exact_mut(row_bytes))
         {
             for (bgra, out) in src_row[..row_bytes]

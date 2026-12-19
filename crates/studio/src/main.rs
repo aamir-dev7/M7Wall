@@ -20,8 +20,8 @@ use eframe::egui::{
     self, Align2, Color32, Context, Image, Rect, Ui, Vec2, ViewportCommand, pos2, vec2,
 };
 use m7wall_shared::{
-    Command, Config, Reply, Snapshot, Wallpaper, append_log, config_dir, dpi_awareness, send,
-    updater, validate_thumbnail_path,
+    Command, Config, Reply, Snapshot, Wallpaper, append_log, config_dir, diagnostics,
+    dpi_awareness, send, updater, validate_thumbnail_path,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
@@ -37,8 +37,9 @@ use windows::Win32::{
     UI::{
         Shell::ShellExecuteW,
         WindowsAndMessaging::{
-            EnumWindows, GetWindowTextW, GetWindowThreadProcessId, MB_ICONERROR, MB_OK,
-            MessageBoxW, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
+            EnumWindows, GetWindowTextW, GetWindowThreadProcessId, MB_ICONERROR,
+            MB_ICONINFORMATION, MB_OK, MessageBoxW, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow,
+            ShowWindow,
         },
     },
 };
@@ -68,6 +69,7 @@ fn install_panic_hook() {
     std::panic::set_hook(Box::new(move |info| {
         let message = format!("panic: {info}");
         append_log("studio.log", "PANIC", &message);
+        diagnostics::record_pending_crash("studio", "PANIC", &message);
         if let Ok(dir) = config_dir() {
             let _ = fs::create_dir_all(&dir);
             let _ = fs::write(dir.join("studio-error.log"), &message);
@@ -77,6 +79,17 @@ fn install_panic_hook() {
 }
 
 fn show_fatal_error(message: &str) {
+    show_message_box(message, MB_OK | MB_ICONERROR);
+}
+
+fn show_info_message(message: &str) {
+    show_message_box(message, MB_OK | MB_ICONINFORMATION);
+}
+
+fn show_message_box(
+    message: &str,
+    flags: windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_STYLE,
+) {
     let title: Vec<u16> = "M7Wallpaper Studio\0".encode_utf16().collect();
     let mut body: Vec<u16> = message.encode_utf16().collect();
     body.push(0);
@@ -86,7 +99,7 @@ fn show_fatal_error(message: &str) {
             None,
             windows::core::PCWSTR(body.as_ptr()),
             windows::core::PCWSTR(title.as_ptr()),
-            MB_OK | MB_ICONERROR,
+            flags,
         );
     }
 }
@@ -120,33 +133,51 @@ fn poll_ready_future<F: std::future::Future>(future: F) -> F::Output {
     }
 }
 
-fn probe_wgpu_backends() -> wgpu::Backends {
-    let mut desc =
-        eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle().instance_descriptor;
-    desc.backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
-    let instance = wgpu::Instance::new(desc);
-    let adapters = poll_ready_future(
-        instance.enumerate_adapters(wgpu::Backends::DX12 | wgpu::Backends::VULKAN),
-    );
+fn probe_wgpu_backends(safe_gpu: bool) -> wgpu::Backends {
+    let make_instance = |backends: wgpu::Backends| {
+        let mut desc =
+            eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle().instance_descriptor;
+        desc.backends = backends;
+        wgpu::Instance::new(desc)
+    };
+
+    // Probe DX12 alone first so broken Vulkan ICDs or overlay hooks
+    // (RTSS, Overwolf, ReShade, stale drivers) cannot segfault before startup.
+    if !safe_gpu {
+        let dx12 = make_instance(wgpu::Backends::DX12);
+        let dx12_adapters = poll_ready_future(dx12.enumerate_adapters(wgpu::Backends::DX12));
+        if !dx12_adapters.is_empty() {
+            return wgpu::Backends::DX12;
+        }
+        append_log(
+            "studio.log",
+            "WARN",
+            "No DX12 adapters found; probing Vulkan and GL backends",
+        );
+    }
+
+    let fallback = wgpu::Backends::VULKAN | wgpu::Backends::GL;
+    let instance = make_instance(fallback);
+    let adapters = poll_ready_future(instance.enumerate_adapters(fallback));
     if !adapters.is_empty() {
-        let has_dx12 = adapters
-            .iter()
-            .any(|adapter| adapter.get_info().backend == wgpu::Backend::Dx12);
         let has_vulkan = adapters
             .iter()
             .any(|adapter| adapter.get_info().backend == wgpu::Backend::Vulkan);
-        if has_dx12 && has_vulkan {
-            wgpu::Backends::DX12 | wgpu::Backends::VULKAN
-        } else if has_dx12 {
-            wgpu::Backends::DX12
-        } else {
+        let has_gl = adapters
+            .iter()
+            .any(|adapter| adapter.get_info().backend == wgpu::Backend::Gl);
+        if has_vulkan && has_gl {
+            wgpu::Backends::VULKAN | wgpu::Backends::GL
+        } else if has_vulkan {
             wgpu::Backends::VULKAN
+        } else {
+            wgpu::Backends::GL
         }
     } else {
         append_log(
             "studio.log",
             "WARN",
-            "No DX12 or Vulkan adapters found; falling back to all wgpu backends",
+            "No Vulkan or GL adapters found; falling back to all wgpu backends",
         );
         wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL
     }
@@ -189,58 +220,129 @@ fn select_best_adapter(
 
 fn launch() -> eframe::Result {
     let force_opaque = std::env::args().any(|arg| arg == "--opaque");
-    // The daemon and Studio use separate singleton mutexes.
-    let mutex = match unsafe { CreateMutexW(None, true, w!("Local\\M7WallpaperStudio")) } {
-        Ok(handle) => handle,
-        Err(error) => {
-            eprintln!("Could not enforce one Studio window: {error}");
-            return Ok(());
-        }
-    };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        focus_existing_studio();
-        let _ = unsafe { CloseHandle(mutex) };
-        return Ok(());
-    }
-
-    let dwm_enabled = dwm_composition_enabled();
-    let want_transparent = !force_opaque && dwm_enabled;
-    let backends = probe_wgpu_backends();
+    let safe_gpu = std::env::args().any(|arg| arg == "--safe-gpu");
     append_log(
         "studio.log",
         "INFO",
         &format!(
-            "Launching Studio (version={}, transparent={}, dwm_enabled={}, backends={:?})",
+            "Studio starting (version={}, opaque={}, safe_gpu={})",
+            updater::CURRENT_VERSION,
+            force_opaque,
+            safe_gpu
+        ),
+    );
+    // The daemon and Studio use separate singleton mutexes.
+    let mutex = match unsafe { CreateMutexW(None, true, w!("Local\\M7WallpaperStudio")) } {
+        Ok(handle) => handle,
+        Err(error) => {
+            let message = format!("Could not initialize Studio singleton lock: {error}");
+            append_log("studio.log", "ERROR", &message);
+            show_fatal_error(&format!("M7Wallpaper Studio could not start.\n\n{message}"));
+            return Ok(());
+        }
+    };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        let focused = focus_existing_studio();
+        let _ = unsafe { CloseHandle(mutex) };
+        if !focused {
+            append_log(
+                "studio.log",
+                "WARN",
+                "Existing Studio mutex held, but no M7Wallpaper window was found",
+            );
+            show_info_message(
+                "M7Wallpaper Studio is already running in the background.\n\n\
+                 If the window does not appear, end m7wall-studio.exe in Task Manager and try again.",
+            );
+        }
+        return Ok(());
+    }
+
+    let remote_flags = diagnostics::load_cached_remote_flags();
+    let dwm_enabled = dwm_composition_enabled();
+    let want_transparent = !force_opaque && !remote_flags.disable_acrylic_default && dwm_enabled;
+    append_log(
+        "studio.log",
+        "INFO",
+        &format!(
+            "Probing graphics backends (transparent={}, dwm_enabled={}, safe_gpu={})",
+            want_transparent, dwm_enabled, safe_gpu
+        ),
+    );
+    let backends = probe_wgpu_backends(safe_gpu);
+    append_log(
+        "studio.log",
+        "INFO",
+        &format!(
+            "Launching Studio window (version={}, transparent={}, backends={:?})",
             updater::CURRENT_VERSION,
             want_transparent,
-            dwm_enabled,
             backends
         ),
     );
 
-    let result = run_studio(want_transparent, backends);
-    // SAFETY: Release the singleton mutex before either exiting or spawning an opaque fallback child
+    let result = run_studio(want_transparent, backends, remote_flags);
+    // SAFETY: Release the singleton mutex before either exiting or spawning a fallback child
     // (winit forbids creating a second EventLoop in the same process).
     unsafe {
         let _ = ReleaseMutex(mutex);
         let _ = CloseHandle(mutex);
     }
 
-    if let Err(ref error) = result
-        && want_transparent
-    {
-        append_log(
-            "studio.log",
-            "WARN",
-            &format!("Transparent Studio launch failed, spawning --opaque fallback: {error}"),
-        );
-        if let Ok(exe) = std::env::current_exe()
-            && std::process::Command::new(exe)
-                .arg("--opaque")
-                .spawn()
-                .is_ok()
-        {
-            return Ok(());
+    if let Err(ref error) = result {
+        if want_transparent {
+            append_log(
+                "studio.log",
+                "WARN",
+                &format!("Transparent Studio launch failed, spawning --opaque fallback: {error}"),
+            );
+            match std::env::current_exe() {
+                Ok(exe) => {
+                    let mut cmd = std::process::Command::new(exe);
+                    cmd.arg("--opaque");
+                    if safe_gpu {
+                        cmd.arg("--safe-gpu");
+                    }
+                    match cmd.spawn() {
+                        Ok(_) => return Ok(()),
+                        Err(spawn_err) => append_log(
+                            "studio.log",
+                            "ERROR",
+                            &format!("Could not spawn --opaque fallback: {spawn_err}"),
+                        ),
+                    }
+                }
+                Err(exe_err) => append_log(
+                    "studio.log",
+                    "ERROR",
+                    &format!("Could not resolve Studio path for fallback: {exe_err}"),
+                ),
+            }
+        } else if !safe_gpu {
+            append_log(
+                "studio.log",
+                "WARN",
+                &format!("DX12 Studio launch failed, spawning --safe-gpu fallback: {error}"),
+            );
+            match std::env::current_exe() {
+                Ok(exe) => {
+                    let mut cmd = std::process::Command::new(exe);
+                    cmd.arg("--opaque").arg("--safe-gpu");
+                    match cmd.spawn() {
+                        Ok(_) => return Ok(()),
+                        Err(spawn_err) => append_log(
+                            "studio.log",
+                            "ERROR",
+                            &format!("Could not spawn --safe-gpu fallback: {spawn_err}"),
+                        ),
+                    }
+                }
+                Err(exe_err) => append_log(
+                    "studio.log",
+                    "ERROR",
+                    &format!("Could not resolve Studio path for safe-gpu fallback: {exe_err}"),
+                ),
+            }
         }
     }
     result
@@ -288,7 +390,11 @@ fn build_native_options(transparent: bool, backends: wgpu::Backends) -> eframe::
     options
 }
 
-fn run_studio(transparent: bool, backends: wgpu::Backends) -> eframe::Result {
+fn run_studio(
+    transparent: bool,
+    backends: wgpu::Backends,
+    remote_flags: diagnostics::RemoteFlags,
+) -> eframe::Result {
     let options = build_native_options(transparent, backends);
     eframe::run_native(
         "M7Wallpaper",
@@ -318,6 +424,7 @@ fn run_studio(transparent: bool, backends: wgpu::Backends) -> eframe::Result {
                 &cc.egui_ctx,
                 cc.wgpu_render_state.clone(),
                 transparent,
+                remote_flags,
             )))
         }),
     )
@@ -380,7 +487,7 @@ fn find_existing_studio_window() -> Option<HWND> {
     (!found.0.is_null()).then_some(found)
 }
 
-fn focus_existing_studio() {
+fn focus_existing_studio() -> bool {
     for _ in 0..20 {
         if let Some(window) = find_existing_studio_window() {
             // SAFETY: `window` was verified to belong to another `m7wall-studio.exe` process.
@@ -388,10 +495,11 @@ fn focus_existing_studio() {
                 let _ = ShowWindow(window, SW_RESTORE);
                 let _ = SetForegroundWindow(window);
             }
-            return;
+            return true;
         }
         thread::sleep(Duration::from_millis(50));
     }
+    false
 }
 
 fn open_discord() -> anyhow::Result<()> {
@@ -515,6 +623,10 @@ struct Studio {
     update_events: mpsc::Receiver<UpdateEvent>,
     update_state: UpdateState,
     auto_check_sent: bool,
+    diag_sync_sent: bool,
+    remote_flags: diagnostics::RemoteFlags,
+    gpu_backend_name: String,
+    gpu_vendor_name: String,
     started_at: Instant,
     pending_install: Option<(String, PathBuf, Instant)>,
     volume: u8,
@@ -529,8 +641,16 @@ impl Studio {
         ctx: &Context,
         render: Option<eframe::egui_wgpu::RenderState>,
         transparent: bool,
+        remote_flags: diagnostics::RemoteFlags,
     ) -> Self {
         updater::cleanup_old_updates();
+        let (gpu_backend_name, gpu_vendor_name) = render
+            .as_ref()
+            .map(|r| {
+                let info = r.adapter.get_info();
+                (format!("{:?}", info.backend), info.name.clone())
+            })
+            .unwrap_or_else(|| ("unknown".to_owned(), "unknown".to_owned()));
         let config = Config::default();
         let (requests, input) = mpsc::channel();
         let (output, replies) = mpsc::channel();
@@ -567,6 +687,10 @@ impl Studio {
             update_events,
             update_state: UpdateState::Idle,
             auto_check_sent: false,
+            diag_sync_sent: false,
+            remote_flags,
+            gpu_backend_name,
+            gpu_vendor_name,
             started_at: Instant::now(),
             pending_install: None,
             transparent,
@@ -639,7 +763,13 @@ impl Studio {
             picker.add_filter("Wallpapers", &["mp4", "webm", "mkv", "wgsl", "hlsl"])
         };
         if let Some(paths) = picker.pick_files() {
-            self.command(Command::Import(paths));
+            let paths: Vec<_> = paths
+                .into_iter()
+                .filter(|path| !path.as_os_str().is_empty())
+                .collect();
+            if !paths.is_empty() {
+                self.command(Command::Import(paths));
+            }
         }
     }
 
@@ -704,9 +834,18 @@ impl Studio {
                     self.connection_error = None;
                     let auto_update = reply.snapshot.config.auto_update;
                     self.snapshot = reply.snapshot;
+                    if !self.diag_sync_sent && self.snapshot.config.diagnostics_enabled {
+                        self.diag_sync_sent = true;
+                        diagnostics::spawn_background_sync(
+                            self.snapshot.clone(),
+                            updater::CURRENT_VERSION.to_owned(),
+                            self.gpu_backend_name.clone(),
+                            self.gpu_vendor_name.clone(),
+                        );
+                    }
                     if !self.auto_check_sent {
                         self.auto_check_sent = true;
-                        if auto_update {
+                        if auto_update && !self.remote_flags.pause_auto_update {
                             self.trigger_update_check(false, true);
                         }
                     }
@@ -881,7 +1020,7 @@ impl eframe::App for Studio {
         if !self.auto_check_sent && self.started_at.elapsed() >= Duration::from_secs(3) {
             self.auto_check_sent = true;
             let auto_update = self.snapshot.config.auto_update;
-            if auto_update {
+            if auto_update && !self.remote_flags.pause_auto_update {
                 self.trigger_update_check(false, true);
             }
         }
@@ -964,6 +1103,7 @@ impl eframe::App for Studio {
                 .dropped_files
                 .iter()
                 .map(|file| file.path().to_owned())
+                .filter(|path| !path.as_os_str().is_empty())
                 .collect::<Vec<_>>()
         });
         if !drops.is_empty() && !self.importing {
@@ -1060,6 +1200,7 @@ impl eframe::App for Studio {
         let right = inspector.shrink2(vec2(14.0, 15.0));
         self.inspector(&mut child(ui, right, "inspector"), right);
         self.draw_dialog(ui.ctx());
+        self.draw_diagnostics_prompt(ui.ctx());
         self.draw_update_overlay(ui.ctx());
         self.notifications(ui, content);
     }

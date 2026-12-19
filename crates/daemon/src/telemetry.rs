@@ -20,6 +20,7 @@ pub struct Sampler {
     last: Option<(Instant, u64)>,
     last_sample: Option<Instant>,
     counters: Option<Counters>,
+    counters_attempted: bool,
     values: Telemetry,
 }
 
@@ -29,6 +30,7 @@ impl Sampler {
             last: None,
             last_sample: None,
             counters: None,
+            counters_attempted: false,
             values: Telemetry::default(),
         }
     }
@@ -76,7 +78,8 @@ impl Sampler {
                 self.last = Some((now, total));
             }
         }
-        if self.counters.is_none() {
+        if !self.counters_attempted {
+            self.counters_attempted = true;
             self.counters = Counters::new();
         }
         if let Some(counters) = &self.counters {
@@ -92,7 +95,7 @@ struct Counters {
     query: PDH_HQUERY,
     gpu: PDH_HCOUNTER,
     vram: PDH_HCOUNTER,
-    prefix: String,
+    prefix_utf16: Vec<u16>,
 }
 
 impl Counters {
@@ -103,11 +106,12 @@ impl Counters {
             if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 {
                 return None;
             }
+            let prefix = format!("pid_{}_", std::process::id());
             let mut counters = Self {
                 query,
                 gpu: Default::default(),
                 vram: Default::default(),
-                prefix: format!("pid_{}_", std::process::id()),
+                prefix_utf16: prefix.encode_utf16().collect(),
             };
             let _ = PdhAddEnglishCounterW(
                 query,
@@ -165,11 +169,17 @@ impl Counters {
                 items
                     .iter()
                     .filter(|item| {
-                        item.FmtValue.CStatus <= 1
-                            && item
-                                .szName
-                                .to_string()
-                                .is_ok_and(|name| name.starts_with(&self.prefix))
+                        if item.FmtValue.CStatus > 1 || item.szName.is_null() {
+                            return false;
+                        }
+                        let mut ptr = item.szName.0;
+                        for &expected in &self.prefix_utf16 {
+                            if *ptr != expected {
+                                return false;
+                            }
+                            ptr = ptr.add(1);
+                        }
+                        true
                     })
                     .map(|item| item.FmtValue.Anonymous.doubleValue.max(0.0))
                     .collect(),

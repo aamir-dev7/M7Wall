@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 mod desktop;
 pub use desktop::{Display, displays, dpi_awareness, set_startup, startup_enabled};
+pub mod diagnostics;
 pub mod playback_cache;
 pub mod shaders;
 pub mod updater;
@@ -181,6 +182,12 @@ pub struct Config {
     /// Automatically check, download, and install verified GitHub updates on Studio launch.
     #[serde(default = "default_true")]
     pub auto_update: bool,
+    /// Opt-in anonymous crash reporting and daily hardware summary (default off).
+    #[serde(default)]
+    pub diagnostics_enabled: bool,
+    /// Whether the one-time Studio diagnostics consent prompt has been answered.
+    #[serde(default)]
+    pub diagnostics_prompt_shown: bool,
 }
 
 fn default_true() -> bool {
@@ -207,6 +214,8 @@ impl Default for Config {
             pause_battery: false,
             seeded_examples: false,
             auto_update: true,
+            diagnostics_enabled: false,
+            diagnostics_prompt_shown: false,
         }
     }
 }
@@ -468,7 +477,11 @@ pub fn redact_user_paths(text: &str) -> String {
     out
 }
 
-fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+pub(crate) fn replace_ascii_case_insensitive(
+    haystack: &str,
+    needle: &str,
+    replacement: &str,
+) -> String {
     if needle.is_empty() || !needle.is_ascii() {
         return haystack.replace(needle, replacement);
     }
@@ -592,6 +605,63 @@ fn windows_version_summary() -> String {
         ),
         None => format!("{product_name} ({build_str}, {})", std::env::consts::ARCH),
     }
+}
+
+pub(crate) fn windows_os_telemetry() -> (String, String) {
+    let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\0"
+        .encode_utf16()
+        .collect();
+    let display_ver = read_windows_reg_string(
+        &subkey,
+        &"DisplayVersion\0".encode_utf16().collect::<Vec<_>>(),
+    );
+    let build = read_windows_reg_string(
+        &subkey,
+        &"CurrentBuildNumber\0".encode_utf16().collect::<Vec<_>>(),
+    )
+    .or_else(|| {
+        read_windows_reg_string(
+            &subkey,
+            &"CurrentBuild\0".encode_utf16().collect::<Vec<_>>(),
+        )
+    });
+    let ubr = read_windows_reg_dword(&subkey, &"UBR\0".encode_utf16().collect::<Vec<_>>());
+    let build_num = build
+        .as_deref()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let family = if build_num >= 22_000 {
+        match display_ver {
+            Some(ref ver) => format!("Windows 11 {ver}"),
+            None => "Windows 11".to_owned(),
+        }
+    } else if build_num >= 10_240 {
+        match display_ver {
+            Some(ref ver) => format!("Windows 10 {ver}"),
+            None => "Windows 10".to_owned(),
+        }
+    } else {
+        "Windows".to_owned()
+    };
+    let os_build = match (build, ubr) {
+        (Some(b), Some(u)) => format!("{b}.{u}"),
+        (Some(b), None) => b,
+        _ => "unknown".to_owned(),
+    };
+    let family: String = family.trim().chars().take(32).collect();
+    let os_build: String = os_build.trim().chars().take(48).collect();
+    (
+        if family.is_empty() {
+            "Windows".to_owned()
+        } else {
+            family
+        },
+        if os_build.is_empty() {
+            "unknown".to_owned()
+        } else {
+            os_build
+        },
+    )
 }
 
 fn tail_log_lines(path: &Path, limit: usize) -> Vec<String> {
@@ -807,13 +877,16 @@ pub fn validate_local_file(path: &Path, max_bytes: Option<u64>) -> Result<PathBu
         .with_context(|| format!("The file is unavailable: {}", path.display()))?;
     let canon_units: Vec<_> = canonical.as_os_str().encode_wide().collect();
     if canon_units.starts_with(VERBATIM_UNC) {
-        bail!("Network (UNC) paths are not supported");
+        bail!(
+            "Network or cloud-mounted (UNC) paths are not supported. Copy the file to a local drive first."
+        );
     }
     let clean = regular_path(&canonical);
     if !is_drive_rooted(&clean) || has_ads_colon(&clean) {
         bail!("Only local drive file paths are supported");
     }
-    let meta = fs::metadata(&clean)?;
+    let meta = fs::metadata(&canonical)
+        .with_context(|| format!("Cannot read file metadata: {}", clean.display()))?;
     if !meta.is_file() {
         bail!("The selected path is not a regular file");
     }
@@ -825,7 +898,12 @@ pub fn validate_local_file(path: &Path, max_bytes: Option<u64>) -> Result<PathBu
     {
         bail!("File exceeds the maximum allowed size of {limit} bytes");
     }
-    Ok(clean)
+    let clean_len = clean.as_os_str().encode_wide().count();
+    if clean_len >= 259 {
+        Ok(canonical)
+    } else {
+        Ok(clean)
+    }
 }
 
 /// Validate that a thumbnail path stays strictly inside `<config_dir>/thumbnails`.
@@ -843,7 +921,9 @@ pub fn validate_thumbnail_path(path: &Path) -> Option<PathBuf> {
         return None;
     }
     let candidate = thumb_dir.join(file_name);
-    if path != candidate {
+    let norm_path = regular_path(path).to_string_lossy().into_owned();
+    let norm_candidate = regular_path(&candidate).to_string_lossy().into_owned();
+    if !norm_path.eq_ignore_ascii_case(&norm_candidate) {
         return None;
     }
     if candidate.exists() {
@@ -917,6 +997,8 @@ pub enum Command {
     SetFullscreenPause(bool),
     SetBatteryPause(bool),
     SetAutoUpdate(bool),
+    SetDiagnostics(bool),
+    DismissDiagnosticsPrompt,
     ClearAssignment(String),
     Exit,
 }

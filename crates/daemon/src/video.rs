@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use m7wall_shared::{Config, Scaling, Wallpaper};
 use windows::{
     Win32::{
-        Foundation::{HMODULE, HWND, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK},
+        Foundation::{E_POINTER, HMODULE, HWND, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK},
         Graphics::{
             Direct3D::{
                 D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN,
@@ -405,16 +405,60 @@ impl Source {
     }
 }
 
-pub(crate) fn file_url(path: &Path) -> Result<BSTR> {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut url = vec![0; wide.len() * 4 + 16];
+pub(crate) fn file_url_wide(path: &Path) -> Result<Vec<u16>> {
+    let clean = m7wall_shared::regular_path(path);
+    let wide: Vec<u16> = clean.as_os_str().encode_wide().collect();
+    if wide.len() >= 259 {
+        bail!(
+            "The video path is too long for Windows Media Foundation ({} characters). \
+             Move the file to a shorter folder path.",
+            wide.len()
+        );
+    }
+    let mut terminated = Vec::with_capacity(wide.len() + 1);
+    terminated.extend_from_slice(&wide);
+    terminated.push(0);
+
+    let mut url = vec![0u16; terminated.len().saturating_mul(9).saturating_add(64)];
     let mut len = url.len() as u32;
-    // SAFETY: The input is terminated and the UTF-16 output buffer includes its terminator.
-    unsafe {
-        UrlCreateFromPathW(PCWSTR(wide.as_ptr()), PWSTR(url.as_mut_ptr()), &mut len, 0)?;
+    // SAFETY: The input is null-terminated and the UTF-16 output buffer is writable.
+    let first = unsafe {
+        UrlCreateFromPathW(
+            PCWSTR(terminated.as_ptr()),
+            PWSTR(url.as_mut_ptr()),
+            &mut len,
+            0,
+        )
+    };
+    if let Err(err) = first {
+        if err.code() == E_POINTER {
+            let needed = (len as usize)
+                .max(url.len().saturating_mul(2))
+                .saturating_add(64);
+            url.resize(needed, 0);
+            len = url.len() as u32;
+            // SAFETY: Resized output buffer is writable for the retry.
+            unsafe {
+                UrlCreateFromPathW(
+                    PCWSTR(terminated.as_ptr()),
+                    PWSTR(url.as_mut_ptr()),
+                    &mut len,
+                    0,
+                )?;
+            }
+        } else {
+            return Err(err.into());
+        }
     }
     let end = url.iter().position(|&ch| ch == 0).unwrap_or(url.len());
-    Ok(BSTR::from_wide(&url[..end]))
+    url.truncate(end);
+    url.push(0);
+    Ok(url)
+}
+
+pub(crate) fn file_url(path: &Path) -> Result<BSTR> {
+    let url = file_url_wide(path)?;
+    Ok(BSTR::from_wide(&url[..url.len().saturating_sub(1)]))
 }
 
 impl Drop for Source {
@@ -458,6 +502,7 @@ pub struct DesktopVideo {
     paused: bool,
     occluded_paused: bool,
     occlusion_check: (Instant, bool),
+    occluded_logged: bool,
     rtvs: [Option<(usize, ID3D11RenderTargetView)>; 2],
 }
 
@@ -517,6 +562,7 @@ impl DesktopVideo {
             paused: false,
             occluded_paused: false,
             occlusion_check: (Instant::now() - OCCLUSION_POLL_INTERVAL, false),
+            occluded_logged: false,
             rtvs: [None, None],
         };
         video.present_frame(first_ts, config.scaling, true)?;
@@ -538,6 +584,11 @@ impl DesktopVideo {
                 let _ = self.source.engine.Play();
             }
         }
+    }
+
+    // Re-present the next frame blocking (used after ShowWindow).
+    pub fn invalidate_frame(&mut self) {
+        self.last_timestamp = None;
     }
 
     fn is_occluded(&mut self) -> bool {
@@ -598,8 +649,21 @@ impl DesktopVideo {
             if presented == DXGI_ERROR_WAS_STILL_DRAWING {
                 return Ok(());
             }
+            if presented.0 == 0x087A_0001 {
+                // Keep last_timestamp unset so DXGI_STATUS_OCCLUDED retries next tick.
+                if !self.occluded_logged {
+                    self.occluded_logged = true;
+                    m7wall_shared::append_log(
+                        "daemon.log",
+                        "WARN",
+                        "Video swapchain returned DXGI_STATUS_OCCLUDED; retrying presentation",
+                    );
+                }
+                return Ok(());
+            }
             presented.ok()?;
         }
+        self.occluded_logged = false;
         self.last_timestamp = Some(timestamp);
         self.scaling = Some(scaling);
         Ok(())
@@ -649,8 +713,7 @@ impl DesktopVideo {
     }
 }
 
-/// Dedicated GPU memory of the first adapter, in MiB. Used to pick a
-/// playback quality profile that matches the machine.
+// First adapter's dedicated VRAM (MiB) for weak-GPU quality tuning.
 pub(crate) fn dedicated_vram_mb() -> Option<u64> {
     // SAFETY: DXGI adapter query only; no resources are created.
     unsafe {
@@ -745,14 +808,25 @@ pub fn thumbnail(path: &Path, output: &Path) -> Result<(u32, u32, Option<f32>)> 
             source
                 .context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let data = std::slice::from_raw_parts(
-                mapped.pData.cast::<u8>(),
-                mapped.RowPitch as usize * height as usize,
-            );
-            let row_bytes = (width * 4) as usize;
+            if mapped.pData.is_null() {
+                source.context.Unmap(&staging, 0);
+                bail!("Thumbnail staging texture returned null data");
+            }
+            let row_bytes = (width as usize)
+                .checked_mul(4)
+                .context("Thumbnail row size overflow")?;
+            let row_pitch = mapped.RowPitch as usize;
+            if row_pitch < row_bytes {
+                source.context.Unmap(&staging, 0);
+                bail!("Thumbnail staging texture pitch is smaller than row width");
+            }
+            let total_bytes = row_pitch
+                .checked_mul(height as usize)
+                .context("Thumbnail buffer size overflow")?;
+            let data = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total_bytes);
             let mut pixels = vec![255u8; row_bytes * height as usize];
             for (src_row, dst_row) in data
-                .chunks_exact(mapped.RowPitch as usize)
+                .chunks_exact(row_pitch)
                 .zip(pixels.chunks_exact_mut(row_bytes))
             {
                 for (bgra, rgba) in src_row[..row_bytes]
@@ -772,12 +846,15 @@ pub fn thumbnail(path: &Path, output: &Path) -> Result<(u32, u32, Option<f32>)> 
     })();
     let (w, h) = match media_engine_result {
         Ok(dims) => dims,
-        Err(engine_err) => thumbnail_software_reader(path, output).map_err(|_| engine_err)?,
+        Err(engine_err) => thumbnail_software_reader(path, output).map_err(|fallback_err| {
+            anyhow::anyhow!(
+                "{engine_err:#} (software fallback also failed: {fallback_err:#})"
+            )
+        })?,
     };
-    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: The path stays live; this reader only queries metadata.
-    let fps = unsafe {
-        MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None)
+    // SAFETY: The URL buffer stays live; this reader only queries metadata.
+    let fps = file_url_wide(path).ok().and_then(|url| unsafe {
+        MFCreateSourceReaderFromURL(PCWSTR(url.as_ptr()), None)
             .ok()
             .and_then(|reader| {
                 reader
@@ -787,20 +864,20 @@ pub fn thumbnail(path: &Path, output: &Path) -> Result<(u32, u32, Option<f32>)> 
             .and_then(|media_type| media_type.GetUINT64(&MF_MT_FRAME_RATE).ok())
             .filter(|&rate| rate as u32 != 0 && rate >> 32 != 0)
             .map(|rate| (rate >> 32) as f32 / (rate as u32) as f32)
-    };
+    });
     Ok((w, h, fps))
 }
 
 fn thumbnail_software_reader(path: &Path, output: &Path) -> Result<(u32, u32)> {
-    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: Local path stays live; MFSourceReader uses software transforms only.
+    let url = file_url_wide(path)?;
+    // SAFETY: Encoded file URL stays live; MFSourceReader uses software transforms only.
     unsafe {
         let mut attrs = None;
         MFCreateAttributes(&mut attrs, 2)?;
         let attrs = attrs.context("Missing source reader attributes")?;
         attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0)?;
         attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
-        let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), Some(&attrs))?;
+        let reader = MFCreateSourceReaderFromURL(PCWSTR(url.as_ptr()), Some(&attrs))?;
         let out_type = MFCreateMediaType()?;
         out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
@@ -844,23 +921,34 @@ fn thumbnail_software_reader(path: &Path, output: &Path) -> Result<(u32, u32)> {
         buffer.Lock(&mut ptr, None, Some(&mut len))?;
         let width = w.min(640);
         let height = (u64::from(width) * u64::from(h) / u64::from(w)).clamp(1, 640) as u32;
+        let row_bytes = (w as usize)
+            .checked_mul(4)
+            .context("Decoded video row size overflow")?;
+        let default_stride = i32::try_from(row_bytes).context("Decoded video width too large")?;
         let raw_stride = actual_type
             .GetUINT32(&MF_MT_DEFAULT_STRIDE)
             .map(|v| v as i32)
-            .unwrap_or((w * 4) as i32);
+            .unwrap_or(default_stride);
         let bottom_up = raw_stride < 0;
-        let src_stride = raw_stride.unsigned_abs().max(w * 4) as usize;
-        let needed = src_stride * h as usize;
+        let src_stride = (raw_stride.unsigned_abs() as usize).max(row_bytes);
+        let needed = src_stride
+            .checked_mul(h as usize)
+            .context("Decoded frame buffer size overflow")?;
+        let out_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .context("Thumbnail buffer size overflow")?;
         let result = (|| {
-            if (len as usize) < needed {
+            if ptr.is_null() || (len as usize) < needed {
                 bail!("Decoded frame buffer smaller than expected");
             }
             let raw = std::slice::from_raw_parts(ptr, needed);
-            let mut pixels = vec![255u8; (width * height * 4) as usize];
+            let mut pixels = vec![255u8; out_bytes];
             for y in 0..height {
                 let sy = ((u64::from(y) * u64::from(h)) / u64::from(height)) as usize;
                 let src_y = if bottom_up { (h as usize - 1) - sy } else { sy };
-                let row = &raw[src_y * src_stride..src_y * src_stride + (w * 4) as usize];
+                let row_start = src_y * src_stride;
+                let row = &raw[row_start..row_start + row_bytes];
                 for x in 0..width {
                     let sx = ((u64::from(x) * u64::from(w)) / u64::from(width)) as usize;
                     let src_px = &row[sx * 4..sx * 4 + 4];

@@ -57,7 +57,9 @@ const HOTKEY: i32 = 1;
 
 fn main() {
     std::panic::set_hook(Box::new(|info| {
-        append_log("daemon.log", "PANIC", &info.to_string());
+        let message = info.to_string();
+        append_log("daemon.log", "PANIC", &message);
+        m7wall_shared::diagnostics::record_pending_crash("daemon", "PANIC", &message);
     }));
     dpi_awareness();
     if let Err(error) = run() {
@@ -118,10 +120,20 @@ fn run() -> Result<()> {
         let wait_until = Instant::now() + Duration::from_secs(2);
         while Instant::now() < wait_until {
             if send(&Command::Status).is_ok() {
+                append_log(
+                    "daemon.log",
+                    "INFO",
+                    "Daemon already running and responsive; exiting duplicate launch",
+                );
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(100));
         }
+        append_log(
+            "daemon.log",
+            "WARN",
+            "Daemon singleton mutex is held but Status pipe did not respond within 2s",
+        );
         return Ok(());
     }
     let _mutex_guard = MutexGuard(mutex);
@@ -734,12 +746,18 @@ impl Daemon {
             .should_hold(self.config.pause_fullscreen, self.config.pause_battery);
         if hold {
             engine.hold_until(now + Duration::from_millis(500));
+            if let Some(audio) = &self.audio {
+                audio.set_paused(true);
+            }
             for layer in &mut engine.layers {
                 if let LayerKind::Video(video, _) = &mut layer.kind {
                     video.set_paused(true);
                 }
             }
             return;
+        }
+        if let Some(audio) = &self.audio {
+            audio.set_paused(false);
         }
         for layer in &mut engine.layers {
             if let LayerKind::Video(video, _) = &mut layer.kind {
@@ -986,6 +1004,15 @@ impl Daemon {
                 config.auto_update = value;
                 None
             }
+            Command::SetDiagnostics(value) => {
+                config.diagnostics_enabled = value;
+                config.diagnostics_prompt_shown = true;
+                None
+            }
+            Command::DismissDiagnosticsPrompt => {
+                config.diagnostics_prompt_shown = true;
+                None
+            }
             Command::SetStartup(value) => {
                 set_startup(value.then(std::env::current_exe).transpose()?.as_deref())?;
                 self.startup = value;
@@ -1133,12 +1160,15 @@ fn library_contains_path(library: &[Wallpaper], candidate: Option<&Path>) -> boo
     let Some(candidate) = candidate else {
         return false;
     };
-    let candidate = candidate.to_string_lossy();
+    let candidate = m7wall_shared::regular_path(candidate)
+        .to_string_lossy()
+        .into_owned();
     library.iter().any(|existing| {
-        existing
-            .path
-            .as_ref()
-            .is_some_and(|path| path.to_string_lossy().eq_ignore_ascii_case(&candidate))
+        existing.path.as_ref().is_some_and(|path| {
+            m7wall_shared::regular_path(path)
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&candidate)
+        })
     })
 }
 
@@ -1149,6 +1179,10 @@ fn clear_thumbnails(items: &[Wallpaper]) {
 }
 
 fn import_files(paths: Vec<PathBuf>) -> Result<(Vec<Wallpaper>, Vec<String>)> {
+    let paths: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|path| !path.as_os_str().is_empty())
+        .collect();
     if paths.is_empty() || paths.len() > 30 {
         bail!("Add between 1 and 30 wallpapers at a time.");
     }
@@ -1397,9 +1431,13 @@ impl Engine {
         if layers.is_empty() {
             bail!("No wallpaper or display is available");
         }
-        for layer in &layers {
+        for layer in &mut layers {
             // SAFETY: All layers are attached, rendered, and own their child windows.
             let _ = unsafe { ShowWindow(layer.window.0, SW_SHOWNOACTIVATE) };
+            shell::ensure_zorder(&layer.window, slot, layer.bounds);
+            if let LayerKind::Video(video, _) = &mut layer.kind {
+                video.invalidate_frame();
+            }
         }
         Ok(Self {
             slot,

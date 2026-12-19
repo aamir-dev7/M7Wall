@@ -1,9 +1,4 @@
-//! Runtime frame-rate governor.
-//!
-//! Watches GPU load and present cost, steps wallpaper playback down under
-//! pressure and back up when the machine is idle, and detects the
-//! fullscreen-app, occlusion, lock-screen, and battery states that hold or
-//! skip wallpaper work.
+// Steps FPS down under GPU pressure and tracks fullscreen, occlusion, and battery hold.
 
 use std::{
     ffi::c_void,
@@ -85,8 +80,7 @@ impl Governor {
         self.scale
     }
 
-    /// Watch GPU load and present cost; step the frame rate down under
-    /// pressure and back up when the machine is idle.
+    // Adjust FPS scale based on GPU load and frame time.
     pub fn feed(&mut self, gpu_busy: Option<f64>, frame_cost: Duration, frame_period: Duration) {
         let Some(last) = self.last_adjust else {
             self.last_adjust = Some(Instant::now());
@@ -124,9 +118,7 @@ impl Governor {
     }
 }
 
-/// Returns `true` when the workstation is locked, a screensaver is active, or
-/// the display session is not present, or when `wallpaper_hwnd` is completely
-/// covered by an opaque top-level window on its monitor.
+// True when locked/away or a zoomed opaque window fully covers the monitor.
 pub(crate) fn is_hwnd_occluded(wallpaper_hwnd: HWND) -> bool {
     // SAFETY: Read-only shell notification state and Win32 window queries.
     unsafe {

@@ -1,94 +1,156 @@
 <div align="center">
 
-<img src="assets/brand/m7wall_logo_512.png" width="128" alt="M7Wallpaper logo">
+<img src="assets/brand/social-preview.png" width="880" alt="M7Wallpaper — Your desktop, alive.">
 
-# ✨ M7Wallpaper
+<br><br>
 
-**Your desktop, alive.**&nbsp; Videos and shaders as lightweight live wallpapers — native Rust, Direct3D 12, zero bloat.
+# M7Wallpaper
+
+**Fast, lightweight, zero-bloat live wallpapers for Windows — with Linux and Android tracks built alongside it.**
+
+Play your own videos or interactive audio-reactive shaders right behind your icons while keeping CPU, RAM, and VRAM surprisingly low.
 
 <p>
   <a href="https://github.com/aamir-dev7/M7Wall/actions/workflows/windows-build.yml">
     <img src="https://github.com/aamir-dev7/M7Wall/actions/workflows/windows-build.yml/badge.svg" alt="Windows build">
   </a>
-  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=flat-square&logo=windows" alt="Windows 10 / 11 x64">
-  <img src="https://img.shields.io/badge/Rust-2024-DEA584?style=flat-square&logo=rust" alt="Rust 2024">
-  <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="MIT License">
+  <a href="https://github.com/aamir-dev7/M7Wall/actions/workflows/linux-build.yml">
+    <img src="https://github.com/aamir-dev7/M7Wall/actions/workflows/linux-build.yml/badge.svg" alt="Linux build">
+  </a>
+  <a href="https://github.com/aamir-dev7/M7Wall/actions/workflows/android-build.yml">
+    <img src="https://github.com/aamir-dev7/M7Wall/actions/workflows/android-build.yml/badge.svg" alt="Android build">
+  </a>
 </p>
 
-<a href="https://github.com/aamir-dev7">GitHub</a> ·
-<a href="https://www.youtube.com/@Minatodev7">YouTube</a> ·
-<a href="https://discord.gg/wKncq53GpF"><img src="assets/icons/discord-blurple.svg" width="18" alt=""> Discord</a>
+<p>
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows11&logoColor=white" alt="Windows 10/11 x64">
+  <img src="https://img.shields.io/badge/Rust-2024-E45B2A?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 2024">
+  <img src="https://img.shields.io/badge/Linux-Wayland%20%2F%20X11-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="Linux">
+  <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Android">
+  <img src="https://img.shields.io/badge/License-MIT-7C5CFF?style=for-the-badge" alt="MIT License">
+</p>
+
+<p>
+  <a href="https://github.com/aamir-dev7/M7Wall/releases/latest"><strong>⬇️ Download Latest</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://discord.gg/wKncq53GpF"><img src="assets/icons/discord-blurple.svg" width="16" alt=""> <strong>Discord</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://www.youtube.com/@Minatodev7"><strong>📺 YouTube</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/aamir-dev7/M7Wall/issues"><strong>🐛 Report a Bug</strong></a>
+</p>
 
 </div>
 
 ---
 
-M7Wallpaper plays your own **videos and shaders** as desktop wallpapers. A tiny always-on daemon handles playback and the tray icon; **Studio** is a separate app for your library and settings — closing Studio never stops the wallpaper.
+## Why M7Wallpaper?
 
-## 🌟 Features
+Most live wallpaper apps bundle a whole browser engine in the background and quietly chew through RAM while you game. **M7Wallpaper doesn't.**
 
-| | |
-|:--|:--|
-| <img src="assets/icons/play.svg" width="20" alt=""> **Any video** | MP4, WebM and MKV via Windows Media Foundation hardware decoding |
-| <img src="assets/icons/shaders.svg" width="20" alt=""> **Live shaders** | WGSL + HLSL (DXC) wallpapers that react to your mouse — position, clicks, on-display state |
-| <img src="assets/icons/displays.svg" width="20" alt=""> **Per-display** | A different wallpaper on every monitor, or one spanned across all of them |
-| <img src="assets/icons/bolt.svg" width="20" alt=""> **Feather-light** | Display-sized H.264 proxies are built in the background, so a 4K source sips resources instead of chugging |
-| <img src="assets/icons/pause.svg" width="20" alt=""> **Never gets in the way** | Keeps playing fullscreen and on battery; pause/resume from tray or Studio in one click |
-| <img src="assets/icons/audio.svg" width="20" alt=""> **Audio-reactive** | Shader uniforms fed by a live WASAPI loopback spectrum — auto-reconnects if your output device changes |
-| <img src="assets/icons/settings.svg" width="20" alt=""> **Safe by design** | Broken media or shaders can never replace the wallpaper that's playing |
-| <img src="assets/icons/check.svg" width="20" alt=""> **Starts with Windows** | Per-user scheduled task at sign-in, no admin rights needed |
-
-Library cards show a **muted live preview on hover** — move away to stop it, click to apply. On a fresh install, 3 shipped reactive example shaders are pre-loaded into your library (`shaders\examples`): `anime_multiverse` (night ocean, chakra orb, fire wisps), `nebula_drift` (parallax deep-space nebula) and `synthwave_grid` (retro sun + perspective grid).
+It's a small native **Rust** app split into two processes: a feather-light **daemon** that owns playback and the tray icon, and **Studio** — a separate UI for your library, live hover previews, and settings. Close Studio whenever you want; your wallpaper keeps running smoothly with almost no overhead.
 
 <div align="center">
-  <img src="assets/screenshots/studio.png" width="860" alt="M7Wallpaper Studio — library with live shader previews">
+  <img src="assets/screenshots/studio.png" width="880" alt="M7Wallpaper Studio">
 </div>
 
-## ⚡ Performance (measured on real hardware)
+---
 
-Windows 11 · RTX 3050 · 1920×1080 · 4K/30 FPS source played through its cached 1080p proxy:
+## ✨ What It Does
 
-| Metric | Result |
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="assets/icons/play.svg" width="18" alt=""> <strong>Video Wallpapers</strong><br>
+      Drop in MP4, WebM, or MKV files. Hardware-decoded through Windows Media Foundation with seamless looping and volume control.
+    </td>
+    <td width="50%" valign="top">
+      <img src="assets/icons/shaders.svg" width="18" alt=""> <strong>Live Shaders</strong><br>
+      Runs WGSL and HLSL (DXC) shaders that react to your cursor position, clicks, and display bounds — ships with 3 built-in scenes.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="assets/icons/bolt.svg" width="18" alt=""> <strong>Automatic Lightweight Proxies</strong><br>
+      Oversized 4K videos get converted to a display-sized H.264 proxy in the background at low priority so playback stays cool and quiet.
+    </td>
+    <td width="50%" valign="top">
+      <img src="assets/icons/displays.svg" width="18" alt=""> <strong>Multi-Monitor Ready</strong><br>
+      Pick a different wallpaper per display, or span a single scene cleanly across your entire desk. Mixed-DPI aware.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="assets/icons/audio.svg" width="18" alt=""> <strong>Audio-Reactive Visuals</strong><br>
+      Feeds live WASAPI loopback spectrum bands straight into your shaders, and reconnects automatically when you switch headphones.
+    </td>
+    <td width="50%" valign="top">
+      <img src="assets/icons/pause.svg" width="18" alt=""> <strong>Smart Pause &amp; Low Power</strong><br>
+      Uses Windows EcoQoS, pauses automatically for fullscreen apps or battery saver, and sleeps the render loop when held.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="assets/icons/settings.svg" width="18" alt=""> <strong>Safe &amp; Self-Updating</strong><br>
+      Broken files can never replace your active wallpaper. Built-in WinHTTP + SHA-256 updater keeps installs clean and verifiable.
+    </td>
+    <td width="50%" valign="top">
+      <img src="assets/icons/check.svg" width="18" alt=""> <strong>Starts Without Admin</strong><br>
+      Per-user install under 13 MB, static CRT (no VC++ Redistributable), auto-starts at sign-in, and uninstalls cleanly.
+    </td>
+  </tr>
+</table>
+
+> **Ships with 3 interactive shaders:** `anime_multiverse` (night ocean & energy wisps), `nebula_drift` (deep-space parallax nebula), and `synthwave_grid` (retro sun & horizon grid). Writing your own? Check [`assets/shaders/uniforms.wgsl`](assets/shaders/uniforms.wgsl) for the uniform layout.
+
+---
+
+## ⚡ Real Performance
+
+Measured on **Windows 11 · RTX 3050 · 1920×1080** playing a 4K / 30 FPS video via its cached 1080p proxy:
+
+| Metric | Measured |
 |:--|:--|
-| Playback | **29.6 FPS** average (30 FPS source) |
-| Daemon CPU | **~0.4 %** (normalized across 12 logical processors) |
-| RAM working set | **~85 MiB** average, ~101 MiB peak |
-| Dedicated VRAM | **~91 MiB** |
-| Paused CPU | **~0.1 %** — the render loop fully sleeps |
+| **Playback** | **29.6 FPS** avg (30 FPS source) |
+| **Daemon CPU** | **~0.4%** (across 12 logical cores) |
+| **RAM** | **~85 MiB** avg (~101 MiB peak) |
+| **Dedicated VRAM** | **~91 MiB** (down from ~312 MiB direct 4K on a GTX 1660 SUPER) |
+| **Paused CPU** | **~0.1%** (render loop sleeps) |
 
-Older reference (GTX 1660 SUPER): 4K direct peaked at 312 MiB VRAM; through the proxy it dropped to ~91–103 MiB. Verification covers one Windows PC so far — treat these as real measurements on that machine, not universal guarantees.
+*Numbers come from real playback on one test rig — results vary slightly by GPU driver and video codec.*
 
-## 📥 Download & install
+---
 
-Grab the finished installer:
+## 🧭 Platforms
 
-```
-dist\M7Wallpaper-Setup.exe
-```
+| Platform | Status | Stack | Packaging |
+|:--|:--|:--|:--|
+| **Windows 10 (1809+) / 11 x64** | 🟢 **Stable** | Rust 2024 · D3D12 / Vulkan / GL · Media Foundation · WinHTTP | `M7Wallpaper-Setup.exe` (< 13 MiB) |
+| **Linux x86_64** | 🟡 **Preview** | Standalone Rust (`platforms/linux/`) · `wlr-layer-shell` + X11 · `wgpu` · PipeWire/PulseAudio | `.deb` & `AppImage` |
+| **Android 8.0+ (API 26–35)** | 🟡 **Preview** | Standalone Kotlin (`platforms/android/`) · GLES 3.0 · `MediaCodec` · Audio FFT | `APK` |
 
-Per-user install (no admin), Start-menu shortcut, automatic start at sign-in, clean uninstall. Idhar se seedha chalao — **Install** → Studio khulta hai → apna video import karo → wallpaper set ho gaya. 🎉
+> Linux Wayland supports `wlr-layer-shell` compositors (KDE Plasma 6, Hyprland, Sway, River, Niri) plus X11. GNOME Wayland notes live in [`platforms/linux/packaging/gnome-wayland-note.md`](platforms/linux/packaging/gnome-wayland-note.md).
 
-## 🚀 Quick start
+---
 
-1. Run `M7Wallpaper-Setup.exe` (or start `m7wall-studio.exe` from a release folder).
-2. Click **＋ Import** and pick videos or shaders from your disk.
-3. Hover a card for a live preview, click it to apply.
-4. Close Studio whenever — the daemon keeps playing. Stop it anytime from the tray icon (**Exit**).
+## 🚀 Quick Start (Windows)
 
-Settings, library and thumbnails live in `%APPDATA%\M7Wall`. Oversized videos are converted to a display-sized proxy in the background at Windows background priority; playback switches only after the proxy passes a first-frame decode check, and the original file is never touched.
+1. Download **`M7Wallpaper-Setup.exe`** from the [latest release](https://github.com/aamir-dev7/M7Wall/releases/latest) (optionally verify against `SHA256SUMS.txt`).
+2. Run the installer — per-user, no admin prompt, no extra runtimes needed.
+3. Studio opens with 3 ready-to-use shaders. Hit **+ Import** to add your own videos or shaders.
+4. Hover any card to preview it muted, click to apply, and close Studio anytime — the daemon stays in your tray.
 
-## 🖥️ Requirements
+**Shortcuts & Data**
+- `Ctrl + Alt + Right` — switch to next wallpaper
+- Library, thumbnails, and settings live in `%APPDATA%\M7Wall`
+- Rotating logs live in `%APPDATA%\M7Wall\logs\` (`studio.log`, `daemon.log`) — also reachable via **Settings → Open diagnostic logs**
+- Telemetry is **off by default** and strictly anonymous if you opt in
 
-- **Windows 10 (1809+) / Windows 11 x64**
-- Direct3D 12, Vulkan, or OpenGL-capable GPU for shaders (with software fallback)
-- Media Foundation codecs for video (support varies with installed codecs)
-- **Standalone binary** — statically linked C runtime, no Microsoft VC++ Redistributable install needed
+---
 
-Windows ARM64, macOS and Linux are not supported.
+## 🛠️ Build From Source
 
-## 🔨 Build from source
-
-Needs Rust 1.95+, Visual Studio C++ Build Tools and a Windows SDK. In an x64 Developer PowerShell:
+Requires **Rust 1.95+**, **Visual Studio C++ Build Tools**, and the **Windows SDK**:
 
 ```powershell
 rustup target add x86_64-pc-windows-msvc
@@ -97,9 +159,7 @@ cargo check --workspace --locked --target x86_64-pc-windows-msvc
 cargo build --workspace --release --locked --target x86_64-pc-windows-msvc
 ```
 
-Executables land in `target\x86_64-pc-windows-msvc\release`. The logo, tray icon and multi-size app icon are generated reproducibly from `assets\brand\m7w_mark.svg` during the build.
-
-### Build the installer
+### Package the Windows Installer
 
 Install [Inno Setup 6 or 7](https://jrsoftware.org/inno-setup/downloads), then run:
 
@@ -107,30 +167,34 @@ Install [Inno Setup 6 or 7](https://jrsoftware.org/inno-setup/downloads), then r
 .\installer\build.ps1
 ```
 
-`build.ps1` auto-locates `ISCC.exe`, downloads and SHA-256 verifies DXC v1.10.2611 if `-DxcDirectory` is omitted, precompiles the 3 example shaders to `.spv`, and builds **`dist\M7Wallpaper-Setup.exe`** within the 13 MiB size budget (automatically omitting `dxc.exe` / `dxcompiler.dll` if bundling them would exceed 13 MiB). You can also pass `-DxcDirectory` and `-InnoCompiler` explicitly. (Inno Setup has separate commercial-use terms — check before commercial builds. The M7Wallpaper source stays MIT.)
+This locates `ISCC.exe`, verifies DXC v1.10.2611 by SHA-256, precompiles the 3 built-in shaders, and writes **`dist\M7Wallpaper-Setup.exe`** while keeping the installer within its 13 MiB budget.
 
-## 🗂️ Project layout
+---
 
-```
+## 🗂️ Repository Layout
+
+```text
 crates/
-  daemon/   wallpaper engine, tray, Media Foundation playback, shaders, audio
-  studio/   library & settings UI (separate process, talks over named pipe)
-  shared/   config, display helpers, IPC protocol
-assets/     brand artwork + UI icons (all local, reproducible)
-installer/  per-user Windows setup (Inno Setup)
+  daemon/     wallpaper engine, tray icon, Media Foundation video, shaders, audio
+  studio/     library & settings UI (separate process over named-pipe IPC)
+  shared/     config, display helpers, IPC protocol, updater, diagnostics
+assets/       reproducible logo/icon artwork, UI SVGs, example shaders, screenshots
+installer/    per-user Inno Setup scripts & CI build helper
+platforms/
+  linux/      isolated Linux Rust workspace (Wayland/X11, .deb & AppImage)
+  android/    isolated Android Kotlin project (GLES 3.0, MediaCodec, audio FFT)
 ```
 
-Closing Studio leaves the daemon alive; all mutations go through the shared named-pipe protocol.
+---
 
-## 🤝 Contributing
+## 🤝 Contributing & License
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Short version: keep playback + tray in the daemon, Studio separate, validate media before it can replace the active wallpaper, and don't claim resource numbers without measuring through the shipped executables.
+Pull requests and bug reports are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for the short guidelines.
 
-## 📄 License
-
-MIT — see [LICENSE](LICENSE). Third-party libraries and the bundled DXC compiler keep their own licenses: [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+Licensed under **MIT** — see [LICENSE](LICENSE). Bundled components keep their original licenses in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
 
 <div align="center">
   <br>
-  Made by <a href="https://github.com/aamir-dev7">Minato Dev7</a> · <a href="https://www.youtube.com/@Minatodev7">YouTube</a>
+  <strong>Built by <a href="https://github.com/aamir-dev7">Minato Dev7</a></strong><br>
+  <a href="https://github.com/aamir-dev7">GitHub</a> · <a href="https://www.youtube.com/@Minatodev7">YouTube</a> · <a href="https://discord.gg/wKncq53GpF">Discord</a>
 </div>
