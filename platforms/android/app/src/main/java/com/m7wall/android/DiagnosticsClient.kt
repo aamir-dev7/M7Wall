@@ -138,7 +138,7 @@ object DiagnosticsClient {
             .put("primary_res", strVal(primaryRes))
             .put("fps_mode", strVal(fpsMode))
             .put("scaling_mode", strVal(scalingMode))
-            .put("audio_reactive", JSONObject().put("booleanValue", config.audioReactive))
+            .put("audio_reactive", JSONObject().put("booleanValue", false))
             .put("has_video", JSONObject().put("booleanValue", hasVideo))
             .put("has_shader", JSONObject().put("booleanValue", hasShader))
 

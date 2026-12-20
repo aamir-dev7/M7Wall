@@ -2,7 +2,6 @@ package com.m7wall.android
 
 import android.content.Context
 import android.graphics.SurfaceTexture
-import android.media.AudioAttributes
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
@@ -100,7 +99,7 @@ class VideoSurfaceRenderer(private val context: Context) {
     }
 
     // Full reset of the video output; used when the decoder keeps failing.
-    fun recover(source: String, muted: Boolean) {
+    fun recover(source: String) {
         Log.d(tag, "recovering video pipeline")
         stopPlayer()
         releaseOutput()
@@ -112,12 +111,11 @@ class VideoSurfaceRenderer(private val context: Context) {
             setOnFrameAvailableListener({ frameAvailable = true }, Handler(Looper.getMainLooper()))
         }
         surface = Surface(surfaceTexture)
-        prepare(source, muted)
+        prepare(source)
     }
 
-    fun prepare(source: String, muted: Boolean) {
+    fun prepare(source: String) {
         if (source == activeSource && mediaPlayer != null) {
-            setMuted(muted)
             return
         }
         stopPlayer()
@@ -125,16 +123,10 @@ class VideoSurfaceRenderer(private val context: Context) {
         lastError = null
         videoRotationDegrees = readVideoRotation(source)
         val targetSurface = surface ?: return
-        Log.d(tag, "prepare source=$source muted=$muted rotation=$videoRotationDegrees")
+        Log.d(tag, "prepare source=$source rotation=$videoRotationDegrees")
         try {
             val mp = MediaPlayer().apply {
                 setSurface(targetSurface)
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                        .build()
-                )
                 if (source.startsWith("content://") || source.startsWith("file://")) {
                     setDataSource(context, Uri.parse(source))
                 } else {
@@ -142,8 +134,8 @@ class VideoSurfaceRenderer(private val context: Context) {
                     if (!file.isFile) throw IllegalStateException("Video file unavailable")
                     setDataSource(file.absolutePath)
                 }
-                val vol = if (muted) 0f else 1f
-                setVolume(vol, vol)
+                // Live wallpapers are strictly silent.
+                setVolume(0f, 0f)
                 // Completion-based loop is gentler than isLooping on some decoders.
                 setOnCompletionListener { player ->
                     if (mediaPlayer !== player) return@setOnCompletionListener
@@ -175,6 +167,15 @@ class VideoSurfaceRenderer(private val context: Context) {
                         this@VideoSurfaceRenderer.videoWidth = player.videoWidth
                         this@VideoSurfaceRenderer.videoHeight = player.videoHeight
                     }
+                    // Keep wallpapers silent and avoid holding audio tracks on media-capable players.
+                    runCatching { player.setVolume(0f, 0f) }
+                    runCatching {
+                        player.trackInfo.forEachIndexed { index, info ->
+                            if (info.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) {
+                                runCatching { player.deselectTrack(index) }
+                            }
+                        }
+                    }
                     if (!paused) {
                         player.start()
                     }
@@ -187,11 +188,6 @@ class VideoSurfaceRenderer(private val context: Context) {
             lastError = WallpaperStore.redactUserText(ex.message ?: "Video unavailable")
             stopPlayer()
         }
-    }
-
-    fun setMuted(muted: Boolean) {
-        val vol = if (muted) 0f else 1f
-        runCatching { mediaPlayer?.setVolume(vol, vol) }
     }
 
     // Called when the screen turns back on so playback starts from the beginning.

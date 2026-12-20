@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="m7_bg">#0B0D14</color>
+    <color name="m7_icon_bg">#0B0B11</color>
     <color name="m7_surface">#10131E</color>
     <color name="m7_card">#171B2A</color>
     <color name="m7_accent">#7C3AED</color>

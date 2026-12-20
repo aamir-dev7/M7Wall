@@ -224,7 +224,7 @@ class WallpaperStore(private val context: Context) {
             appendLine("GPU Vendor  : ${getGpuVendor()}")
             appendLine(
                 "Settings    : fps=${config.fpsMode}, scaling=${config.scalingMode}, " +
-                    "audio=${config.audioReactive}, batteryPause=${config.pauseOnBatterySaver}"
+                    "batteryPause=${config.pauseOnBatterySaver}"
             )
             appendLine("Library     : ${config.library.size} items")
             appendLine("Last Error  : $err")
@@ -313,9 +313,6 @@ class WallpaperStore(private val context: Context) {
                 shaderSpeed = if (config.shaderSpeed.isFinite()) {
                     config.shaderSpeed.coerceIn(0.1f, 3.0f)
                 } else 1.0f,
-                audioGain = if (config.audioGain.isFinite()) {
-                    config.audioGain.coerceIn(0.0f, 3.0f)
-                } else 1.0f,
                 library = cleaned,
             )
         }
@@ -340,10 +337,7 @@ class WallpaperStore(private val context: Context) {
                 .put("scalingMode", config.scalingMode.name)
                 .put("shaderSpeed", config.shaderSpeed.toDouble())
                 .put("tintColor", config.tintColor)
-                .put("muted", config.muted)
                 .put("pauseOnBatterySaver", config.pauseOnBatterySaver)
-                .put("audioReactive", config.audioReactive)
-                .put("audioGain", config.audioGain.toDouble())
                 .put("autoUpdate", config.autoUpdate)
                 .put("diagnosticsEnabled", config.diagnosticsEnabled)
                 .put("diagnosticsPromptShown", config.diagnosticsPromptShown)
@@ -381,10 +375,7 @@ class WallpaperStore(private val context: Context) {
                         }.getOrDefault(ScalingMode.FILL),
                         shaderSpeed = root.optDouble("shaderSpeed", 1.0).toFloat(),
                         tintColor = root.optInt("tintColor", 0xFFFFFFFF.toInt()),
-                        muted = root.optBoolean("muted", true),
                         pauseOnBatterySaver = root.optBoolean("pauseOnBatterySaver", true),
-                        audioReactive = root.optBoolean("audioReactive", false),
-                        audioGain = root.optDouble("audioGain", 1.0).toFloat(),
                         autoUpdate = root.optBoolean("autoUpdate", true),
                         diagnosticsEnabled = root.optBoolean("diagnosticsEnabled", false),
                         diagnosticsPromptShown = root.optBoolean("diagnosticsPromptShown", false),

@@ -1,22 +1,17 @@
 package com.m7wall.android
 
-import android.Manifest
-import android.app.Activity
 import android.app.WallpaperManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.media.projection.MediaProjectionManager
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.text.TextUtils
@@ -55,7 +50,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var libraryContainer: LinearLayout
     private lateinit var statusLabel: TextView
     private lateinit var errorBanner: TextView
-    private lateinit var audioSwitch: Switch
     private lateinit var scalingChips: LinearLayout
     private lateinit var fpsChips: LinearLayout
 
@@ -65,14 +59,16 @@ class MainActivity : AppCompatActivity() {
     private var settingsOpen = false
 
     private var updateBanner: LinearLayout? = null
+    private var updateStatusLabel: TextView? = null
     private var updateText: TextView? = null
     private var updateActionBtn: Button? = null
     private var updateOpenBtn: Button? = null
     private var checkUpdatesBtn: Button? = null
     private var updateMessage: String? = null
+    private var updateStatusMessage: String? = null
+    private var updateStatusColorRes: Int = R.color.m7_muted
 
     private var favoritesOnly = false
-    private var suppressAudioToggle = false
     private var updateBusy = false
     private var pendingUpdate: UpdateChecker.UpdateInfo? = null
     private var downloadedApk: File? = null
@@ -91,47 +87,6 @@ class MainActivity : AppCompatActivity() {
         registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
             if (!uris.isNullOrEmpty()) importUris(uris, WallpaperKind.SHADER)
         }
-
-    private val audioProjectionLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            val svc = Intent(this, AudioCaptureService::class.java).apply {
-                action = AudioCaptureService.ACTION_START
-                putExtra(AudioCaptureService.EXTRA_RESULT_CODE, result.resultCode)
-                putExtra(AudioCaptureService.EXTRA_RESULT_DATA, result.data)
-            }
-            ContextCompat.startForegroundService(this, svc)
-            config = config.copy(audioReactive = true)
-            store.save(config)
-            statusLabel.text = "Audio capture running"
-        } else {
-            setAudioSwitchSilently(false)
-            config = config.copy(audioReactive = false)
-            store.save(config)
-            statusLabel.text = "Audio capture cancelled"
-        }
-    }
-
-    private val notificationPermLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { /* Notification is optional; the capture service still runs without it. */ }
-
-    private val recordPermLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
-            AudioReactiveBridge.startVisualizerFallback()
-            config = config.copy(audioReactive = true)
-            store.save(config)
-            statusLabel.text = "Visualizer fallback active"
-        } else {
-            setAudioSwitchSilently(false)
-            config = config.copy(audioReactive = false)
-            store.save(config)
-            statusLabel.text = "Permission denied; audio off"
-        }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -180,18 +135,6 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshErrorBanner()
-        if (::audioSwitch.isInitialized && config.audioReactive) {
-            val stillRunning = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                AudioReactiveBridge.isCaptureActive()
-            } else {
-                true
-            }
-            if (!stillRunning) {
-                setAudioSwitchSilently(false)
-                config = config.copy(audioReactive = false)
-                store.save(config)
-            }
-        }
     }
 
     override fun onDestroy() {
@@ -313,30 +256,8 @@ class MainActivity : AppCompatActivity() {
         fpsChips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         card.addView(fpsChips)
         renderFpsChips()
-        card.addView(spacer(6))
-
-        val audioRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        audioRow.addView(text("Audio reactive", 12f, R.color.m7_muted),
-            LinearLayout.LayoutParams(0, -2, 1f))
-        audioSwitch = Switch(this).apply {
-            isChecked = config.audioReactive
-            setOnCheckedChangeListener { _, checked ->
-                if (!suppressAudioToggle) handleAudioToggle(checked)
-            }
-        }
-        audioRow.addView(audioSwitch)
-        card.addView(audioRow)
-        card.addView(SeekBar(this).apply {
-            max = 30
-            progress = (config.audioGain * 10f).toInt().coerceIn(0, 30)
-            setOnSeekBarChangeListener(simpleSeek { value ->
-                config = config.copy(audioGain = value / 10f)
-                store.save(config)
-            })
-        })
+        card.addView(spacer(4))
+        card.addView(text("Wallpapers play silently (audio disabled).", 11f, R.color.m7_muted))
         return card
     }
 
@@ -711,50 +632,6 @@ class MainActivity : AppCompatActivity() {
         }.getOrDefault(false)
     }
 
-    private fun setAudioSwitchSilently(checked: Boolean) {
-        if (!::audioSwitch.isInitialized) return
-        suppressAudioToggle = true
-        audioSwitch.isChecked = checked
-        suppressAudioToggle = false
-    }
-
-    // ---------------------------------------------------------------- audio
-
-    private fun handleAudioToggle(enable: Boolean) {
-        if (!enable) {
-            stopService(Intent(this, AudioCaptureService::class.java).apply {
-                action = AudioCaptureService.ACTION_STOP
-            })
-            AudioReactiveBridge.stopVisualizerFallback()
-            config = config.copy(audioReactive = false)
-            store.save(config)
-            statusLabel.text = "Audio off"
-            return
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            audioProjectionLauncher.launch(mgr.createScreenCaptureIntent())
-        } else {
-            val hasPerm = ContextCompat.checkSelfPermission(
-                this, Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-            if (hasPerm) {
-                AudioReactiveBridge.startVisualizerFallback()
-                config = config.copy(audioReactive = true)
-                store.save(config)
-                statusLabel.text = "Visualizer fallback active"
-            } else {
-                recordPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-            }
-        }
-    }
-
     // ---------------------------------------------------------------- settings
 
     private fun openSettings() {
@@ -897,10 +774,20 @@ class MainActivity : AppCompatActivity() {
             config = config.copy(autoUpdate = it)
             store.save(config)
         })
-        checkUpdatesBtn = secondaryButton("Check for updates") { runUpdateCheck(manual = true) }
+        checkUpdatesBtn = secondaryButton(if (updateBusy) "Checking…" else "Check for updates") {
+            runUpdateCheck(manual = true)
+        }.apply {
+            isEnabled = !updateBusy
+        }
         checkUpdatesBtn?.let {
             updates.addView(it, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
         }
+        val initialStatus = updateStatusMessage
+            ?: "Installed: v${UpdateChecker.currentVersionName(this)}"
+        updateStatusLabel = text(initialStatus, 11f, updateStatusColorRes).apply {
+            setPadding(dp(2), dp(6), dp(2), 0)
+        }
+        updateStatusLabel?.let { updates.addView(it) }
         updateBanner = cardContainer(highlighted = true).apply {
             visibility = if (pendingUpdate != null) View.VISIBLE else View.GONE
         }
@@ -1016,7 +903,11 @@ class MainActivity : AppCompatActivity() {
         if (updateBusy) return
         updateBusy = true
         checkUpdatesBtn?.isEnabled = false
-        if (manual) statusLabel.text = "Checking GitHub releases…"
+        checkUpdatesBtn?.text = "Checking…"
+        if (manual) {
+            statusLabel.text = "Checking GitHub releases…"
+            setUpdateStatus("Checking GitHub releases…", R.color.m7_muted)
+        }
         val appCtx = applicationContext
         Thread({
             val result = UpdateChecker.checkLatest(appCtx)
@@ -1024,6 +915,7 @@ class MainActivity : AppCompatActivity() {
                 updateBusy = false
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 checkUpdatesBtn?.isEnabled = true
+                checkUpdatesBtn?.text = "Check for updates"
                 when (result) {
                     is UpdateChecker.CheckResult.Available -> {
                         if (!manual && UpdateChecker.recentlyFailed(appCtx, result.info.version)) {
@@ -1031,6 +923,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         pendingUpdate = result.info
                         downloadedApk = null
+                        setUpdateStatus("Update v${result.info.version} available", R.color.m7_ok)
                         setUpdateMessage("Update available: v${result.info.version} (${result.info.assetName})")
                         updateActionBtn?.text = "Download & Install"
                         updateActionBtn?.isEnabled = true
@@ -1038,12 +931,20 @@ class MainActivity : AppCompatActivity() {
                         statusLabel.text = "Update v${result.info.version} available"
                     }
                     is UpdateChecker.CheckResult.UpToDate -> {
+                        val ver = UpdateChecker.currentVersionName(appCtx)
                         if (manual) {
-                            statusLabel.text = "Up to date (v${UpdateChecker.currentVersionName(appCtx)})"
+                            statusLabel.text = "Up to date (v$ver)"
+                            setUpdateStatus("✓ You are up to date (v$ver)", R.color.m7_ok)
+                        } else if (updateStatusMessage == null) {
+                            setUpdateStatus("✓ Up to date (v$ver)", R.color.m7_ok)
                         }
                     }
                     is UpdateChecker.CheckResult.Error -> {
-                        if (manual) statusLabel.text = "Update check failed: ${result.message}"
+                        if (manual) {
+                            val msg = "Update check failed: ${result.message}"
+                            statusLabel.text = msg
+                            setUpdateStatus(msg, R.color.m7_warn)
+                        }
                     }
                 }
             }
@@ -1057,6 +958,7 @@ class MainActivity : AppCompatActivity() {
         checkUpdatesBtn?.isEnabled = false
         val appCtx = applicationContext
         UpdateChecker.recordAttempt(appCtx, info.version)
+        setUpdateStatus("Downloading v${info.version}…", R.color.m7_muted)
         Thread({
             try {
                 val file = UpdateChecker.downloadAndVerify(appCtx, info) { done, total ->
@@ -1075,6 +977,7 @@ class MainActivity : AppCompatActivity() {
                     updateActionBtn?.isEnabled = true
                     updateActionBtn?.text = "Install Update"
                     checkUpdatesBtn?.isEnabled = true
+                    setUpdateStatus("✓ Download verified (SHA-256). Ready to install.", R.color.m7_ok)
                     setUpdateMessage("v${info.version} verified (SHA-256). Ready to install.")
                     triggerApkInstall(file)
                 }
@@ -1085,6 +988,7 @@ class MainActivity : AppCompatActivity() {
                     updateActionBtn?.isEnabled = true
                     checkUpdatesBtn?.isEnabled = true
                     val msg = e.message?.take(120) ?: "Download failed"
+                    setUpdateStatus("Update failed: $msg", R.color.m7_warn)
                     setUpdateMessage("Update failed: $msg")
                     statusLabel.text = "Update failed: $msg"
                 }
@@ -1097,14 +1001,30 @@ class MainActivity : AppCompatActivity() {
         updateText?.text = message
     }
 
+    private fun setUpdateStatus(message: String, colorRes: Int) {
+        updateStatusMessage = message
+        updateStatusColorRes = colorRes
+        updateStatusLabel?.text = message
+        updateStatusLabel?.setTextColor(getColor(colorRes))
+    }
+
     private fun triggerApkInstall(file: File) {
         when (val res = UpdateChecker.installApk(this, file)) {
-            is UpdateChecker.InstallResult.Launched -> statusLabel.text = "Installer opened"
+            is UpdateChecker.InstallResult.Launched -> {
+                statusLabel.text = "Installer opened"
+                setUpdateStatus("Installer opened", R.color.m7_ok)
+            }
             is UpdateChecker.InstallResult.NeedsPermission -> {
-                statusLabel.text = "Allow 'Install unknown apps', then tap Install Update"
+                val msg = "Allow 'Install unknown apps', then tap Install Update"
+                statusLabel.text = msg
+                setUpdateStatus(msg, R.color.m7_warn)
                 toast("Enable Install unknown apps for M7Wallpaper")
             }
-            is UpdateChecker.InstallResult.Error -> statusLabel.text = "Install failed: ${res.message}"
+            is UpdateChecker.InstallResult.Error -> {
+                val msg = "Install failed: ${res.message}"
+                statusLabel.text = msg
+                setUpdateStatus(msg, R.color.m7_warn)
+            }
         }
     }
 

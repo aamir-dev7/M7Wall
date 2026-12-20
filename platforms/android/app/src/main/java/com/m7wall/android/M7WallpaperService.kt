@@ -25,7 +25,6 @@ class M7WallpaperService : WallpaperService() {
 
     private inner class M7Engine : Engine() {
         private lateinit var store: WallpaperStore
-        private val engineToken = System.identityHashCode(this)
         private var renderThread: RenderThread? = null
         private var receiverRegistered = false
 
@@ -68,7 +67,7 @@ class M7WallpaperService : WallpaperService() {
         override fun onSurfaceCreated(holder: SurfaceHolder) {
             super.onSurfaceCreated(holder)
             stopRenderThread()
-            renderThread = RenderThread(applicationContext, store, holder, engineToken).apply {
+            renderThread = RenderThread(applicationContext, store, holder).apply {
                 setVisible(isVisible)
                 start()
             }
@@ -81,7 +80,6 @@ class M7WallpaperService : WallpaperService() {
 
         override fun onVisibilityChanged(visible: Boolean) {
             super.onVisibilityChanged(visible)
-            AudioReactiveBridge.setEngineVisible(engineToken, visible)
             renderThread?.setVisible(visible)
         }
 
@@ -103,7 +101,6 @@ class M7WallpaperService : WallpaperService() {
         }
 
         override fun onDestroy() {
-            AudioReactiveBridge.setEngineVisible(engineToken, false)
             stopRenderThread()
             store.removeListener(configListener)
             store.close()
@@ -125,7 +122,6 @@ class M7WallpaperService : WallpaperService() {
         private val context: Context,
         private val store: WallpaperStore,
         private val holder: SurfaceHolder,
-        private val engineToken: Int,
     ) : Thread("m7wall-gl-render") {
 
         private val lock = ReentrantLock()
@@ -236,7 +232,7 @@ class M7WallpaperService : WallpaperService() {
             var fastStreak = 0
             var governorCap = 60
             val tintRgb = floatArrayOf(1f, 1f, 1f)
-            val audioBands = floatArrayOf(0f, 0f, 0f, 0f)
+            val silentAudio = floatArrayOf(0f, 0f, 0f, 0f)
             var startNanos = System.nanoTime()
             var surfaceLost = false
             var videoRetryCount = 0
@@ -252,7 +248,6 @@ class M7WallpaperService : WallpaperService() {
                     // Sleep on condition while hidden or screen-off (0 CPU wakeups).
                     if (!isVisibleNow || !screenOn || batteryPaused) {
                         videoRenderer.setPaused(true)
-                        AudioReactiveBridge.setEngineVisible(engineToken, false)
                         lock.withLock {
                             while (running && (!visible || !powerManager.isInteractive ||
                                     (config.pauseOnBatterySaver && powerManager.isPowerSaveMode))) {
@@ -276,7 +271,6 @@ class M7WallpaperService : WallpaperService() {
                         continue
                     }
 
-                    AudioReactiveBridge.setEngineVisible(engineToken, true)
                     if (configDirty) {
                         config = store.load()
                         configDirty = false
@@ -293,7 +287,7 @@ class M7WallpaperService : WallpaperService() {
                         videoEverDrew = false
                         if (active.kind == WallpaperKind.VIDEO && source != null) {
                             isVideo = true
-                            videoRenderer.prepare(source, config.muted)
+                            videoRenderer.prepare(source)
                             store.setLastError(videoRenderer.lastError)
                         } else {
                             isVideo = false
@@ -319,7 +313,6 @@ class M7WallpaperService : WallpaperService() {
                     val elapsed = ((frameStart - startNanos) / 1_000_000_000.0).toFloat() * config.shaderSpeed
                     val swapped: Boolean
                     if (isVideo) {
-                        videoRenderer.setMuted(config.muted)
                         videoRenderer.setPaused(false)
                         val vidErr = videoRenderer.lastError
                         if (vidErr != null && vidErr != lastVideoError) {
@@ -334,18 +327,15 @@ class M7WallpaperService : WallpaperService() {
                             videoRetryCount++
                             val backoff = minOf(60_000_000_000L, 2_000_000_000L * videoRetryCount)
                             videoRetryAt = System.nanoTime() + backoff
-                            source?.let { videoRenderer.recover(it, config.muted) }
+                            source?.let { videoRenderer.recover(it) }
                         }
                         if (vidErr != null) {
-                            AudioReactiveBridge.readInto(
-                                audioBands, config.audioGain, elapsed, config.audioReactive
-                            )
                             shaderRenderer.draw(
                                 surfaceW,
                                 surfaceH,
                                 elapsed,
                                 tintRgb,
-                                audioBands,
+                                silentAudio,
                                 1f,
                                 1f,
                                 touchX,
@@ -363,15 +353,12 @@ class M7WallpaperService : WallpaperService() {
                             } else if (!videoEverDrew) {
                                 // No decoded frame yet: keep the shader animating
                                 // instead of showing an empty surface.
-                                AudioReactiveBridge.readInto(
-                                    audioBands, config.audioGain, elapsed, config.audioReactive
-                                )
                                 shaderRenderer.draw(
                                     surfaceW,
                                     surfaceH,
                                     elapsed,
                                     tintRgb,
-                                    audioBands,
+                                    silentAudio,
                                     1f,
                                     1f,
                                     touchX,
@@ -385,13 +372,12 @@ class M7WallpaperService : WallpaperService() {
                             }
                         }
                     } else {
-                        AudioReactiveBridge.readInto(audioBands, config.audioGain, elapsed, config.audioReactive)
                         shaderRenderer.draw(
                             surfaceW,
                             surfaceH,
                             elapsed,
                             tintRgb,
-                            audioBands,
+                            silentAudio,
                             1f,
                             1f,
                             touchX,
@@ -448,7 +434,6 @@ class M7WallpaperService : WallpaperService() {
                     }
                 }
             } finally {
-                AudioReactiveBridge.setEngineVisible(engineToken, false)
                 videoRenderer.release()
                 shaderRenderer.release()
                 releaseEgl()

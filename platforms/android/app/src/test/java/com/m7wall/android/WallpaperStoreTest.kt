@@ -12,7 +12,6 @@ class WallpaperStoreTest {
         val dirty = AppConfig(
             currentId = "nonexistent",
             shaderSpeed = 99f,
-            audioGain = Float.NaN,
             library = listOf(
                 WallpaperItem(id = "bad id!", title = "x", kind = WallpaperKind.VIDEO),
                 WallpaperItem(
@@ -26,7 +25,6 @@ class WallpaperStoreTest {
         val clean = WallpaperStore.sanitizeConfig(dirty)
         assertEquals("anime_multiverse", clean.currentId)
         assertEquals(3.0f, clean.shaderSpeed, 0.001f)
-        assertEquals(1.0f, clean.audioGain, 0.001f)
         assertEquals(4, clean.library.size)
         val saved = clean.library.first { it.id == "saved_1" }
         assertEquals(saved.localPath, saved.playbackSource())
