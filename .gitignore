@@ -32,4 +32,5 @@ DRAFT_firestore.rules
 /.aistudio/
 /public/assets/aistudio/
 /platforms/android/dist/
+/.vercel/
 /platforms/linux/target/
