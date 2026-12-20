@@ -60,8 +60,17 @@ jobs:
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] \
             && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
             export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/m7wall-release.jks"
-            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$ANDROID_KEYSTORE_PATH"
-            echo "Release signing enabled."
+            if printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$ANDROID_KEYSTORE_PATH"; then
+              echo "Release signing enabled."
+            else
+              rm -f "$ANDROID_KEYSTORE_PATH"
+              unset ANDROID_KEYSTORE_PATH
+              if [[ "$GITHUB_REF" == refs/tags/android-v* ]]; then
+                echo "::error::ANDROID_KEYSTORE_BASE64 is not valid base64; fix the repository secret before tagging a release."
+                exit 1
+              fi
+              echo "::warning::ANDROID_KEYSTORE_BASE64 is not valid base64; building unsigned release APK for CI verification."
+            fi
           else
             echo "Signing secrets not configured; building unsigned release APK."
           fi

@@ -34,7 +34,6 @@ else
 </svg>
 EOF
 fi
-sed -i 's/^Categories=.*/Categories=Utility;Graphics;\nIcon=m7wall/' "$APPDIR/m7wall.desktop"
 
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/usr/bin/env sh
