@@ -3,28 +3,42 @@ package com.m7wall.android
 import android.media.audiofx.Visualizer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.math.sin
 
 // Lock-free audio levels shared between capture service, Visualizer, and GL thread.
 object AudioReactiveBridge {
 
     private val bits = Array(4) { AtomicInteger(0) }
     private val captureActive = AtomicBoolean(false)
-    private val surfaceVisible = AtomicBoolean(true)
+    private val visibleEngines = HashSet<Int>()
+    private val surfaceVisible = AtomicBoolean(false)
     private val fallbackProcessor = AudioFftProcessor(44_100f)
+
+    @Volatile
     private var visualizer: Visualizer? = null
 
-    fun setSurfaceVisible(visible: Boolean) {
-        surfaceVisible.set(visible)
+    @Synchronized
+    fun setEngineVisible(engineToken: Int, visible: Boolean) {
+        if (visible) {
+            visibleEngines.add(engineToken)
+        } else {
+            visibleEngines.remove(engineToken)
+        }
+        val anyVisible = visibleEngines.isNotEmpty()
+        surfaceVisible.set(anyVisible)
         runCatching {
             val viz = visualizer ?: return@runCatching
-            if (viz.enabled != visible) {
-                viz.enabled = visible
+            if (viz.enabled != anyVisible) {
+                viz.enabled = anyVisible
             }
         }
-        if (!visible && !captureActive.get()) {
+        if (!anyVisible && !captureActive.get()) {
             publish(floatArrayOf(0f, 0f, 0f, 0f))
         }
+    }
+
+    @Synchronized
+    fun setSurfaceVisible(visible: Boolean) {
+        setEngineVisible(0, visible)
     }
 
     fun publish(bands: FloatArray) {
@@ -55,14 +69,12 @@ object AudioReactiveBridge {
                 out[i] = (v * safeGain).coerceIn(0f, 1f)
             }
         } else {
-            val p = 0.08f + 0.07f * (0.5f + 0.5f * sin(elapsedSeconds * 1.9f))
-            out[0] = (p * safeGain).coerceIn(0f, 1f)
-            out[1] = (p * 0.65f * safeGain).coerceIn(0f, 1f)
-            out[2] = (p * 0.4f * safeGain).coerceIn(0f, 1f)
-            out[3] = (p * 0.7f * safeGain).coerceIn(0f, 1f)
+            // Return silence honestly when no audio capture/visualizer source is running.
+            out[0] = 0f; out[1] = 0f; out[2] = 0f; out[3] = 0f
         }
     }
 
+    @Synchronized
     fun startVisualizerFallback() {
         if (visualizer != null || captureActive.get()) return
         runCatching {
@@ -96,6 +108,7 @@ object AudioReactiveBridge {
         }
     }
 
+    @Synchronized
     fun stopVisualizerFallback() {
         runCatching { visualizer?.enabled = false }
         runCatching { visualizer?.release() }

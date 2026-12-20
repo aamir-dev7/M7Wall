@@ -84,4 +84,16 @@ class WallpaperStoreTest {
         assertFalse(UpdateChecker.isTrustedUrl("http://github.com/a/b.apk"))
         assertFalse(UpdateChecker.isTrustedUrl("https://evil.example/app.apk"))
     }
+
+    @Test
+    fun safeExtensionsAndGpuVendorNormalization() {
+        assertEquals("webm", WallpaperStore.safeExtensionFor(WallpaperKind.VIDEO, "loop.WEBM"))
+        assertEquals("mp4", WallpaperStore.safeExtensionFor(WallpaperKind.VIDEO, "clip.exe"))
+        assertEquals("glsl", WallpaperStore.safeExtensionFor(WallpaperKind.SHADER, "sky.glsl"))
+        assertEquals("frag", WallpaperStore.safeExtensionFor(WallpaperKind.SHADER, "sky.txt"))
+        assertEquals("qualcomm", WallpaperStore.normalizeGpuVendor("Qualcomm"))
+        assertEquals("arm_mali", WallpaperStore.normalizeGpuVendor("ARM Mali-G710"))
+        assertEquals("unknown", WallpaperStore.normalizeGpuVendor(null))
+        assertEquals("other", WallpaperStore.normalizeGpuVendor("Imagination PowerVR"))
+    }
 }

@@ -93,6 +93,10 @@ struct StudioApp {
     update_rx: Receiver<UpdateMsg>,
     update_state: UpdateState,
     auto_check_started: bool,
+    draft_gain: f32,
+    draft_speed: f32,
+    draft_color: [u8; 3],
+    drafts_initialized: bool,
 }
 
 impl StudioApp {
@@ -117,6 +121,10 @@ impl StudioApp {
             update_rx,
             update_state: UpdateState::Idle,
             auto_check_started: false,
+            draft_gain: 1.0,
+            draft_speed: 1.0,
+            draft_color: [255, 255, 255],
+            drafts_initialized: false,
         };
         app.ensure_daemon_and_poll();
         app
@@ -248,6 +256,12 @@ impl StudioApp {
                     .map(|w| w.id.clone())
                     .collect();
                 self.thumbs.retain(|k, _| ids.contains(k));
+                if !self.drafts_initialized {
+                    self.draft_gain = reply.snapshot.config.audio_gain;
+                    self.draft_speed = reply.snapshot.config.shader_speed;
+                    self.draft_color = reply.snapshot.config.shader_color;
+                    self.drafts_initialized = true;
+                }
                 self.snapshot = Some(reply.snapshot);
                 if let Some(msg) = reply.message {
                     self.status_toast = Some((msg, Instant::now()));
@@ -724,12 +738,10 @@ impl StudioApp {
         {
             self.dispatch(Command::SetAudio(enabled));
         }
-        let mut gain = snap.config.audio_gain;
-        if ui
-            .add(egui::Slider::new(&mut gain, 0.0..=3.0).text("Sensitivity"))
-            .changed()
-        {
-            self.dispatch(Command::SetAudioGain(gain));
+        let gain_resp =
+            ui.add(egui::Slider::new(&mut self.draft_gain, 0.0..=3.0).text("Sensitivity"));
+        if gain_resp.drag_stopped() || gain_resp.lost_focus() {
+            self.dispatch(Command::SetAudioGain(self.draft_gain));
         }
         ui.add_space(14.0);
         for (name, val) in [
@@ -854,27 +866,36 @@ impl StudioApp {
             });
 
         ui.add_space(8.0);
-        let mut speed = snap.config.shader_speed;
-        if ui
-            .add(egui::Slider::new(&mut speed, 0.1..=3.0).text("Shader speed"))
-            .changed()
-        {
-            self.dispatch(Command::SetShaderSpeed(speed));
+        let speed_resp =
+            ui.add(egui::Slider::new(&mut self.draft_speed, 0.1..=3.0).text("Shader speed"));
+        if speed_resp.drag_stopped() || speed_resp.lost_focus() {
+            self.dispatch(Command::SetShaderSpeed(self.draft_speed));
         }
 
         let mut rgb = [
-            snap.config.shader_color[0] as f32 / 255.0,
-            snap.config.shader_color[1] as f32 / 255.0,
-            snap.config.shader_color[2] as f32 / 255.0,
+            self.draft_color[0] as f32 / 255.0,
+            self.draft_color[1] as f32 / 255.0,
+            self.draft_color[2] as f32 / 255.0,
         ];
         ui.horizontal(|ui| {
             ui.label("Shader tint");
-            if ui.color_edit_button_rgb(&mut rgb).changed() {
-                self.dispatch(Command::SetShaderColor([
-                    (rgb[0] * 255.0).round() as u8,
-                    (rgb[1] * 255.0).round() as u8,
-                    (rgb[2] * 255.0).round() as u8,
-                ]));
+            let color_resp = ui.color_edit_button_rgb(&mut rgb);
+            let next_rgb = [
+                (rgb[0] * 255.0).round() as u8,
+                (rgb[1] * 255.0).round() as u8,
+                (rgb[2] * 255.0).round() as u8,
+            ];
+            if color_resp.changed() {
+                self.draft_color = next_rgb;
+            }
+            if (color_resp.drag_stopped() || color_resp.lost_focus())
+                && self.draft_color != snap.config.shader_color
+            {
+                self.dispatch(Command::SetShaderColor(self.draft_color));
+            }
+            if ui.small_button("Reset").clicked() {
+                self.draft_color = [255, 255, 255];
+                self.dispatch(Command::SetShaderColor(self.draft_color));
             }
         });
 

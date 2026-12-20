@@ -193,8 +193,15 @@ object UpdateChecker {
                     }
                 }
             }
-            val chosen = signedApk ?: debugApk
-                ?: return CheckResult.Error("Release is missing an installable .apk")
+            val isDebugBuild = context.packageName.endsWith(".debug")
+            val chosen = if (isDebugBuild) {
+                signedApk ?: debugApk
+            } else {
+                signedApk
+            } ?: return CheckResult.Error(
+                if (isDebugBuild) "Release is missing an installable .apk"
+                else "Release has no signed release APK yet"
+            )
             val expectedSumsUrl = sumsUrl
                 ?: return CheckResult.Error("Release is missing SHA256SUMS.txt")
             val (assetName, assetUrl, assetSize) = chosen

@@ -1,4 +1,10 @@
-use std::{ffi::c_void, num::NonZeroU32, process::Command, ptr::NonNull};
+use std::{
+    ffi::c_void,
+    num::NonZeroU32,
+    process::Command,
+    ptr::NonNull,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail};
 use m7wall_linux_shared::{DisplayInfo, DisplayServer, append_log};
@@ -103,6 +109,21 @@ impl DisplayBackend {
         }
     }
 
+    pub fn take_removed_ids(&mut self) -> Vec<String> {
+        match self {
+            Self::Wayland(wl) => wl.take_removed_ids(),
+            Self::X11(_) | Self::GnomeWayland | Self::Headless => Vec::new(),
+        }
+    }
+
+    /// Destroy Wayland layer/wl surfaces only AFTER matching `wgpu::Surface`s are dropped.
+    pub fn destroy_removed_surfaces(&mut self) {
+        match self {
+            Self::Wayland(wl) => wl.destroy_pending_surfaces(),
+            Self::X11(_) | Self::GnomeWayland | Self::Headless => {}
+        }
+    }
+
     pub fn poll_events(&mut self) {
         match self {
             Self::Wayland(wl) => wl.poll(),
@@ -174,6 +195,9 @@ struct WaylandState {
     compositor: Option<WlCompositor>,
     layer_shell: Option<ZwlrLayerShellV1>,
     outputs: Vec<WaylandOutput>,
+    /// Queue removed/closed outputs so `wgpu::Surface` drops BEFORE `wl_surface::destroy()`.
+    pending_destroy: Vec<WaylandOutput>,
+    removed_ids: Vec<String>,
 }
 
 impl Dispatch<WlRegistry, ()> for WaylandState {
@@ -185,6 +209,19 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
+        if let wl_registry::Event::GlobalRemove { name } = event {
+            // Defer destroying wl_surface/layer_surface until main loop drops its wgpu::Surface.
+            if let Some(index) = state
+                .outputs
+                .iter()
+                .position(|o| o.id == format!("wl-{name}"))
+            {
+                let removed = state.outputs.remove(index);
+                state.removed_ids.push(removed.id.clone());
+                state.pending_destroy.push(removed);
+            }
+            return;
+        }
         if let wl_registry::Event::Global {
             name,
             interface,
@@ -332,9 +369,11 @@ impl Dispatch<ZwlrLayerSurfaceV1, String> for WaylandState {
                 }
             }
             zwlr_layer_surface_v1::Event::Closed => {
-                if let Some(out) = state.outputs.iter_mut().find(|o| o.id == *output_id) {
-                    out.layer_surface = None;
-                    out.wl_surface = None;
+                // Defer destroying handles until main loop drops matching wgpu::Surface.
+                if let Some(index) = state.outputs.iter().position(|o| o.id == *output_id) {
+                    let removed = state.outputs.remove(index);
+                    state.removed_ids.push(removed.id.clone());
+                    state.pending_destroy.push(removed);
                 }
             }
             _ => {}
@@ -346,6 +385,7 @@ pub struct WaylandBackend {
     conn: Connection,
     queue: EventQueue<WaylandState>,
     state: WaylandState,
+    last_roundtrip: Instant,
 }
 
 impl WaylandBackend {
@@ -360,6 +400,8 @@ impl WaylandBackend {
             compositor: None,
             layer_shell: None,
             outputs: Vec::new(),
+            pending_destroy: Vec::new(),
+            removed_ids: Vec::new(),
         };
         queue.roundtrip(&mut state)?;
         queue.roundtrip(&mut state)?;
@@ -373,38 +415,58 @@ impl WaylandBackend {
             .clone()
             .context("Compositor does not support zwlr_layer_shell_v1")?;
 
-        for out in &mut state.outputs {
-            let wl_surface = compositor.create_surface(&qh, ());
-            let layer_surface = layer_shell.get_layer_surface(
-                &wl_surface,
-                Some(&out.wl_output),
-                Layer::Background,
-                "m7wall",
-                &qh,
-                out.id.clone(),
-            );
-            layer_surface.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
-            layer_surface.set_exclusive_zone(-1);
-            layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
-            layer_surface.set_size(0, 0);
-            wl_surface.commit();
-            out.wl_surface = Some(wl_surface);
-            out.layer_surface = Some(layer_surface);
-        }
+        attach_missing_surfaces(&mut state, &compositor, &layer_shell, &qh);
         queue.roundtrip(&mut state)?;
 
-        Ok(Self { conn, queue, state })
+        Ok(Self {
+            conn,
+            queue,
+            state,
+            last_roundtrip: Instant::now(),
+        })
+    }
+
+    fn take_removed_ids(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.state.removed_ids)
+    }
+
+    fn destroy_pending_surfaces(&mut self) {
+        for mut removed in self.state.pending_destroy.drain(..) {
+            if let Some(layer) = removed.layer_surface.take() {
+                layer.destroy();
+            }
+            if let Some(surface) = removed.wl_surface.take() {
+                surface.destroy();
+            }
+        }
+        let _ = self.conn.flush();
     }
 
     fn poll(&mut self) {
         let _ = self.queue.dispatch_pending(&mut self.state);
         let _ = self.conn.flush();
+        // New events can only arrive through a socket read. A 2 Hz roundtrip keeps
+        // hotplug/configure events flowing without fd plumbing in the render loop.
+        if self.last_roundtrip.elapsed() >= Duration::from_millis(500) {
+            self.last_roundtrip = Instant::now();
+            let _ = self.queue.roundtrip(&mut self.state);
+            if let (Some(compositor), Some(layer_shell)) = (
+                self.state.compositor.clone(),
+                self.state.layer_shell.clone(),
+            ) {
+                let qh = self.queue.handle();
+                if attach_missing_surfaces(&mut self.state, &compositor, &layer_shell, &qh) {
+                    let _ = self.queue.roundtrip(&mut self.state);
+                }
+            }
+        }
     }
 
     fn displays(&self) -> Vec<DisplayInfo> {
         self.state
             .outputs
             .iter()
+            .filter(|o| o.wl_surface.is_some())
             .enumerate()
             .map(|(i, o)| DisplayInfo {
                 id: o.id.clone(),
@@ -450,6 +512,38 @@ impl WaylandBackend {
             })
             .collect()
     }
+}
+
+fn attach_missing_surfaces(
+    state: &mut WaylandState,
+    compositor: &WlCompositor,
+    layer_shell: &ZwlrLayerShellV1,
+    qh: &QueueHandle<WaylandState>,
+) -> bool {
+    let mut attached = false;
+    for out in &mut state.outputs {
+        if out.wl_surface.is_some() {
+            continue;
+        }
+        let wl_surface = compositor.create_surface(qh, ());
+        let layer_surface = layer_shell.get_layer_surface(
+            &wl_surface,
+            Some(&out.wl_output),
+            Layer::Background,
+            "m7wall",
+            qh,
+            out.id.clone(),
+        );
+        layer_surface.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+        layer_surface.set_exclusive_zone(-1);
+        layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer_surface.set_size(0, 0);
+        wl_surface.commit();
+        out.wl_surface = Some(wl_surface);
+        out.layer_surface = Some(layer_surface);
+        attached = true;
+    }
+    attached
 }
 
 struct X11Window {

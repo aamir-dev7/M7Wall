@@ -2,6 +2,7 @@ package com.m7wall.android
 
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -9,21 +10,52 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.CopyOnWriteArraySet
 
 class WallpaperStore(private val context: Context) {
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val listeners = mutableSetOf<() -> Unit>()
+
+    // Copy-on-write: the engine thread adds/removes listeners while saves notify.
+    private val listeners = CopyOnWriteArraySet<() -> Unit>()
+
+    // SharedPreferences listeners are per-process, not per-instance. This is how the
+    // running wallpaper engine learns about changes made from MainActivity.
+    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == KEY_CONFIG) {
+            listeners.forEach { it() }
+        }
+    }
+
+    init {
+        prefs.registerOnSharedPreferenceChangeListener(prefListener)
+    }
 
     fun load(): AppConfig {
         val raw = prefs.getString(KEY_CONFIG, null) ?: return AppConfig()
-        return parseConfigJson(raw)
+        return pruneMissingFiles(parseConfigJson(raw))
     }
 
     fun save(config: AppConfig) {
         val sanitized = sanitizeConfig(config)
         prefs.edit().putString(KEY_CONFIG, encodeConfigJson(sanitized)).apply()
-        listeners.forEach { it() }
+    }
+
+    fun close() {
+        prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
+        listeners.clear()
+    }
+
+    // Drops entries whose backed file is gone and that have no fallback URI.
+    private fun pruneMissingFiles(config: AppConfig): AppConfig {
+        val kept = config.library.filter { item ->
+            item.kind == WallpaperKind.BUILTIN ||
+                !item.uri.isNullOrBlank() ||
+                item.localPath?.let { File(it).isFile } == true
+        }
+        if (kept.size == config.library.size) return config
+        val current = if (kept.any { it.id == config.currentId }) config.currentId else "anime_multiverse"
+        return config.copy(library = kept, currentId = current)
     }
 
     fun setLastError(error: String?) {
@@ -32,6 +64,13 @@ class WallpaperStore(private val context: Context) {
     }
 
     fun getLastError(): String? = prefs.getString(KEY_LAST_ERROR, null)
+
+    fun setGpuVendor(raw: String?) {
+        val normalized = normalizeGpuVendor(raw)
+        prefs.edit().putString(KEY_GPU_VENDOR, normalized).apply()
+    }
+
+    fun getGpuVendor(): String = prefs.getString(KEY_GPU_VENDOR, "unknown") ?: "unknown"
 
     fun addListener(listener: () -> Unit) {
         listeners.add(listener)
@@ -51,10 +90,10 @@ class WallpaperStore(private val context: Context) {
     }
 
     // Atomic copy into app-private storage so files survive reboots and expired URIs.
-    fun copyToPrivateStorage(id: String, uri: Uri, kind: WallpaperKind): String? {
+    fun copyToPrivateStorage(id: String, uri: Uri, kind: WallpaperKind, displayName: String? = null): String? {
         if (!isValidSafeId(id) || kind == WallpaperKind.BUILTIN) return null
         val maxBytes = if (kind == WallpaperKind.VIDEO) MAX_VIDEO_COPY_BYTES else MAX_SHADER_BYTES
-        val ext = if (kind == WallpaperKind.VIDEO) "mp4" else "frag"
+        val ext = safeExtensionFor(kind, displayName)
         val dir = File(context.filesDir, "wallpapers").apply { mkdirs() }
         val target = File(dir, "$id.$ext")
         val tmp = File(dir, "$id.$ext.tmp")
@@ -103,7 +142,12 @@ class WallpaperStore(private val context: Context) {
             } else {
                 retriever.setDataSource(sourcePathOrUri)
             }
-            val raw = retriever.getFrameAtTime(500_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            // First keyframe is often black; grab a frame from the first third instead.
+            val durationMs = retriever
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+            val atMs = if (durationMs > 3_000L) minOf(durationMs / 3, 3_000L) else 500L
+            val raw = retriever.getFrameAtTime(atMs * 1_000L, MediaMetadataRetriever.OPTION_CLOSEST)
                 ?: return null
             val scaled = Bitmap.createScaledBitmap(raw, 320, 180, true)
             if (scaled != raw) raw.recycle()
@@ -131,6 +175,12 @@ class WallpaperStore(private val context: Context) {
             runCatching {
                 val f = File(path)
                 if (f.canonicalPath.startsWith(context.filesDir.canonicalPath)) f.delete()
+            }
+        }
+        if (isValidSafeId(item.id)) {
+            runCatching {
+                val preview = File(context.filesDir, "previews/${item.id}.png")
+                if (preview.canonicalPath.startsWith(context.filesDir.canonicalPath)) preview.delete()
             }
         }
     }
@@ -162,18 +212,23 @@ class WallpaperStore(private val context: Context) {
 
     fun buildRedactedReport(config: AppConfig, lastError: String?): String {
         val err = (lastError ?: getLastError())?.let { redactUserText(it) } ?: "none"
+        val lastCrash = CrashRecorder.read(context)?.optString("message")?.takeIf { it.isNotBlank() }
+            ?.let { redactUserText(it) }
+            ?: "none"
         return buildString {
             appendLine("M7Wallpaper Android Diagnostic Report")
             appendLine("=====================================")
-            appendLine("App Version : v0.1.0")
+            appendLine("App Version : v${BuildConfig.VERSION_NAME}")
             appendLine("Android API : ${android.os.Build.VERSION.SDK_INT}")
             appendLine("Device ABI  : ${android.os.Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"}")
+            appendLine("GPU Vendor  : ${getGpuVendor()}")
             appendLine(
                 "Settings    : fps=${config.fpsMode}, scaling=${config.scalingMode}, " +
                     "audio=${config.audioReactive}, batteryPause=${config.pauseOnBatterySaver}"
             )
             appendLine("Library     : ${config.library.size} items")
             appendLine("Last Error  : $err")
+            appendLine("Last Crash  : $lastCrash")
         }
     }
 
@@ -181,8 +236,38 @@ class WallpaperStore(private val context: Context) {
         private const val PREFS_NAME = "m7wall_prefs"
         private const val KEY_CONFIG = "config_v1"
         private const val KEY_LAST_ERROR = "last_error_v1"
+        private const val KEY_GPU_VENDOR = "gpu_vendor_v1"
         private const val MAX_SHADER_BYTES = 2 * 1024 * 1024L
         private const val MAX_VIDEO_COPY_BYTES = 250 * 1024 * 1024L
+
+        fun safeExtensionFor(kind: WallpaperKind, displayName: String?): String {
+            val raw = displayName?.substringAfterLast('.', "")?.lowercase().orEmpty()
+            return when (kind) {
+                WallpaperKind.VIDEO -> when (raw) {
+                    "mp4", "webm", "mkv", "mov", "m4v" -> raw
+                    else -> "mp4"
+                }
+                WallpaperKind.SHADER -> when (raw) {
+                    "frag", "glsl" -> raw
+                    else -> "frag"
+                }
+                WallpaperKind.BUILTIN -> "frag"
+            }
+        }
+
+        fun normalizeGpuVendor(raw: String?): String {
+            val lower = raw?.lowercase().orEmpty()
+            return when {
+                lower.contains("qualcomm") || lower.contains("adreno") -> "qualcomm"
+                lower.contains("arm") || lower.contains("mali") -> "arm_mali"
+                lower.contains("nvidia") -> "nvidia"
+                lower.contains("amd") || lower.contains("radeon") -> "amd"
+                lower.contains("intel") -> "intel"
+                lower.contains("swiftshader") || lower.contains("llvmpipe") || lower.contains("software") -> "software"
+                lower.isBlank() -> "unknown"
+                else -> "other"
+            }
+        }
 
         fun isValidSafeId(id: String): Boolean {
             return id.isNotEmpty() && id.length <= 128 &&

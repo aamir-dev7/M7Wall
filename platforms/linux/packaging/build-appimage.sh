@@ -20,19 +20,30 @@ install -m 0644 "$SCRIPT_DIR/m7wall.desktop" "$APPDIR/m7wall.desktop"
 install -m 0644 "$SCRIPT_DIR/m7wall.desktop" "$APPDIR/usr/share/applications/m7wall.desktop"
 install -m 0644 "$ROOT"/shaders/*.wgsl "$APPDIR/usr/share/m7wall/shaders/"
 
-# Use a minimal generated SVG icon if no PNG icon exists in the standalone package.
-cat > "$APPDIR/m7wall.svg" <<'EOF'
+# Install the real brand PNG icon when present; fall back to SVG for standalone checkouts.
+REPO_ICON="$ROOT/../../assets/brand/m7wall_logo_512.png"
+if [ -f "$REPO_ICON" ]; then
+  mkdir -p "$APPDIR/usr/share/icons/hicolor/512x512/apps"
+  install -m 0644 "$REPO_ICON" "$APPDIR/m7wall.png"
+  install -m 0644 "$REPO_ICON" "$APPDIR/usr/share/icons/hicolor/512x512/apps/m7wall.png"
+else
+  cat > "$APPDIR/m7wall.svg" <<'EOF'
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
   <rect width="128" height="128" rx="28" fill="#10111c"/>
   <path d="M26 92V36h18l20 34 20-34h18v56H84V62L64 94 44 62v30H26z" fill="#7c3aed"/>
 </svg>
 EOF
+fi
 sed -i 's/^Categories=.*/Categories=Utility;Graphics;\nIcon=m7wall/' "$APPDIR/m7wall.desktop"
 
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/usr/bin/env sh
 HERE="$(dirname "$(readlink -f "$0")")"
 export PATH="$HERE/usr/bin:$PATH"
+if [ "${1:-}" = "--daemon" ]; then
+  shift
+  exec "$HERE/usr/bin/m7wall-linux-daemon" "$@"
+fi
 exec "$HERE/usr/bin/m7wall-linux-studio" "$@"
 EOF
 chmod +x "$APPDIR/AppRun"

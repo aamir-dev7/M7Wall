@@ -69,6 +69,10 @@ impl AudioLevels {
         }
     }
 
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
     /// Starts a lightweight background PipeWire/PulseAudio monitor capture thread.
     /// Automatically sleeps with 0% CPU when audio reactivity is disabled.
     pub fn start_worker(&self) {
@@ -148,12 +152,6 @@ impl AudioLevels {
     }
 }
 
-impl Drop for AudioLevels {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-    }
-}
-
 fn spawn_monitor_capture() -> Option<std::process::Child> {
     if let Ok(child) = Command::new("parec")
         .args([
@@ -204,7 +202,8 @@ fn compute_bands(
 
     let bin_hz = SAMPLE_RATE / FFT_SIZE as f32;
     let avg_range = |lo_hz: f32, hi_hz: f32| -> f32 {
-        let lo = (lo_hz / bin_hz).floor() as usize;
+        // Start at bin >= 1 so DC offset never contaminates the bass band.
+        let lo = (lo_hz / bin_hz).floor().max(1.0) as usize;
         let hi = ((hi_hz / bin_hz).ceil() as usize)
             .max(lo + 1)
             .min(FFT_SIZE / 2);

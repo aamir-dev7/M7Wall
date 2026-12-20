@@ -193,6 +193,7 @@ impl VideoDecoder {
     pub fn start(path: PathBuf, width: u32, height: u32, fps: u32) -> Self {
         let w = width.clamp(160, 1920) & !1;
         let h = height.clamp(90, 1080) & !1;
+        let safe_fps = fps.clamp(10, 60);
         let frame_bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
         let pool = Arc::new(Mutex::new(FramePool {
             ready: None,
@@ -218,8 +219,10 @@ impl VideoDecoder {
                     if use_hwaccel {
                         cmd.args(["-hwaccel", "auto"]);
                     }
+                    // Preserve aspect ratio with letterbox padding inside (w x h) so Fill/Fit/Stretch
+                    // are controlled accurately by `renderer::compute_geometry()` instead of pre-cropping.
                     let vf = format!(
-                        "fps={fps},scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
+                        "fps={safe_fps},scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
                     );
                     cmd.arg("-i")
                         .arg(&path)

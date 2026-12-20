@@ -47,6 +47,14 @@ impl Fps {
             Self::Sixty => 60,
         }
     }
+
+    /// Lower default video decode rate on `Auto` to avoid excessive CPU/pipe bandwidth.
+    pub fn video_cap_hz(self) -> u32 {
+        match self {
+            Self::Auto | Self::Thirty => 30,
+            Self::Sixty => 60,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -610,11 +618,45 @@ pub fn redact_user_paths(raw: &str) -> String {
     text
 }
 
+fn os_release_pretty_name() -> String {
+    let Ok(text) = fs::read_to_string("/etc/os-release") else {
+        return "Linux".to_owned();
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("PRETTY_NAME=") {
+            let trimmed = rest.trim().trim_matches('"').trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(80).collect();
+            }
+        }
+    }
+    "Linux".to_owned()
+}
+
+fn tail_log_lines(path: &Path, limit: usize) -> Vec<String> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(redact_user_paths)
+        .collect();
+    if lines.len() > limit {
+        lines.drain(0..lines.len() - limit);
+    }
+    lines
+}
+
 pub fn build_support_report(snapshot: Option<&Snapshot>) -> String {
     let mut out = String::new();
     out.push_str("M7Wallpaper Linux Diagnostic Report\n");
     out.push_str("===================================\n");
     out.push_str(&format!("App Version : v{APP_VERSION}\n"));
+    out.push_str(&format!("OS          : {}\n", os_release_pretty_name()));
+    out.push_str(&format!("Arch        : {}\n", std::env::consts::ARCH));
     out.push_str(&format!(
         "Display     : {}\n",
         DisplayServer::detect().label()
@@ -631,17 +673,65 @@ pub fn build_support_report(snapshot: Option<&Snapshot>) -> String {
             snap.telemetry.status
         ));
         out.push_str(&format!(
-            "Settings    : fps={:?}, scaling={:?}, paused={}, audio={}, library={}\n",
+            "Settings    : fps={:?}, scaling={:?}, paused={}, audio={}, auto_update={}, library={}\n",
             snap.config.fps,
             snap.config.scaling,
             snap.config.paused,
             snap.config.audio_reactive,
+            snap.config.auto_update,
             snap.config.library.len()
         ));
+        if snap.displays.is_empty() {
+            out.push_str("Displays    : none reported\n");
+        } else {
+            let summary: Vec<String> = snap
+                .displays
+                .iter()
+                .map(|d| {
+                    format!(
+                        "{}x{} @ {:.1}x{}",
+                        d.width,
+                        d.height,
+                        d.scale,
+                        if d.primary { " (primary)" } else { "" }
+                    )
+                })
+                .collect();
+            out.push_str(&format!("Displays    : {}\n", summary.join(", ")));
+        }
     } else {
         out.push_str("Daemon      : not connected\n");
     }
+    if let Ok(dir) = logs_dir() {
+        for name in ["daemon.log", "studio.log"] {
+            let lines = tail_log_lines(&dir.join(name), 25);
+            out.push_str(&format!("\n--- {name} (last {} lines) ---\n", lines.len()));
+            if lines.is_empty() {
+                out.push_str("(empty)\n");
+            } else {
+                for line in lines {
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+            }
+        }
+    }
     redact_user_paths(&out)
+}
+
+// Inside an AppImage the daemon lives in a temporary mount that disappears on
+// exit, so autostart must point at the AppImage itself.
+fn autostart_exec_line(daemon_exe: &Path) -> String {
+    if let Some(image) = std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+    {
+        return format!(
+            "\"{}\" --daemon",
+            image.to_string_lossy().replace('"', "\\\"")
+        );
+    }
+    format!("\"{}\"", daemon_exe.to_string_lossy().replace('"', "\\\""))
 }
 
 pub fn autostart_path() -> Result<PathBuf> {
@@ -668,14 +758,14 @@ pub fn set_autostart(daemon_exe: Option<&Path>) -> Result<()> {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let exec = exe.to_string_lossy().replace('"', "\\\"");
             let entry = format!(
                 "[Desktop Entry]\n\
                  Type=Application\n\
                  Name=M7Wallpaper Daemon\n\
-                 Exec=\"{exec}\"\n\
+                 Exec={}\n\
                  Terminal=false\n\
-                 X-GNOME-Autostart-enabled=true\n"
+                 X-GNOME-Autostart-enabled=true\n",
+                autostart_exec_line(exe)
             );
             fs::write(&path, entry)?;
         }

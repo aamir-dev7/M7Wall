@@ -12,6 +12,7 @@ class AudioFftProcessor(private val sampleRateHz: Float = 44_100f) {
     private val imag = FloatArray(FFT_SIZE)
     private val smooth = FloatArray(4)
 
+    @Synchronized
     fun processPcm16(samples: ShortArray, count: Int = samples.size): FloatArray {
         val n = count.coerceAtMost(FFT_SIZE)
         for (i in 0 until FFT_SIZE) {
@@ -23,6 +24,7 @@ class AudioFftProcessor(private val sampleRateHz: Float = 44_100f) {
         return finishBands(scale = 12f)
     }
 
+    @Synchronized
     fun processFftBytes(waveformOrBytes: ByteArray): FloatArray {
         val n = waveformOrBytes.size.coerceAtMost(FFT_SIZE)
         for (i in 0 until FFT_SIZE) {
@@ -34,6 +36,7 @@ class AudioFftProcessor(private val sampleRateHz: Float = 44_100f) {
         return finishBands(scale = 10f)
     }
 
+    @Synchronized
     fun reset() {
         smooth.fill(0f)
     }

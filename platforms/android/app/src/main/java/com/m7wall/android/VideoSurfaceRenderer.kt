@@ -2,15 +2,22 @@ package com.m7wall.android
 
 import android.content.Context
 import android.graphics.SurfaceTexture
+import android.media.AudioAttributes
+import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import android.view.Surface
 import java.io.File
 
 // MediaPlayer -> SurfaceTexture (OES) zero-copy video wallpaper renderer.
 class VideoSurfaceRenderer(private val context: Context) {
+
+    private val tag = "M7Video"
 
     private var program = 0
     private var oesTex = 0
@@ -28,6 +35,7 @@ class VideoSurfaceRenderer(private val context: Context) {
     private var hasRenderedOnce = false
     @Volatile private var videoWidth = 1920
     @Volatile private var videoHeight = 1080
+    @Volatile private var videoRotationDegrees = 0
     private var paused = false
 
     var lastError: String? = null
@@ -76,9 +84,35 @@ class VideoSurfaceRenderer(private val context: Context) {
         vao = vaoIds[0]
 
         surfaceTexture = SurfaceTexture(oesTex).apply {
-            setOnFrameAvailableListener { frameAvailable = true }
+            // The GL thread has no Looper, so the one-arg listener would throw on
+            // modern Android. Deliver frames on the main looper instead.
+            setOnFrameAvailableListener({ frameAvailable = true }, Handler(Looper.getMainLooper()))
         }
         surface = Surface(surfaceTexture)
+        Log.d(tag, "init complete program=$program oesTex=$oesTex vao=$vao")
+    }
+
+    private fun releaseOutput() {
+        surface?.release()
+        surface = null
+        surfaceTexture?.release()
+        surfaceTexture = null
+    }
+
+    // Full reset of the video output; used when the decoder keeps failing.
+    fun recover(source: String, muted: Boolean) {
+        Log.d(tag, "recovering video pipeline")
+        stopPlayer()
+        releaseOutput()
+        if (oesTex == 0) {
+            lastError = "Video output unavailable"
+            return
+        }
+        surfaceTexture = SurfaceTexture(oesTex).apply {
+            setOnFrameAvailableListener({ frameAvailable = true }, Handler(Looper.getMainLooper()))
+        }
+        surface = Surface(surfaceTexture)
+        prepare(source, muted)
     }
 
     fun prepare(source: String, muted: Boolean) {
@@ -89,10 +123,18 @@ class VideoSurfaceRenderer(private val context: Context) {
         stopPlayer()
         activeSource = source
         lastError = null
+        videoRotationDegrees = readVideoRotation(source)
         val targetSurface = surface ?: return
+        Log.d(tag, "prepare source=$source muted=$muted rotation=$videoRotationDegrees")
         try {
             val mp = MediaPlayer().apply {
                 setSurface(targetSurface)
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build()
+                )
                 if (source.startsWith("content://") || source.startsWith("file://")) {
                     setDataSource(context, Uri.parse(source))
                 } else {
@@ -100,20 +142,39 @@ class VideoSurfaceRenderer(private val context: Context) {
                     if (!file.isFile) throw IllegalStateException("Video file unavailable")
                     setDataSource(file.absolutePath)
                 }
-                isLooping = true
                 val vol = if (muted) 0f else 1f
                 setVolume(vol, vol)
-                setOnVideoSizeChangedListener { _, w, h ->
-                    if (w > 0 && h > 0) {
-                        videoWidth = w
-                        videoHeight = h
+                // Completion-based loop is gentler than isLooping on some decoders.
+                setOnCompletionListener { player ->
+                    if (mediaPlayer !== player) return@setOnCompletionListener
+                    runCatching {
+                        player.seekTo(0)
+                        player.start()
                     }
                 }
-                setOnErrorListener { _, what, extra ->
+                setOnVideoSizeChangedListener { player, w, h ->
+                    if (mediaPlayer !== player) return@setOnVideoSizeChangedListener
+                    Log.d(tag, "video size changed ${w}x$h")
+                    if (w > 0 && h > 0) {
+                        // Qualify: inside apply {} MediaPlayer's read-only
+                        // videoWidth/videoHeight would shadow our fields.
+                        this@VideoSurfaceRenderer.videoWidth = w
+                        this@VideoSurfaceRenderer.videoHeight = h
+                    }
+                }
+                setOnErrorListener { player, what, extra ->
+                    if (mediaPlayer !== player) return@setOnErrorListener true
+                    Log.e(tag, "MediaPlayer error what=$what extra=$extra")
                     lastError = "Video decoder error ($what/$extra)"
                     true
                 }
                 setOnPreparedListener { player ->
+                    if (mediaPlayer !== player) return@setOnPreparedListener
+                    Log.d(tag, "prepared ${player.videoWidth}x${player.videoHeight} dur=${player.duration}ms")
+                    if (player.videoWidth > 0 && player.videoHeight > 0) {
+                        this@VideoSurfaceRenderer.videoWidth = player.videoWidth
+                        this@VideoSurfaceRenderer.videoHeight = player.videoHeight
+                    }
                     if (!paused) {
                         player.start()
                     }
@@ -122,6 +183,7 @@ class VideoSurfaceRenderer(private val context: Context) {
             }
             mediaPlayer = mp
         } catch (ex: Exception) {
+            Log.e(tag, "prepare failed", ex)
             lastError = WallpaperStore.redactUserText(ex.message ?: "Video unavailable")
             stopPlayer()
         }
@@ -130,6 +192,18 @@ class VideoSurfaceRenderer(private val context: Context) {
     fun setMuted(muted: Boolean) {
         val vol = if (muted) 0f else 1f
         runCatching { mediaPlayer?.setVolume(vol, vol) }
+    }
+
+    // Called when the screen turns back on so playback starts from the beginning.
+    fun restart() {
+        Log.d(tag, "restart from beginning")
+        hasRenderedOnce = false
+        frameAvailable = false
+        val mp = mediaPlayer ?: return
+        runCatching {
+            mp.seekTo(0)
+            mp.start()
+        }
     }
 
     fun setPaused(shouldPause: Boolean) {
@@ -148,17 +222,17 @@ class VideoSurfaceRenderer(private val context: Context) {
     // Returns true only when a new frame arrived so callers skip redundant EGL swaps.
     fun draw(viewW: Int, viewH: Int, scaling: ScalingMode, tintRgb: FloatArray): Boolean {
         val st = surfaceTexture ?: return false
-        val gotFrame = frameAvailable
-        if (!gotFrame && hasRenderedOnce) {
-            return false
-        }
-        if (gotFrame) {
-            frameAvailable = false
-            runCatching { st.updateTexImage() }
-            hasRenderedOnce = true
-        }
+        if (!frameAvailable) return false
+        frameAvailable = false
+        runCatching { st.updateTexImage() }
+        val firstFrame = !hasRenderedOnce
+        hasRenderedOnce = true
+        if (firstFrame) Log.d(tag, "first video frame drawn ${videoWidth}x$videoHeight")
         st.getTransformMatrix(texMatrix)
-        val (gx, gy) = WallpaperStore.computeGeometry(viewW, viewH, videoWidth, videoHeight, scaling)
+        val normalizedRotation = ((videoRotationDegrees % 360) + 360) % 360
+        val displayW = if (normalizedRotation == 90 || normalizedRotation == 270) videoHeight else videoWidth
+        val displayH = if (normalizedRotation == 90 || normalizedRotation == 270) videoWidth else videoHeight
+        val (gx, gy) = WallpaperStore.computeGeometry(viewW, viewH, displayW, displayH, scaling)
 
         GLES30.glViewport(0, 0, viewW.coerceAtLeast(1), viewH.coerceAtLeast(1))
         GLES30.glClearColor(0f, 0f, 0f, 1f)
@@ -190,10 +264,7 @@ class VideoSurfaceRenderer(private val context: Context) {
 
     fun release() {
         stopPlayer()
-        surface?.release()
-        surface = null
-        surfaceTexture?.release()
-        surfaceTexture = null
+        releaseOutput()
         if (program != 0) {
             GLES30.glDeleteProgram(program)
             program = 0
@@ -205,6 +276,23 @@ class VideoSurfaceRenderer(private val context: Context) {
         if (vao != 0) {
             GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0)
             vao = 0
+        }
+    }
+
+    private fun readVideoRotation(source: String): Int {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            if (source.startsWith("content://") || source.startsWith("file://")) {
+                retriever.setDataSource(context, Uri.parse(source))
+            } else {
+                retriever.setDataSource(source)
+            }
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                ?.toIntOrNull() ?: 0
+        } catch (_: Exception) {
+            0
+        } finally {
+            runCatching { retriever.release() }
         }
     }
 

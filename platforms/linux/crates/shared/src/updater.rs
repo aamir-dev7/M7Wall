@@ -407,6 +407,9 @@ pub fn apply_appimage_and_relaunch(downloaded: &Path) -> Result<()> {
         let _ = fs::remove_file(&staged);
         return Err(err);
     }
+    // Ask the old daemon to exit cleanly so the updated AppImage does not collide with it.
+    let _ = crate::send_command(&crate::Command::Exit);
+    std::thread::sleep(std::time::Duration::from_millis(300));
     Command::new(&current)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

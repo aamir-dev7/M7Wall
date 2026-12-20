@@ -15,6 +15,7 @@ import android.service.wallpaper.WallpaperService
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import androidx.core.content.ContextCompat
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -24,6 +25,7 @@ class M7WallpaperService : WallpaperService() {
 
     private inner class M7Engine : Engine() {
         private lateinit var store: WallpaperStore
+        private val engineToken = System.identityHashCode(this)
         private var renderThread: RenderThread? = null
         private var receiverRegistered = false
 
@@ -33,6 +35,7 @@ class M7WallpaperService : WallpaperService() {
 
         private val systemReceiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
+                android.util.Log.d("M7Video", "system broadcast: ${intent?.action}")
                 renderThread?.wakeNow()
             }
         }
@@ -45,6 +48,7 @@ class M7WallpaperService : WallpaperService() {
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_ON)
                 addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_USER_PRESENT)
                 addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
             }
             runCatching {
@@ -52,16 +56,19 @@ class M7WallpaperService : WallpaperService() {
                     applicationContext,
                     systemReceiver,
                     filter,
-                    ContextCompat.RECEIVER_NOT_EXPORTED
+                    // Protected system broadcasts (screen on/off, user present).
+                    ContextCompat.RECEIVER_EXPORTED
                 )
                 receiverRegistered = true
+            }.onFailure {
+                android.util.Log.e("M7Video", "system receiver registration failed", it)
             }
         }
 
         override fun onSurfaceCreated(holder: SurfaceHolder) {
             super.onSurfaceCreated(holder)
             stopRenderThread()
-            renderThread = RenderThread(applicationContext, store, holder).apply {
+            renderThread = RenderThread(applicationContext, store, holder, engineToken).apply {
                 setVisible(isVisible)
                 start()
             }
@@ -74,7 +81,7 @@ class M7WallpaperService : WallpaperService() {
 
         override fun onVisibilityChanged(visible: Boolean) {
             super.onVisibilityChanged(visible)
-            AudioReactiveBridge.setSurfaceVisible(visible)
+            AudioReactiveBridge.setEngineVisible(engineToken, visible)
             renderThread?.setVisible(visible)
         }
 
@@ -96,8 +103,10 @@ class M7WallpaperService : WallpaperService() {
         }
 
         override fun onDestroy() {
+            AudioReactiveBridge.setEngineVisible(engineToken, false)
             stopRenderThread()
             store.removeListener(configListener)
+            store.close()
             if (receiverRegistered) {
                 runCatching { applicationContext.unregisterReceiver(systemReceiver) }
                 receiverRegistered = false
@@ -116,6 +125,7 @@ class M7WallpaperService : WallpaperService() {
         private val context: Context,
         private val store: WallpaperStore,
         private val holder: SurfaceHolder,
+        private val engineToken: Int,
     ) : Thread("m7wall-gl-render") {
 
         private val lock = ReentrantLock()
@@ -179,13 +189,35 @@ class M7WallpaperService : WallpaperService() {
         }
 
         override fun run() {
+            var attempts = 0
+            while (running) {
+                val retry = runSession()
+                if (!retry || !running) break
+                attempts++
+                if (attempts >= 3) {
+                    store.setLastError("Display surface lost repeatedly; reopen the wallpaper")
+                    break
+                }
+                try {
+                    sleep(300L * attempts)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
+
+        // Runs one EGL session. Returns true when the surface was lost and a retry may help.
+        private fun runSession(): Boolean {
             if (!initEgl()) {
                 store.setLastError("OpenGL ES 3.0 context unavailable on this device")
-                return
+                return false
             }
             val vertSrc = runCatching {
                 context.assets.open("shaders/fullscreen.vert").bufferedReader().use { it.readText() }
-            }.getOrNull() ?: return
+            }.getOrNull() ?: run {
+                releaseEgl()
+                return false
+            }
             val fallbackFrag = runCatching {
                 context.assets.open("shaders/anime_multiverse.frag").bufferedReader().use { it.readText() }
             }.getOrNull()
@@ -205,7 +237,11 @@ class M7WallpaperService : WallpaperService() {
             var governorCap = 60
             val tintRgb = floatArrayOf(1f, 1f, 1f)
             val audioBands = floatArrayOf(0f, 0f, 0f, 0f)
-            val startNanos = System.nanoTime()
+            var startNanos = System.nanoTime()
+            var surfaceLost = false
+            var videoRetryCount = 0
+            var videoRetryAt = 0L
+            var videoEverDrew = false
 
             try {
                 while (running) {
@@ -216,23 +252,31 @@ class M7WallpaperService : WallpaperService() {
                     // Sleep on condition while hidden or screen-off (0 CPU wakeups).
                     if (!isVisibleNow || !screenOn || batteryPaused) {
                         videoRenderer.setPaused(true)
-                        AudioReactiveBridge.setSurfaceVisible(false)
+                        AudioReactiveBridge.setEngineVisible(engineToken, false)
                         lock.withLock {
                             while (running && (!visible || !powerManager.isInteractive ||
                                     (config.pauseOnBatterySaver && powerManager.isPowerSaveMode))) {
                                 if (configDirty) break
-                                wake.await()
+                                // Timed wait: even if a screen-on broadcast is missed,
+                                // the loop re-checks visibility every half second.
+                                wake.await(500, TimeUnit.MILLISECONDS)
                             }
                         }
                         if (configDirty) {
                             config = store.load()
                             configDirty = false
                         }
-                        videoRenderer.invalidateFrame()
+                        // Resume smoothly after screen-off / app switch without jarring restart.
+                        if (running && visible && powerManager.isInteractive &&
+                            !(config.pauseOnBatterySaver && powerManager.isPowerSaveMode)
+                        ) {
+                            videoRenderer.setPaused(false)
+                            videoRenderer.invalidateFrame()
+                        }
                         continue
                     }
 
-                    AudioReactiveBridge.setSurfaceVisible(true)
+                    AudioReactiveBridge.setEngineVisible(engineToken, true)
                     if (configDirty) {
                         config = store.load()
                         configDirty = false
@@ -245,6 +289,8 @@ class M7WallpaperService : WallpaperService() {
                     if (key != loadedKey) {
                         loadedKey = key
                         lastVideoError = null
+                        videoRetryCount = 0
+                        videoEverDrew = false
                         if (active.kind == WallpaperKind.VIDEO && source != null) {
                             isVideo = true
                             videoRenderer.prepare(source, config.muted)
@@ -279,6 +325,16 @@ class M7WallpaperService : WallpaperService() {
                         if (vidErr != null && vidErr != lastVideoError) {
                             lastVideoError = vidErr
                             store.setLastError(lastVideoError)
+                            videoRetryAt = System.nanoTime() + 1_500_000_000L
+                        }
+                        if (vidErr != null && System.nanoTime() >= videoRetryAt) {
+                            // A decoder can fail on screen-off/on or codec pressure;
+                            // rebuild the pipeline and keep retrying (capped backoff)
+                            // so the wallpaper never stays stopped.
+                            videoRetryCount++
+                            val backoff = minOf(60_000_000_000L, 2_000_000_000L * videoRetryCount)
+                            videoRetryAt = System.nanoTime() + backoff
+                            source?.let { videoRenderer.recover(it, config.muted) }
                         }
                         if (vidErr != null) {
                             AudioReactiveBridge.readInto(
@@ -299,7 +355,34 @@ class M7WallpaperService : WallpaperService() {
                             )
                             swapped = true
                         } else {
-                            swapped = videoRenderer.draw(surfaceW, surfaceH, config.scalingMode, tintRgb)
+                            val drew = videoRenderer.draw(surfaceW, surfaceH, config.scalingMode, tintRgb)
+                            if (drew) {
+                                videoEverDrew = true
+                                videoRetryCount = 0
+                                swapped = true
+                            } else if (!videoEverDrew) {
+                                // No decoded frame yet: keep the shader animating
+                                // instead of showing an empty surface.
+                                AudioReactiveBridge.readInto(
+                                    audioBands, config.audioGain, elapsed, config.audioReactive
+                                )
+                                shaderRenderer.draw(
+                                    surfaceW,
+                                    surfaceH,
+                                    elapsed,
+                                    tintRgb,
+                                    audioBands,
+                                    1f,
+                                    1f,
+                                    touchX,
+                                    touchY,
+                                    touchPressed,
+                                    touchInside,
+                                )
+                                swapped = true
+                            } else {
+                                swapped = false
+                            }
                         }
                     } else {
                         AudioReactiveBridge.readInto(audioBands, config.audioGain, elapsed, config.audioReactive)
@@ -323,7 +406,8 @@ class M7WallpaperService : WallpaperService() {
                         if (!EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
                             val err = EGL14.eglGetError()
                             if (err == EGL14.EGL_BAD_SURFACE || err == 0x300E /* EGL_CONTEXT_LOST */) {
-                                store.setLastError("Display surface lost; awaiting recreation")
+                                store.setLastError("Display surface lost; recreating renderer")
+                                surfaceLost = true
                                 break
                             }
                         }
@@ -364,10 +448,12 @@ class M7WallpaperService : WallpaperService() {
                     }
                 }
             } finally {
+                AudioReactiveBridge.setEngineVisible(engineToken, false)
                 videoRenderer.release()
                 shaderRenderer.release()
                 releaseEgl()
             }
+            return surfaceLost
         }
 
         private fun initEgl(): Boolean {
@@ -387,20 +473,10 @@ class M7WallpaperService : WallpaperService() {
                 EGL14.EGL_ALPHA_SIZE, 8,
                 EGL14.EGL_NONE
             )
-            val es2FallbackAttribs = intArrayOf(
-                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-                EGL14.EGL_RED_SIZE, 8,
-                EGL14.EGL_GREEN_SIZE, 8,
-                EGL14.EGL_BLUE_SIZE, 8,
-                EGL14.EGL_NONE
-            )
             val chosePrimary = EGL14.eglChooseConfig(
                 eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0
             ) && numConfigs[0] > 0
-            val choseFallback = !chosePrimary && EGL14.eglChooseConfig(
-                eglDisplay, es2FallbackAttribs, 0, configs, 0, 1, numConfigs, 0
-            ) && numConfigs[0] > 0
-            if (!chosePrimary && !choseFallback) {
+            if (!chosePrimary) {
                 releaseEgl()
                 return false
             }
@@ -423,6 +499,7 @@ class M7WallpaperService : WallpaperService() {
                 releaseEgl()
                 return false
             }
+            store.setGpuVendor(android.opengl.GLES30.glGetString(android.opengl.GLES30.GL_VENDOR))
             return true
         }
 

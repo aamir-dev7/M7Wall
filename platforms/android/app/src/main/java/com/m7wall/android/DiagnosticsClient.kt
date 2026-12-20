@@ -1,6 +1,7 @@
 package com.m7wall.android
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
@@ -16,7 +17,7 @@ object DiagnosticsClient {
     private const val TELEMETRY_HOST = "firestore.googleapis.com"
     private const val PROJECT_ID = "gen-lang-client-0098076593"
     private const val DATABASE_ID = "ai-studio-m7wall-c805aa1d-496c-4277-bc4b-68d054047366"
-    private const val APP_VERSION = "0.1.0"
+    private const val APP_VERSION = BuildConfig.VERSION_NAME
     private const val PREFS = "m7wall_diag"
 
     fun isTrustedTelemetryUrl(url: String): Boolean {
@@ -41,6 +42,17 @@ object DiagnosticsClient {
         Thread({
             runCatching { sendHeartbeat(context, config) }
         }, "m7wall-diag").start()
+    }
+
+    // Uploads the last locally recorded crash once, only when the user opted in.
+    fun syncPendingCrashIfEnabled(context: Context, config: AppConfig) {
+        if (!config.diagnosticsEnabled) return
+        val pending = CrashRecorder.read(context) ?: return
+        Thread({
+            runCatching {
+                if (sendCrash(context, pending)) CrashRecorder.clear(context)
+            }
+        }, "m7wall-crash-upload").start()
     }
 
     fun checkLatestRelease(callback: (String?) -> Unit) {
@@ -80,13 +92,7 @@ object DiagnosticsClient {
         val today = System.currentTimeMillis() / 86_400_000L
         if (prefs.getLong("last_heartbeat_day", -1L) == today) return
 
-        var installHash = prefs.getString("install_hash", "").orEmpty()
-        if (installHash.length != 64 || !installHash.all { it in '0'..'9' || it in 'a'..'f' }) {
-            val rnd = ByteArray(32)
-            SecureRandom().nextBytes(rnd)
-            installHash = sha256Hex(rnd)
-            prefs.edit().putString("install_hash", installHash).apply()
-        }
+        val installHash = ensureInstallHash(prefs)
 
         val url = "https://$TELEMETRY_HOST/v1/projects/$PROJECT_ID/databases/$DATABASE_ID/documents:commit"
         if (!isTrustedTelemetryUrl(url)) return
@@ -115,14 +121,18 @@ object DiagnosticsClient {
             else -> "unknown"
         }
 
+        val gpuVendor = WallpaperStore.normalizeGpuVendor(
+            context.getSharedPreferences("m7wall_prefs", Context.MODE_PRIVATE)
+                .getString("gpu_vendor_v1", null)
+        )
         val fields = JSONObject()
             .put("install_hash", strVal(installHash))
             .put("platform", strVal("android"))
             .put("version", strVal(APP_VERSION))
             .put("os_family", strVal("Android"))
-            .put("os_build", strVal("api-${Build.VERSION.SDK_INT}"))
+            .put("os_build", strVal("SDK ${Build.VERSION.SDK_INT}"))
             .put("arch", strVal(arch))
-            .put("gpu_vendor", strVal("unknown"))
+            .put("gpu_vendor", strVal(gpuVendor))
             .put("gpu_backend", strVal("gles"))
             .put("display_count", JSONObject().put("integerValue", "1"))
             .put("primary_res", strVal(primaryRes))
@@ -165,6 +175,80 @@ object DiagnosticsClient {
     }
 
     private fun strVal(v: String): JSONObject = JSONObject().put("stringValue", v)
+
+    private fun ensureInstallHash(prefs: SharedPreferences): String {
+        val existing = prefs.getString("install_hash", "").orEmpty()
+        if (existing.length == 64 && existing.all { it in '0'..'9' || it in 'a'..'f' }) {
+            return existing
+        }
+        val rnd = ByteArray(32)
+        SecureRandom().nextBytes(rnd)
+        val fresh = sha256Hex(rnd)
+        prefs.edit().putString("install_hash", fresh).apply()
+        return fresh
+    }
+
+    private fun sendCrash(context: Context, pending: JSONObject): Boolean {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val today = System.currentTimeMillis() / 86_400_000L
+        val installHash = ensureInstallHash(prefs)
+        val severity = when (pending.optString("severity")) {
+            "PANIC" -> "PANIC"
+            "WARN" -> "WARN"
+            else -> "ERROR"
+        }
+        val message = pending.optString("message").take(400).ifBlank { "unspecified error" }
+        val signature = sha256Hex(
+            "android|$APP_VERSION|$severity|android|${message.take(80)}".toByteArray(Charsets.UTF_8)
+        )
+        val docId = sha256Hex(
+            "${installHash}_${signature}_$today".toByteArray(Charsets.UTF_8)
+        )
+        val url = "https://$TELEMETRY_HOST/v1/projects/$PROJECT_ID/databases/$DATABASE_ID/documents:commit"
+        if (!isTrustedTelemetryUrl(url)) return false
+        val docName = "projects/$PROJECT_ID/databases/$DATABASE_ID/documents/crashes/$docId"
+        val gpuVendor = WallpaperStore.normalizeGpuVendor(
+            context.getSharedPreferences("m7wall_prefs", Context.MODE_PRIVATE)
+                .getString("gpu_vendor_v1", null)
+        )
+        val fields = JSONObject()
+            .put("signature_hash", strVal(signature))
+            .put("platform", strVal("android"))
+            .put("version", strVal(APP_VERSION))
+            .put("severity", strVal(severity))
+            .put("source", strVal("android"))
+            .put("message", strVal(message))
+            .put("os_build", strVal("SDK ${Build.VERSION.SDK_INT}"))
+            .put("gpu_vendor", strVal(gpuVendor))
+            .put("gpu_backend", strVal("gles"))
+            .put("display_count", JSONObject().put("integerValue", "1"))
+            .put("status", strVal("open"))
+        val write = JSONObject()
+            .put("update", JSONObject().put("name", docName).put("fields", fields))
+            .put(
+                "updateTransforms",
+                JSONArray().put(
+                    JSONObject().put("fieldPath", "created_at").put("setToServerValue", "REQUEST_TIME")
+                )
+            )
+            .put("currentDocument", JSONObject().put("exists", false))
+        val payload = JSONObject().put("writes", JSONArray().put(write)).toString()
+        val conn = (URL(url).openConnection() as HttpsURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            instanceFollowRedirects = false
+            connectTimeout = 2000
+            readTimeout = 3000
+            setRequestProperty("Content-Type", "application/json")
+        }
+        return try {
+            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            code == 200 || code == 409
+        } finally {
+            conn.disconnect()
+        }
+    }
 
     fun sha256Hex(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes)

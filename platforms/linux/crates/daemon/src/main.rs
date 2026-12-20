@@ -245,13 +245,55 @@ fn run() -> Result<()> {
     let mut last_power_check = Instant::now() - Duration::from_secs(10);
     let mut on_battery = false;
     let mut fullscreen_paused = false;
-    let mut cpu_sample: Option<f32> = None;
-    let mut ram_sample: Option<f32> = None;
+    let mut cpu_sample: Option<f64> = None;
+    let mut ram_sample: Option<f64> = None;
 
     loop {
         let frame_start = Instant::now();
         backend.poll_events();
+        // Drop wgpu::Surface renderers BEFORE destroying underlying Wayland surfaces (prevents UAF).
+        let removed_ids = backend.take_removed_ids();
+        if !removed_ids.is_empty() {
+            renderers.retain(|r| !removed_ids.iter().any(|id| id == &r.display_id));
+            decoders.retain(|key, _| {
+                !removed_ids
+                    .iter()
+                    .any(|id| key.ends_with(&format!("@{id}")))
+            });
+            backend.destroy_removed_surfaces();
+        }
         let current_displays = backend.displays();
+        if !current_displays.is_empty() {
+            renderers.retain(|r| current_displays.iter().any(|d| d.id == r.display_id));
+        }
+        // Attach renderers dynamically for hotplugged outputs.
+        if let Some(gpu_ctx) = gpu.as_ref() {
+            for target in backend.targets() {
+                if renderers.iter().any(|r| r.display_id == target.info.id) {
+                    continue;
+                }
+                match unsafe {
+                    SurfaceRenderer::new(
+                        gpu_ctx,
+                        target.info.id.clone(),
+                        target.raw_display,
+                        target.raw_window,
+                        target.info.width,
+                        target.info.height,
+                    )
+                } {
+                    Ok(r) => renderers.push(r),
+                    Err(err) => append_log(
+                        "daemon.log",
+                        "ERROR",
+                        &format!(
+                            "Hotplug surface init failed for {}: {err:#}",
+                            target.info.name
+                        ),
+                    ),
+                }
+            }
+        }
 
         let (check_fs, _) = state
             .lock()
@@ -355,7 +397,10 @@ fn run() -> Result<()> {
 
                 let (media_w, media_h) = if wp.kind.video() {
                     if let Some(source_path) = wp.path.as_ref() {
-                        active_video_ids.push(wp.id.clone());
+                        // One decoder per display: two monitors showing the same
+                        // video must not fight over a single frame slot.
+                        let video_key = format!("{}@{}", wp.id, renderer.display_id);
+                        active_video_ids.push(video_key.clone());
                         if needs_proxy(source_path, wp.width, wp.height) {
                             let target_w = renderer.width.clamp(640, 1920);
                             let target_h = renderer.height.clamp(360, 1080);
@@ -370,21 +415,26 @@ fn run() -> Result<()> {
                             );
                         }
                         let play_path = resolve_playback_path(&wp.id, source_path);
-                        let decode_w = wp.width.min(renderer.width).clamp(320, 1920);
-                        let decode_h = wp.height.min(renderer.height).clamp(180, 1080);
+                        let (decode_w, decode_h) = fit_decode_dimensions(
+                            wp.width,
+                            wp.height,
+                            renderer.width,
+                            renderer.height,
+                        );
+                        let video_fps = governor.effective_fps(cfg.fps.video_cap_hz());
                         let needs_spawn = decoders
-                            .get(&wp.id)
-                            .is_none_or(|(p, fps, _)| p != &play_path || *fps != base_fps);
+                            .get(&video_key)
+                            .is_none_or(|(p, fps, _)| p != &play_path || *fps != video_fps);
                         if needs_spawn {
                             let decoder = VideoDecoder::start(
                                 play_path.clone(),
                                 decode_w,
                                 decode_h,
-                                base_fps,
+                                video_fps,
                             );
-                            decoders.insert(wp.id.clone(), (play_path, base_fps, decoder));
+                            decoders.insert(video_key.clone(), (play_path, video_fps, decoder));
                         }
-                        if let Some((_, _, dec)) = decoders.get(&wp.id)
+                        if let Some((_, _, dec)) = decoders.get(&video_key)
                             && let Some(frame) = dec.take_frame()
                         {
                             renderer.upload_video_frame(
@@ -445,11 +495,23 @@ fn run() -> Result<()> {
     }
 
     stop.store(true, Ordering::Release);
+    audio.shutdown();
     decoders.clear();
     if let Ok(sock) = m7wall_linux_shared::socket_path() {
         let _ = fs::remove_file(sock);
     }
     Ok(())
+}
+
+fn fit_decode_dimensions(media_w: u32, media_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let mw = media_w.max(1) as f64;
+    let mh = media_h.max(1) as f64;
+    let tw = max_w.clamp(320, 1920) as f64;
+    let th = max_h.clamp(180, 1080) as f64;
+    let scale = (tw / mw).min(th / mh).min(1.0);
+    let w = ((mw * scale).round() as u32).clamp(160, 1920) & !1;
+    let h = ((mh * scale).round() as u32).clamp(90, 1080) & !1;
+    (w.max(160), h.max(90))
 }
 
 fn maybe_queue_proxy(
@@ -502,13 +564,26 @@ fn handle_client(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let cmd: Command = read_ipc_json(&mut stream)?;
 
+    // Run slow ffprobe / ffmpeg import work outside the Mutex<DaemonState> lock
+    // so the render loop and status polling never freeze during media import.
+    let prepared_import = if let Command::Import(paths) = &cmd {
+        Some(prepare_import_items(paths))
+    } else {
+        None
+    };
+
     let reply = {
         let mut guard = state
             .lock()
             .map_err(|_| anyhow::anyhow!("State poisoned"))?;
         guard.message = None;
         guard.error = None;
-        if let Err(err) = apply_command(&mut guard, cmd, audio) {
+        let res = if let Some(items_res) = prepared_import {
+            merge_prepared_imports(&mut guard, items_res)
+        } else {
+            apply_command(&mut guard, cmd, audio)
+        };
+        if let Err(err) = res {
             guard.error = Some(format!("{err:#}"));
         }
         Reply {
@@ -521,66 +596,84 @@ fn handle_client(
     Ok(())
 }
 
+fn prepare_import_items(paths: &[PathBuf]) -> Result<Vec<Wallpaper>> {
+    let mut items = Vec::new();
+    for raw in paths.iter().take(30) {
+        if raw.as_os_str().is_empty() {
+            continue;
+        }
+        let canonical = validate_local_file(raw)?;
+        let kind = Kind::from_path(&canonical)?;
+        let title = canonical
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Wallpaper")
+            .chars()
+            .take(80)
+            .collect::<String>();
+        let id = make_wallpaper_id(&title);
+        let (width, height, fps, thumbnail) = if kind.video() {
+            let meta = probe_video(&canonical).unwrap_or(media::VideoMetadata {
+                width: 1920,
+                height: 1080,
+                fps: None,
+            });
+            let thumb = extract_thumb_for_id(&canonical, &id);
+            (meta.width, meta.height, meta.fps, thumb)
+        } else {
+            (1920, 1080, None, None)
+        };
+        items.push(Wallpaper {
+            id,
+            title,
+            kind,
+            path: Some(canonical),
+            shader_id: None,
+            favorite: false,
+            width,
+            height,
+            fps,
+            thumbnail,
+        });
+    }
+    Ok(items)
+}
+
+fn merge_prepared_imports(state: &mut DaemonState, res: Result<Vec<Wallpaper>>) -> Result<()> {
+    let items = res?;
+    let mut added = 0usize;
+    for item in items {
+        let already = state
+            .config
+            .library
+            .iter()
+            .any(|w| w.path.as_deref() == item.path.as_deref());
+        if already {
+            if let Some(thumb) = item.thumbnail {
+                let _ = fs::remove_file(thumb);
+            }
+            continue;
+        }
+        state.config.library.push(item);
+        added += 1;
+    }
+    state.message = Some(if added == 0 {
+        "No new wallpapers added".to_owned()
+    } else {
+        format!("Added {added} wallpaper(s)")
+    });
+    state.config.save()?;
+    Ok(())
+}
+
 fn apply_command(state: &mut DaemonState, cmd: Command, audio: &AudioLevels) -> Result<()> {
     let mut dirty = true;
     match cmd {
         Command::Status => {
             dirty = false;
         }
-        Command::Import(paths) => {
-            let mut added = 0usize;
-            for raw in paths.into_iter().take(30) {
-                if raw.as_os_str().is_empty() {
-                    continue;
-                }
-                let canonical = validate_local_file(&raw)?;
-                if state
-                    .config
-                    .library
-                    .iter()
-                    .any(|w| w.path.as_deref() == Some(canonical.as_path()))
-                {
-                    continue;
-                }
-                let kind = Kind::from_path(&canonical)?;
-                let title = canonical
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Wallpaper")
-                    .chars()
-                    .take(80)
-                    .collect::<String>();
-                let id = make_wallpaper_id(&title);
-                let (width, height, fps, thumbnail) = if kind.video() {
-                    let meta = probe_video(&canonical).unwrap_or(media::VideoMetadata {
-                        width: 1920,
-                        height: 1080,
-                        fps: None,
-                    });
-                    let thumb = extract_thumb_for_id(&canonical, &id);
-                    (meta.width, meta.height, meta.fps, thumb)
-                } else {
-                    (1920, 1080, None, None)
-                };
-                state.config.library.push(Wallpaper {
-                    id,
-                    title,
-                    kind,
-                    path: Some(canonical),
-                    shader_id: None,
-                    favorite: false,
-                    width,
-                    height,
-                    fps,
-                    thumbnail,
-                });
-                added += 1;
-            }
-            state.message = Some(if added == 0 {
-                "No new wallpapers added".to_owned()
-            } else {
-                format!("Added {added} wallpaper(s)")
-            });
+        Command::Import(_) => {
+            dirty = false;
         }
         Command::Apply { id, display } => {
             if state.config.wallpaper(&id).is_none() {

@@ -2,7 +2,6 @@ package com.m7wall.android
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
 import android.app.WallpaperManager
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -10,63 +9,88 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
-import android.widget.AdapterView
-import android.widget.ArrayAdapter
+import android.view.ViewGroup
+import android.view.animation.AccelerateInterpolator
+import android.view.animation.DecelerateInterpolator
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
-import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var store: WallpaperStore
     private lateinit var config: AppConfig
+
+    private lateinit var rootFrame: FrameLayout
     private lateinit var libraryContainer: LinearLayout
     private lateinit var statusLabel: TextView
     private lateinit var errorBanner: TextView
-    private lateinit var updateBanner: LinearLayout
-    private lateinit var updateText: TextView
-    private lateinit var updateActionBtn: Button
-    private lateinit var updateOpenBtn: Button
-    private lateinit var checkUpdatesBtn: Button
     private lateinit var audioSwitch: Switch
+    private lateinit var scalingChips: LinearLayout
+    private lateinit var fpsChips: LinearLayout
+
+    private var settingsOverlay: FrameLayout? = null
+    private var settingsSheet: LinearLayout? = null
+    private var settingsContent: LinearLayout? = null
+    private var settingsOpen = false
+
+    private var updateBanner: LinearLayout? = null
+    private var updateText: TextView? = null
+    private var updateActionBtn: Button? = null
+    private var updateOpenBtn: Button? = null
+    private var checkUpdatesBtn: Button? = null
+    private var updateMessage: String? = null
+
     private var favoritesOnly = false
+    private var suppressAudioToggle = false
     private var updateBusy = false
     private var pendingUpdate: UpdateChecker.UpdateInfo? = null
     private var downloadedApk: File? = null
 
-    private val pickVideoLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) importUriAsync(uri, WallpaperKind.VIDEO)
-    }
+    private val cardViews = LinkedHashMap<String, FrameLayout>()
+    private val activeBorders = LinkedHashMap<String, View>()
+    private val activeBadges = LinkedHashMap<String, TextView>()
+    private val thumbExecutor = Executors.newFixedThreadPool(2)
 
-    private val pickShaderLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) importUriAsync(uri, WallpaperKind.SHADER)
-    }
+    private val pickVideosLauncher =
+        registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+            if (!uris.isNullOrEmpty()) importUris(uris, WallpaperKind.VIDEO)
+        }
+
+    private val pickShadersLauncher =
+        registerForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+            if (!uris.isNullOrEmpty()) importUris(uris, WallpaperKind.SHADER)
+        }
 
     private val audioProjectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -80,14 +104,18 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.startForegroundService(this, svc)
             config = config.copy(audioReactive = true)
             store.save(config)
-            statusLabel.text = "Audio-reactive capture running"
+            statusLabel.text = "Audio capture running"
         } else {
-            audioSwitch.isChecked = false
+            setAudioSwitchSilently(false)
             config = config.copy(audioReactive = false)
             store.save(config)
             statusLabel.text = "Audio capture cancelled"
         }
     }
+
+    private val notificationPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* Notification is optional; the capture service still runs without it. */ }
 
     private val recordPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -96,10 +124,12 @@ class MainActivity : AppCompatActivity() {
             AudioReactiveBridge.startVisualizerFallback()
             config = config.copy(audioReactive = true)
             store.save(config)
-            statusLabel.text = "Audio visualizer fallback active"
+            statusLabel.text = "Visualizer fallback active"
         } else {
-            audioSwitch.isChecked = false
-            statusLabel.text = "Permission denied; audio reactivity off"
+            setAudioSwitchSilently(false)
+            config = config.copy(audioReactive = false)
+            store.save(config)
+            statusLabel.text = "Permission denied; audio off"
         }
     }
 
@@ -107,442 +137,467 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         store = WallpaperStore(this)
         config = store.load()
-        setContentView(buildUi())
+
+        rootFrame = FrameLayout(this).apply { setBackgroundColor(getColor(R.color.m7_bg)) }
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            isFillViewport = true
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(28))
+        }
+        // targetSdk 35 draws edge-to-edge: keep content clear of the status/nav bars.
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(dp(18), dp(18) + bars.top, dp(18), dp(28) + bars.bottom)
+            insets
+        }
+        scroll.addView(root)
+        rootFrame.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+        buildContent(root)
+        setContentView(rootFrame)
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (settingsOpen) {
+                    closeSettings()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                }
+            }
+        })
+
         refreshErrorBanner()
         renderLibrary()
         UpdateChecker.cleanupOldUpdates(this)
         DiagnosticsClient.syncHeartbeatIfEnabled(this, config)
-        if (config.autoUpdate) {
-            runUpdateCheck(manual = false)
-        }
+        DiagnosticsClient.syncPendingCrashIfEnabled(this, config)
+        if (config.autoUpdate) runUpdateCheck(manual = false)
     }
 
     override fun onResume() {
         super.onResume()
         refreshErrorBanner()
-    }
-
-    private fun refreshErrorBanner() {
-        val lastErr = store.getLastError()
-        if (lastErr.isNullOrBlank()) {
-            errorBanner.visibility = View.GONE
-        } else {
-            errorBanner.text = "Last engine notice: $lastErr"
-            errorBanner.visibility = View.VISIBLE
+        if (::audioSwitch.isInitialized && config.audioReactive) {
+            val stillRunning = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                AudioReactiveBridge.isCaptureActive()
+            } else {
+                true
+            }
+            if (!stillRunning) {
+                setAudioSwitchSilently(false)
+                config = config.copy(audioReactive = false)
+                store.save(config)
+            }
         }
     }
 
-    private fun buildUi(): View {
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(getColor(R.color.m7_bg))
-        }
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(24), dp(20), dp(36))
-        }
-        scroll.addView(root)
+    override fun onDestroy() {
+        store.close()
+        thumbExecutor.shutdownNow()
+        super.onDestroy()
+    }
 
-        root.addView(text("M7Wallpaper", 26f, R.color.m7_text, bold = true))
-        val ver = UpdateChecker.currentVersionName(this)
-        root.addView(text("Android Studio v$ver · GLES 3.0 + MediaCodec", 12f, R.color.m7_muted))
+    // ---------------------------------------------------------------- content
+
+    private fun buildContent(root: LinearLayout) {
+        root.addView(buildHeader())
         root.addView(spacer(14))
 
-        val setBtn = primaryButton("Set as Live Wallpaper") {
-            val intent = Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
-                putExtra(
-                    WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT,
-                    ComponentName(this@MainActivity, M7WallpaperService::class.java)
-                )
-            }
-            runCatching { startActivity(intent) }.onFailure {
-                toast("Your launcher does not support live wallpaper picker.")
-            }
-        }
-        root.addView(setBtn)
-        root.addView(spacer(10))
+        root.addView(
+            primaryButton("Set as Live Wallpaper") {
+                val intent = Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
+                    putExtra(
+                        WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT,
+                        ComponentName(this@MainActivity, M7WallpaperService::class.java)
+                    )
+                }
+                runCatching { startActivity(intent) }
+                    .onFailure { toast("Your launcher does not support the live wallpaper picker.") }
+            },
+            LinearLayout.LayoutParams(-1, -2)
+        )
+        root.addView(spacer(8))
 
-        val addRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val addVideo = secondaryButton("+ Add Video") {
-            pickVideoLauncher.launch(arrayOf("video/*"))
-        }
-        val addShader = secondaryButton("+ Add Shader") {
-            pickShaderLauncher.launch(arrayOf("*/*"))
-        }
-        val half = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        addRow.addView(addVideo, LinearLayout.LayoutParams(half).apply { marginEnd = dp(8) })
-        addRow.addView(addShader, half)
-        root.addView(addRow)
-        root.addView(spacer(10))
-
-        statusLabel = text("Ready · tap any wallpaper to apply", 12f, R.color.m7_ok)
+        statusLabel = text("Ready · tap a wallpaper to apply", 11f, R.color.m7_ok)
         root.addView(statusLabel)
-
-        errorBanner = text("", 12f, R.color.m7_warn).apply {
+        errorBanner = text("", 11f, R.color.m7_warn).apply {
             visibility = View.GONE
-            setPadding(0, dp(4), 0, 0)
+            setPadding(0, dp(3), 0, 0)
         }
         root.addView(errorBanner)
         root.addView(spacer(14))
 
-        if (!config.diagnosticsPromptShown) {
-            val diagCard = cardContainer()
-            diagCard.addView(text("Help improve M7Wallpaper?", 15f, R.color.m7_text, bold = true))
-            diagCard.addView(
-                text(
-                    "Optional anonymous version & crash counts (OFF by default). " +
-                        "Never sends video names, URIs, or screenshots.",
-                    12f,
-                    R.color.m7_muted
-                )
-            )
-            diagCard.addView(spacer(8))
-            val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            val enableBtn = primaryButton("Enable") {
-                config = config.copy(diagnosticsEnabled = true, diagnosticsPromptShown = true)
-                store.save(config)
-                DiagnosticsClient.syncHeartbeatIfEnabled(this, config)
-                diagCard.visibility = View.GONE
-            }
-            val skipBtn = secondaryButton("No thanks") {
-                config = config.copy(diagnosticsEnabled = false, diagnosticsPromptShown = true)
-                store.save(config)
-                diagCard.visibility = View.GONE
-            }
-            btnRow.addView(enableBtn, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
-            btnRow.addView(skipBtn, LinearLayout.LayoutParams(0, -2, 1f))
-            diagCard.addView(btnRow)
-            root.addView(diagCard)
-            root.addView(spacer(14))
-        }
-
+        // Library header: title + favorites + add.
         val libHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        libHeader.addView(
-            text("Library", 18f, R.color.m7_text, bold = true),
-            LinearLayout.LayoutParams(0, -2, 1f)
-        )
-        val favFilter = secondaryButton("★ Favorites") {
+        libHeader.addView(text("Library", 17f, R.color.m7_text, bold = true, font = FONT_DISPLAY),
+            LinearLayout.LayoutParams(0, -2, 1f))
+        libHeader.addView(iconButton(R.drawable.ic_m7_star) {
             favoritesOnly = !favoritesOnly
             renderLibrary()
-        }
-        libHeader.addView(favFilter)
+        }, LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(6) })
+        libHeader.addView(iconButton(R.drawable.ic_m7_add) {
+            pickVideosLauncher.launch("video/*")
+        }, LinearLayout.LayoutParams(dp(34), dp(34)))
         root.addView(libHeader)
         root.addView(spacer(8))
 
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(getColor(R.color.m7_card), dp(7))
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
         libraryContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(libraryContainer)
+        box.addView(libraryContainer)
+        root.addView(box)
+        root.addView(spacer(12))
+
+        root.addView(buildPlaybackCard())
         root.addView(spacer(16))
+        root.addView(
+            text("M7Wallpaper · Android preview", 10f, R.color.m7_muted).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+            },
+            LinearLayout.LayoutParams(-1, -2)
+        )
+    }
 
-        // Controls card
-        val ctrl = cardContainer()
-        ctrl.addView(text("Playback & Visuals", 16f, R.color.m7_text, bold = true))
-        ctrl.addView(spacer(8))
+    private fun buildHeader(): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_brand_logo)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }, LinearLayout.LayoutParams(dp(40), dp(40)))
 
-        ctrl.addView(text("Frame Rate Cap", 12f, R.color.m7_muted))
-        ctrl.addView(Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                FpsMode.entries.map { it.label }
-            )
-            setSelection(config.fpsMode.ordinal)
-            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
-                    val mode = FpsMode.entries[pos]
-                    if (config.fpsMode != mode) {
-                        config = config.copy(fpsMode = mode)
-                        store.save(config)
-                    }
-                }
-                override fun onNothingSelected(p: AdapterView<*>?) = Unit
-            }
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), 0, 0, 0)
+        }
+        titleCol.addView(TextView(this).apply {
+            text = "M7Wall"
+            setTextColor(getColor(R.color.m7_text))
+            textSize = 23f
+            typeface = Typeface.create(FONT_DISPLAY, Typeface.NORMAL)
+            letterSpacing = 0.01f
         })
-        ctrl.addView(spacer(8))
-
-        ctrl.addView(text("Video Scaling", 12f, R.color.m7_muted))
-        ctrl.addView(Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                ScalingMode.entries.map { it.label }
-            )
-            setSelection(config.scalingMode.ordinal)
-            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
-                    val mode = ScalingMode.entries[pos]
-                    if (config.scalingMode != mode) {
-                        config = config.copy(scalingMode = mode)
-                        store.save(config)
-                    }
-                }
-                override fun onNothingSelected(p: AdapterView<*>?) = Unit
-            }
+        titleCol.addView(TextView(this).apply {
+            text = "LIVE WALLPAPER STUDIO"
+            setTextColor(getColor(R.color.m7_muted))
+            textSize = 8f
+            letterSpacing = 0.22f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         })
-        ctrl.addView(spacer(10))
+        row.addView(titleCol, LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(iconButton(R.drawable.ic_m7_settings) { openSettings() },
+            LinearLayout.LayoutParams(dp(38), dp(38)))
+        return row
+    }
 
-        ctrl.addView(text("Shader Speed", 12f, R.color.m7_muted))
-        ctrl.addView(SeekBar(this).apply {
-            max = 29
-            progress = ((config.shaderSpeed - 0.1f) * 10f).toInt().coerceIn(0, 29)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, prog: Int, fromUser: Boolean) {
-                    if (fromUser) {
-                        config = config.copy(shaderSpeed = 0.1f + prog / 10f)
-                        store.save(config)
-                    }
-                }
-                override fun onStartTrackingTouch(sb: SeekBar?) = Unit
-                override fun onStopTrackingTouch(sb: SeekBar?) = Unit
+    private fun buildPlaybackCard(): LinearLayout {
+        val card = cardContainer()
+        card.addView(cardTitle("Playback"))
+        card.addView(sectionTitle("Video scaling"))
+        scalingChips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        card.addView(scalingChips)
+        renderScalingChips()
+        card.addView(spacer(8))
+        card.addView(sectionTitle("Frame rate"))
+        fpsChips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        card.addView(fpsChips)
+        renderFpsChips()
+        card.addView(spacer(6))
+
+        val audioRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        audioRow.addView(text("Audio reactive", 12f, R.color.m7_muted),
+            LinearLayout.LayoutParams(0, -2, 1f))
+        audioSwitch = Switch(this).apply {
+            isChecked = config.audioReactive
+            setOnCheckedChangeListener { _, checked ->
+                if (!suppressAudioToggle) handleAudioToggle(checked)
+            }
+        }
+        audioRow.addView(audioSwitch)
+        card.addView(audioRow)
+        card.addView(SeekBar(this).apply {
+            max = 30
+            progress = (config.audioGain * 10f).toInt().coerceIn(0, 30)
+            setOnSeekBarChangeListener(simpleSeek { value ->
+                config = config.copy(audioGain = value / 10f)
+                store.save(config)
             })
         })
-        ctrl.addView(spacer(10))
-
-        ctrl.addView(toggle("Mute video audio", config.muted) { checked ->
-            config = config.copy(muted = checked)
-            store.save(config)
-        })
-        ctrl.addView(toggle("Pause on Battery Saver", config.pauseOnBatterySaver) { checked ->
-            config = config.copy(pauseOnBatterySaver = checked)
-            store.save(config)
-        })
-
-        audioSwitch = toggle("Audio-reactive shaders", config.audioReactive) { checked ->
-            handleAudioToggle(checked)
-        }
-        ctrl.addView(audioSwitch)
-        val audioNote = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            "Uses Android 10+ playback capture. On Xiaomi/Oppo/Samsung phones, allow " +
-                "unrestricted battery if audio sync stops in the background."
-        } else {
-            "Android 8-9 uses Visualizer fallback (needs mic permission) or gentle idle pulse."
-        }
-        ctrl.addView(text(audioNote, 11f, R.color.m7_muted))
-        ctrl.addView(spacer(8))
-
-        ctrl.addView(toggle("Auto-check updates (GitHub Releases)", config.autoUpdate) { checked ->
-            config = config.copy(autoUpdate = checked)
-            store.save(config)
-        })
-        ctrl.addView(toggle("Share anonymous diagnostics (opt-in)", config.diagnosticsEnabled) { checked ->
-            config = config.copy(diagnosticsEnabled = checked, diagnosticsPromptShown = true)
-            store.save(config)
-            if (checked) DiagnosticsClient.syncHeartbeatIfEnabled(this, config)
-        })
-        root.addView(ctrl)
-        root.addView(spacer(14))
-
-        updateBanner = cardContainer(highlighted = true).apply {
-            visibility = View.GONE
-        }
-        updateText = text("", 13f, R.color.m7_text, bold = true)
-        updateBanner.addView(updateText)
-        updateBanner.addView(spacer(8))
-        val updateBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        updateActionBtn = primaryButton("Download & Install") {
-            val ready = downloadedApk
-            val info = pendingUpdate
-            if (ready != null && ready.isFile) {
-                triggerApkInstall(ready)
-            } else if (info != null) {
-                startUpdateDownload(info)
-            }
-        }
-        updateOpenBtn = secondaryButton("Open Release") {
-            pendingUpdate?.let { UpdateChecker.openReleasePage(this, it.releaseUrl) }
-        }
-        updateBtns.addView(
-            updateActionBtn,
-            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) }
-        )
-        updateBtns.addView(updateOpenBtn, LinearLayout.LayoutParams(0, -2, 1f))
-        updateBanner.addView(updateBtns)
-        root.addView(updateBanner)
-        root.addView(spacer(10))
-
-        val toolsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val copyBtn = secondaryButton("Copy Bug Report") {
-            val report = store.buildRedactedReport(config, null)
-            val clip = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clip.setPrimaryClip(ClipData.newPlainText("M7Wallpaper Report", report))
-            toast("Copied redacted report")
-        }
-        checkUpdatesBtn = secondaryButton("Check for Updates") {
-            runUpdateCheck(manual = true)
-        }
-        toolsRow.addView(copyBtn, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
-        toolsRow.addView(checkUpdatesBtn, LinearLayout.LayoutParams(0, -2, 1f))
-        root.addView(toolsRow)
-
-        return scroll
+        return card
     }
 
-    private fun runUpdateCheck(manual: Boolean) {
-        if (updateBusy) return
-        updateBusy = true
-        checkUpdatesBtn.isEnabled = false
-        if (manual) {
-            statusLabel.text = "Checking GitHub releases…"
-        }
-        val appCtx = applicationContext
-        Thread({
-            val result = UpdateChecker.checkLatest(appCtx)
-            runOnUiThread {
-                updateBusy = false
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                checkUpdatesBtn.isEnabled = true
-                when (result) {
-                    is UpdateChecker.CheckResult.Available -> {
-                        if (!manual && UpdateChecker.recentlyFailed(appCtx, result.info.version)) {
-                            return@runOnUiThread
-                        }
-                        pendingUpdate = result.info
-                        downloadedApk = null
-                        updateText.text =
-                            "Update available: v${result.info.version} (${result.info.assetName})"
-                        updateActionBtn.text = "Download & Install"
-                        updateActionBtn.isEnabled = true
-                        updateBanner.visibility = View.VISIBLE
-                        statusLabel.text = "Update v${result.info.version} available"
-                    }
-                    is UpdateChecker.CheckResult.UpToDate -> {
-                        if (manual) {
-                            val ver = UpdateChecker.currentVersionName(appCtx)
-                            statusLabel.text = "Up to date (v$ver)"
-                        }
-                    }
-                    is UpdateChecker.CheckResult.Error -> {
-                        if (manual) {
-                            statusLabel.text = "Update check failed: ${result.message}"
-                        }
-                    }
-                }
-            }
-        }, "m7wall-update-check").start()
-    }
-
-    private fun startUpdateDownload(info: UpdateChecker.UpdateInfo) {
-        if (updateBusy) return
-        updateBusy = true
-        updateActionBtn.isEnabled = false
-        checkUpdatesBtn.isEnabled = false
-        val appCtx = applicationContext
-        UpdateChecker.recordAttempt(appCtx, info.version)
-        Thread({
-            try {
-                val file = UpdateChecker.downloadAndVerify(appCtx, info) { done, total ->
-                    val doneMb = done / (1024.0 * 1024.0)
-                    val totalMb = total / (1024.0 * 1024.0)
-                    runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        updateText.text = String.format(
-                            "Downloading v%s (%.1f / %.1f MB)…",
-                            info.version, doneMb, totalMb
-                        )
-                    }
-                }
-                runOnUiThread {
-                    updateBusy = false
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    downloadedApk = file
-                    updateActionBtn.isEnabled = true
-                    updateActionBtn.text = "Install Update"
-                    checkUpdatesBtn.isEnabled = true
-                    updateText.text = "v${info.version} verified (SHA-256). Ready to install."
-                    triggerApkInstall(file)
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    updateBusy = false
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    updateActionBtn.isEnabled = true
-                    checkUpdatesBtn.isEnabled = true
-                    val msg = e.message?.take(120) ?: "Download failed"
-                    updateText.text = "Update failed: $msg"
-                    statusLabel.text = "Update failed: $msg"
-                }
-            }
-        }, "m7wall-update-dl").start()
-    }
-
-    private fun triggerApkInstall(file: File) {
-        when (val res = UpdateChecker.installApk(this, file)) {
-            is UpdateChecker.InstallResult.Launched -> {
-                statusLabel.text = "Installer opened"
-            }
-            is UpdateChecker.InstallResult.NeedsPermission -> {
-                statusLabel.text = "Allow 'Install unknown apps', then tap Install Update"
-                toast("Enable Install unknown apps for M7Wallpaper")
-            }
-            is UpdateChecker.InstallResult.Error -> {
-                statusLabel.text = "Install failed: ${res.message}"
-            }
+    private fun renderScalingChips() {
+        scalingChips.removeAllViews()
+        ScalingMode.entries.forEach { mode ->
+            scalingChips.addView(
+                chip(mode.label, config.scalingMode == mode) {
+                    config = config.copy(scalingMode = mode)
+                    store.save(config)
+                    renderScalingChips()
+                },
+                LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) }
+            )
         }
     }
 
-    private fun handleAudioToggle(enable: Boolean) {
-        if (!enable) {
-            val stopIntent = Intent(this, AudioCaptureService::class.java).apply {
-                action = AudioCaptureService.ACTION_STOP
-            }
-            stopService(stopIntent)
-            AudioReactiveBridge.stopVisualizerFallback()
-            config = config.copy(audioReactive = false)
-            store.save(config)
-            statusLabel.text = "Audio reactivity off"
+    private fun renderFpsChips() {
+        fpsChips.removeAllViews()
+        FpsMode.entries.forEach { mode ->
+            fpsChips.addView(
+                chip(mode.label, config.fpsMode == mode) {
+                    config = config.copy(fpsMode = mode)
+                    store.save(config)
+                    renderFpsChips()
+                },
+                LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) }
+            )
+        }
+    }
+
+    // ---------------------------------------------------------------- library
+
+    private fun renderLibrary() {
+        if (!::libraryContainer.isInitialized) return
+        libraryContainer.removeAllViews()
+        cardViews.clear()
+        activeBorders.clear()
+        activeBadges.clear()
+
+        val shown = if (favoritesOnly) config.library.filter { it.favorite } else config.library
+        if (shown.isEmpty()) {
+            libraryContainer.addView(text("No wallpapers yet - tap + to add.", 12f, R.color.m7_muted))
             return
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            audioProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+        val screenW = resources.displayMetrics.widthPixels
+        val gap = dp(8)
+        val cardW = (screenW - dp(18) * 2 - dp(10) * 2 - gap) / 2
+        val cardH = cardW * 16 / 9
+        for (chunk in shown.chunked(2)) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            chunk.forEachIndexed { index, item ->
+                val card = buildWallpaperCard(item, cardW, cardH)
+                val lp = LinearLayout.LayoutParams(cardW, cardH)
+                if (index == 0 && chunk.size > 1) lp.marginEnd = gap
+                row.addView(card, lp)
+            }
+            if (chunk.size == 1) row.addView(View(this), LinearLayout.LayoutParams(cardW, 1))
+            libraryContainer.addView(row)
+            libraryContainer.addView(spacer(8))
+        }
+        updateSelectionUi(config.currentId)
+    }
+
+    private fun buildWallpaperCard(item: WallpaperItem, widthPx: Int, heightPx: Int): FrameLayout {
+        val card = FrameLayout(this).apply {
+            background = roundedBg(getColor(R.color.m7_surface), dp(7))
+            isClickable = true
+            isFocusable = true
+            clipToOutline = true
+        }
+
+        val art: View = if (item.kind == WallpaperKind.VIDEO) {
+            ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                ensureVideoThumbnail(item, this)
+            }
         } else {
-            val hasPerm = ContextCompat.checkSelfPermission(
-                this, Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-            if (hasPerm) {
-                AudioReactiveBridge.startVisualizerFallback()
-                config = config.copy(audioReactive = true)
-                store.save(config)
-                statusLabel.text = "Audio visualizer fallback active"
-            } else {
-                recordPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                val preview = File(filesDir, "previews/${item.id}.png")
+                if (preview.isFile) {
+                    loadThumbnailInto(this, preview.absolutePath)
+                } else {
+                    background = GradientDrawable(
+                        GradientDrawable.Orientation.TL_BR,
+                        shaderGradient(item.id)
+                    )
+                    queueShaderPreview(item, this, preview)
+                }
+            }
+        }
+        card.addView(art, FrameLayout.LayoutParams(-1, -1))
+
+        card.addView(ImageView(this).apply {
+            setImageResource(if (item.kind == WallpaperKind.VIDEO) R.drawable.ic_m7_play else R.drawable.ic_m7_star)
+            imageTintList = ColorStateList.valueOf(Color.argb(210, 255, 255, 255))
+        }, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+
+        card.addView(View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.BOTTOM_TOP,
+                intArrayOf(0xE6000000.toInt(), 0x00000000)
+            )
+        }, FrameLayout.LayoutParams(-1, dp(52), Gravity.BOTTOM))
+
+        card.addView(text(item.title, 10f, R.color.m7_text, bold = true).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(7), 0, dp(7), dp(6))
+        }, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+
+        card.addView(TextView(this).apply {
+            text = item.kind.label.uppercase()
+            textSize = 7f
+            letterSpacing = 0.08f
+            setTextColor(Color.WHITE)
+            setPadding(dp(5), dp(2), dp(5), dp(2))
+            background = roundedBg(0x99000000.toInt(), dp(4))
+        }, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
+            setMargins(dp(6), dp(6), 0, 0)
+        })
+
+        val badge = TextView(this).apply {
+            text = "● LIVE"
+            textSize = 7f
+            setTextColor(getColor(R.color.m7_ok))
+            setPadding(dp(5), dp(2), dp(5), dp(2))
+            background = roundedBg(0xCC000000.toInt(), dp(4))
+            visibility = View.GONE
+        }
+        card.addView(badge, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
+            setMargins(0, dp(6), dp(6), 0)
+        })
+        activeBadges[item.id] = badge
+
+        val border = View(this).apply {
+            background = borderBg(getColor(R.color.m7_accent), dp(7), dp(2))
+            visibility = View.GONE
+        }
+        card.addView(border, FrameLayout.LayoutParams(-1, -1))
+        activeBorders[item.id] = border
+
+        card.setOnClickListener { selectWallpaper(item) }
+        card.setOnLongClickListener {
+            showItemOptions(item)
+            true
+        }
+        cardViews[item.id] = card
+        return card
+    }
+
+    private fun loadThumbnailInto(view: ImageView, path: String) {
+        view.tag = path
+        thumbExecutor.execute {
+            val bitmap = runCatching { BitmapFactory.decodeFile(path) }.getOrNull() ?: return@execute
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (view.tag == path) view.setImageBitmap(bitmap)
             }
         }
     }
 
-    private fun importUriAsync(uri: Uri, kind: WallpaperKind) {
-        store.persistUriPermission(uri)
-        val rawName = queryDisplayName(uri) ?: if (kind == WallpaperKind.VIDEO) "Video" else "Shader"
-        val title = rawName.substringBeforeLast('.').take(80).ifBlank { rawName }
-        val id = "wp_${UUID.randomUUID().toString().replace("-", "").take(12)}"
-        statusLabel.text = "Importing \"$title\" safely for reboot persistence…"
-
-        Thread({
-            val localPath = store.copyToPrivateStorage(id, uri, kind)
-            val thumbPath = if (kind == WallpaperKind.VIDEO) {
-                store.generateVideoThumbnail(id, localPath ?: uri.toString())
-            } else null
-            val item = WallpaperItem(
-                id = id,
-                title = title,
-                kind = kind,
-                uri = uri.toString(),
-                localPath = localPath,
-                thumbPath = thumbPath,
-            )
+    // Missing or suspiciously tiny (black) thumbnails are regenerated in the background.
+    private fun ensureVideoThumbnail(item: WallpaperItem, view: ImageView) {
+        val path = item.thumbPath
+        if (path != null && File(path).isFile && File(path).length() > 3_000L) {
+            loadThumbnailInto(view, path)
+            return
+        }
+        val source = item.localPath ?: item.uri
+        view.setBackgroundColor(getColor(R.color.m7_card))
+        if (source == null) return
+        thumbExecutor.execute {
+            val newPath = store.generateVideoThumbnail(item.id, source) ?: return@execute
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                config = config.copy(library = config.library + item, currentId = item.id)
+                config = config.copy(library = config.library.map {
+                    if (it.id == item.id) it.copy(thumbPath = newPath) else it
+                })
                 store.save(config)
-                renderLibrary()
-                statusLabel.text = if (localPath != null) {
-                    "Added & saved locally: ${item.title}"
-                } else {
-                    "Added (linked URI): ${item.title}"
+                loadThumbnailInto(view, newPath)
+            }
+        }
+    }
+
+    // Renders one offscreen frame of a shader once and caches it as the card preview.
+    private fun queueShaderPreview(item: WallpaperItem, view: ImageView, outFile: File) {
+        val key = "preview:${item.id}"
+        view.tag = key
+        thumbExecutor.execute {
+            val frag = store.readShaderText(item) ?: return@execute
+            val vert = runCatching {
+                assets.open("shaders/fullscreen.vert").bufferedReader().use { it.readText() }
+            }.getOrNull() ?: return@execute
+            if (!ShaderPreview.render(vert, frag, outFile)) return@execute
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (view.tag == key) loadThumbnailInto(view, outFile.absolutePath)
+            }
+        }
+    }
+
+    private fun shaderGradient(id: String): IntArray = when (id) {
+        "anime_multiverse" -> intArrayOf(0xFF101630.toInt(), 0xFF38BDF8.toInt())
+        "nebula_drift" -> intArrayOf(0xFF1A0C3A.toInt(), 0xFFD946EF.toInt())
+        "synthwave_grid" -> intArrayOf(0xFF521662.toInt(), 0xFFFB923C.toInt())
+        else -> intArrayOf(0xFF1E293B.toInt(), 0xFF6366F1.toInt())
+    }
+
+    private fun selectWallpaper(item: WallpaperItem) {
+        if (config.currentId == item.id) return
+        config = config.copy(currentId = item.id)
+        store.save(config)
+        // A fresh apply attempt invalidates the previous engine notice.
+        store.setLastError(null)
+        refreshErrorBanner()
+        statusLabel.text = "Applied · ${item.title}"
+        updateSelectionUi(item.id)
+        cardViews[item.id]?.let { card ->
+            card.animate().scaleX(1.03f).scaleY(1.03f).setDuration(110).withEndAction {
+                card.animate().scaleX(1f).scaleY(1f).setDuration(140).start()
+            }.start()
+        }
+    }
+
+    private fun updateSelectionUi(activeId: String) {
+        activeBorders.forEach { (id, view) ->
+            view.visibility = if (id == activeId) View.VISIBLE else View.GONE
+        }
+        activeBadges.forEach { (id, view) ->
+            view.visibility = if (id == activeId) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun showItemOptions(item: WallpaperItem) {
+        val actions = mutableListOf("Rename", if (item.favorite) "Remove favorite" else "Favorite")
+        if (item.kind != WallpaperKind.BUILTIN) actions.add("Delete")
+        AlertDialog.Builder(this)
+            .setTitle(item.title)
+            .setItems(actions.toTypedArray()) { _, which ->
+                when (actions[which]) {
+                    "Rename" -> showRenameDialog(item)
+                    "Favorite", "Remove favorite" -> {
+                        config = config.copy(library = config.library.map {
+                            if (it.id == item.id) it.copy(favorite = !it.favorite) else it
+                        })
+                        store.save(config)
+                        renderLibrary()
+                    }
+                    "Delete" -> {
+                        store.deleteItemFiles(item)
+                        val remaining = config.library.filterNot { it.id == item.id }
+                        val nextId = if (config.currentId == item.id) "anime_multiverse" else config.currentId
+                        config = config.copy(library = remaining, currentId = nextId)
+                        store.save(config)
+                        renderLibrary()
+                    }
                 }
             }
-        }, "m7wall-import").start()
+            .show()
     }
 
     private fun showRenameDialog(item: WallpaperItem) {
@@ -556,10 +611,9 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("Save") { _, _ ->
                 val clean = input.text.toString().trim().take(80)
                 if (clean.isNotEmpty()) {
-                    val updated = config.library.map {
+                    config = config.copy(library = config.library.map {
                         if (it.id == item.id) it.copy(title = clean) else it
-                    }
-                    config = config.copy(library = updated)
+                    })
                     store.save(config)
                     renderLibrary()
                 }
@@ -568,174 +622,642 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun queryDisplayName(uri: Uri): String? {
-        return runCatching {
-            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) c.getString(0) else null
+    // ---------------------------------------------------------------- import
+
+    private fun importUris(uris: List<Uri>, kind: WallpaperKind) {
+        val batch = uris.distinct().take(20)
+        if (batch.isEmpty()) return
+        statusLabel.text = "Importing ${batch.size} file(s)…"
+        Thread({
+            val added = mutableListOf<WallpaperItem>()
+            var failed = 0
+            for (uri in batch) {
+                runCatching {
+                    store.persistUriPermission(uri)
+                    val rawName = queryDisplayName(uri)
+                        ?: if (kind == WallpaperKind.VIDEO) "Video" else "Shader"
+                    if (kind == WallpaperKind.SHADER && !isValidShaderUri(uri, rawName)) {
+                        throw IllegalArgumentException("Unsupported or invalid shader file")
+                    }
+                    val title = rawName.substringBeforeLast('.').take(80).ifBlank { rawName }
+                    val id = "wp_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+                    val localPath = store.copyToPrivateStorage(id, uri, kind, rawName)
+                        ?: throw IllegalStateException("Copy failed")
+                    val thumbPath = if (kind == WallpaperKind.VIDEO) {
+                        store.generateVideoThumbnail(id, localPath ?: uri.toString())
+                    } else null
+                    added += WallpaperItem(
+                        id = id,
+                        title = title,
+                        kind = kind,
+                        uri = uri.toString(),
+                        localPath = localPath,
+                        thumbPath = thumbPath,
+                    )
+                }.onFailure { failed++ }
             }
-        }.getOrNull()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (added.isNotEmpty()) {
+                    config = config.copy(
+                        library = config.library + added,
+                        currentId = added.first().id,
+                    )
+                    store.save(config)
+                    renderLibrary()
+                    statusLabel.text = buildString {
+                        append("Added ${added.size} wallpaper(s)")
+                        if (failed > 0) append(" · $failed failed")
+                    }
+                } else {
+                    statusLabel.text = "Import failed · unsupported or unreadable file"
+                }
+            }
+        }, "m7wall-import").start()
     }
 
-    private fun renderLibrary() {
-        libraryContainer.removeAllViews()
-        val shown = if (favoritesOnly) config.library.filter { it.favorite } else config.library
-        if (shown.isEmpty()) {
-            libraryContainer.addView(text("No matching wallpapers yet.", 13f, R.color.m7_muted))
+    private fun queryDisplayName(uri: Uri): String? = runCatching {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    }.getOrNull()
+
+    private fun isValidShaderUri(uri: Uri, rawName: String): Boolean {
+        val ext = rawName.substringAfterLast('.', "").lowercase()
+        if (ext != "frag" && ext != "glsl" && ext != "txt") return false
+        return runCatching {
+            contentResolver.openInputStream(uri)?.use { stream ->
+                val buf = ByteArray(64 * 1024)
+                var total = 0
+                var sawNonWhitespace = false
+                while (true) {
+                    val n = stream.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > 2 * 1024 * 1024) return@use false
+                    for (i in 0 until n) {
+                        val b = buf[i]
+                        if (b == 0.toByte()) return@use false
+                        if (!sawNonWhitespace && b != ' '.code.toByte() &&
+                            b != '\n'.code.toByte() && b != '\r'.code.toByte() &&
+                            b != '\t'.code.toByte()
+                        ) {
+                            sawNonWhitespace = true
+                        }
+                    }
+                }
+                total > 0 && sawNonWhitespace
+            } ?: false
+        }.getOrDefault(false)
+    }
+
+    private fun setAudioSwitchSilently(checked: Boolean) {
+        if (!::audioSwitch.isInitialized) return
+        suppressAudioToggle = true
+        audioSwitch.isChecked = checked
+        suppressAudioToggle = false
+    }
+
+    // ---------------------------------------------------------------- audio
+
+    private fun handleAudioToggle(enable: Boolean) {
+        if (!enable) {
+            stopService(Intent(this, AudioCaptureService::class.java).apply {
+                action = AudioCaptureService.ACTION_STOP
+            })
+            AudioReactiveBridge.stopVisualizerFallback()
+            config = config.copy(audioReactive = false)
+            store.save(config)
+            statusLabel.text = "Audio off"
             return
         }
-        for (item in shown) {
-            val active = item.id == config.currentId
-            val card = cardContainer(highlighted = active)
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-
-            // Thumbnail or shader gradient badge
-            val thumb = buildThumbnailView(item)
-            row.addView(thumb, LinearLayout.LayoutParams(dp(64), dp(42)).apply { marginEnd = dp(10) })
-
-            val meta = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            meta.addView(text(item.title, 14f, R.color.m7_text, bold = true))
-            val storageTag = if (item.localPath != null) " · Saved" else ""
-            meta.addView(text("${item.kind.label}$storageTag", 11f, R.color.m7_muted))
-            row.addView(meta, LinearLayout.LayoutParams(0, -2, 1f))
-
-            val favBtn = secondaryButton(if (item.favorite) "★" else "☆") {
-                val updated = config.library.map {
-                    if (it.id == item.id) it.copy(favorite = !it.favorite) else it
-                }
-                config = config.copy(library = updated)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            audioProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+        } else {
+            val hasPerm = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasPerm) {
+                AudioReactiveBridge.startVisualizerFallback()
+                config = config.copy(audioReactive = true)
                 store.save(config)
-                renderLibrary()
-            }
-            row.addView(favBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(4) })
-
-            val applyBtn = if (active) {
-                primaryButton("Active") {}
+                statusLabel.text = "Visualizer fallback active"
             } else {
-                secondaryButton("Apply") {
-                    config = config.copy(currentId = item.id)
-                    store.save(config)
-                    renderLibrary()
-                    statusLabel.text = "Applied: ${item.title}"
-                }
-            }
-            row.addView(applyBtn)
-
-            if (item.kind != WallpaperKind.BUILTIN) {
-                val renameBtn = secondaryButton("✎") { showRenameDialog(item) }
-                row.addView(renameBtn, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(4) })
-
-                val removeBtn = secondaryButton("×") {
-                    store.deleteItemFiles(item)
-                    val remaining = config.library.filterNot { it.id == item.id }
-                    val nextId = if (config.currentId == item.id) "anime_multiverse" else config.currentId
-                    config = config.copy(library = remaining, currentId = nextId)
-                    store.save(config)
-                    renderLibrary()
-                }
-                row.addView(removeBtn, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(4) })
-            }
-
-            card.addView(row)
-            libraryContainer.addView(card)
-            libraryContainer.addView(spacer(8))
-        }
-    }
-
-    private fun buildThumbnailView(item: WallpaperItem): View {
-        val thumbFile = item.thumbPath?.let { File(it) }
-        if (thumbFile != null && thumbFile.isFile) {
-            val bmp = runCatching { BitmapFactory.decodeFile(thumbFile.absolutePath) }.getOrNull()
-            if (bmp != null) {
-                return ImageView(this).apply {
-                    setImageBitmap(bmp)
-                    scaleType = ImageView.ScaleType.CENTER_CROP
-                }
-            }
-        }
-        val colors = when (item.id) {
-            "anime_multiverse" -> intArrayOf(0xFF101630.toInt(), 0xFF38BDF8.toInt())
-            "nebula_drift" -> intArrayOf(0xFF1A0C3A.toInt(), 0xFFD946EF.toInt())
-            "synthwave_grid" -> intArrayOf(0xFF521662.toInt(), 0xFFFB923C.toInt())
-            else -> intArrayOf(0xFF1E293B.toInt(), 0xFF6366F1.toInt())
-        }
-        return View(this).apply {
-            background = GradientDrawable(GradientDrawable.Orientation.TL_BR, colors).apply {
-                cornerRadius = dp(6).toFloat()
+                recordPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
         }
     }
 
-    private fun cardContainer(highlighted: Boolean = false): LinearLayout {
-        val bg = GradientDrawable().apply {
+    // ---------------------------------------------------------------- settings
+
+    private fun openSettings() {
+        if (settingsOpen) return
+        settingsOpen = true
+        ensureSettings()
+        rebuildSettingsContent()
+        val overlay = settingsOverlay ?: return
+        val sheet = settingsSheet ?: return
+        overlay.visibility = View.VISIBLE
+        overlay.alpha = 0f
+        sheet.translationY = resources.displayMetrics.heightPixels.toFloat()
+        overlay.animate().alpha(1f).setDuration(200).start()
+        sheet.animate().translationY(0f).setDuration(320)
+            .setInterpolator(DecelerateInterpolator()).start()
+    }
+
+    private fun closeSettings() {
+        if (!settingsOpen) return
+        settingsOpen = false
+        val overlay = settingsOverlay ?: return
+        val sheet = settingsSheet ?: return
+        sheet.animate().translationY(resources.displayMetrics.heightPixels.toFloat())
+            .setDuration(230).setInterpolator(AccelerateInterpolator()).start()
+        overlay.animate().alpha(0f).setDuration(230).withEndAction {
+            if (!settingsOpen) overlay.visibility = View.GONE
+        }.start()
+    }
+
+    private fun ensureSettings() {
+        if (settingsOverlay != null) return
+        val overlay = FrameLayout(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(0xB3000000.toInt())
+            isClickable = true
+            setOnClickListener { closeSettings() }
+        }
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            isClickable = true
+            background = GradientDrawable().apply {
+                setColor(getColor(R.color.m7_bg))
+                cornerRadii = floatArrayOf(
+                    dp(7).toFloat(), dp(7).toFloat(),
+                    dp(7).toFloat(), dp(7).toFloat(),
+                    0f, 0f, 0f, 0f
+                )
+            }
+            setPadding(dp(18), dp(10), dp(18), dp(18))
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(sheet) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(dp(18), dp(10) + bars.top, dp(18), dp(18) + bars.bottom)
+            insets
+        }
+        sheet.addView(View(this).apply {
+            background = roundedBg(getColor(R.color.m7_border), dp(2))
+        }, LinearLayout.LayoutParams(dp(36), dp(4)).apply { gravity = Gravity.CENTER_HORIZONTAL })
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(10), 0, dp(8))
+        }
+        topRow.addView(text("Settings", 20f, R.color.m7_text, bold = true, font = FONT_DISPLAY),
+            LinearLayout.LayoutParams(0, -2, 1f))
+        topRow.addView(iconButton(R.drawable.ic_m7_close) { closeSettings() },
+            LinearLayout.LayoutParams(dp(34), dp(34)))
+        sheet.addView(topRow)
+        val scroll = ScrollView(this)
+        val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(content)
+        sheet.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        overlay.addView(sheet, FrameLayout.LayoutParams(-1, -1, Gravity.BOTTOM))
+        rootFrame.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        settingsOverlay = overlay
+        settingsSheet = sheet
+        settingsContent = content
+    }
+
+    private fun rebuildSettingsContent() {
+        val content = settingsContent ?: return
+        content.removeAllViews()
+
+        if (!config.diagnosticsPromptShown) {
+            val prompt = cardContainer()
+            prompt.addView(cardTitle("Help improve M7Wallpaper?"))
+            prompt.addView(text(
+                "Optional anonymous version & crash counts (OFF by default). " +
+                    "Never sends video names, URIs or screenshots.",
+                11f, R.color.m7_muted
+            ))
+            prompt.addView(spacer(8))
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(primaryButton("Enable") {
+                config = config.copy(diagnosticsEnabled = true, diagnosticsPromptShown = true)
+                store.save(config)
+                DiagnosticsClient.syncHeartbeatIfEnabled(this, config)
+                DiagnosticsClient.syncPendingCrashIfEnabled(this, config)
+                rebuildSettingsContent()
+            }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
+            row.addView(secondaryButton("No thanks") {
+                config = config.copy(diagnosticsEnabled = false, diagnosticsPromptShown = true)
+                store.save(config)
+                rebuildSettingsContent()
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            prompt.addView(row)
+            content.addView(prompt)
+            content.addView(spacer(10))
+        }
+
+        content.addView(sectionTitle("Visuals"))
+        val visuals = cardContainer()
+        visuals.addView(text("Shader speed", 12f, R.color.m7_muted))
+        visuals.addView(SeekBar(this).apply {
+            max = 29
+            progress = ((config.shaderSpeed - 0.1f) * 10f).toInt().coerceIn(0, 29)
+            setOnSeekBarChangeListener(simpleSeek { value ->
+                config = config.copy(shaderSpeed = 0.1f + value / 10f)
+                store.save(config)
+            })
+        })
+        visuals.addView(spacer(4))
+        visuals.addView(text("Shader tint", 12f, R.color.m7_muted))
+        visuals.addView(tintPresetsRow())
+        content.addView(visuals)
+        content.addView(spacer(10))
+
+        content.addView(sectionTitle("System"))
+        content.addView(cardContainer().apply {
+            addView(toggle("Pause on Battery Saver", config.pauseOnBatterySaver) {
+                config = config.copy(pauseOnBatterySaver = it)
+                store.save(config)
+            })
+        })
+        content.addView(spacer(10))
+
+        content.addView(sectionTitle("Updates"))
+        val updates = cardContainer()
+        updates.addView(toggle("Auto-check updates", config.autoUpdate) {
+            config = config.copy(autoUpdate = it)
+            store.save(config)
+        })
+        checkUpdatesBtn = secondaryButton("Check for updates") { runUpdateCheck(manual = true) }
+        checkUpdatesBtn?.let {
+            updates.addView(it, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        }
+        updateBanner = cardContainer(highlighted = true).apply {
+            visibility = if (pendingUpdate != null) View.VISIBLE else View.GONE
+        }
+        updateText = text(updateMessage ?: "", 12f, R.color.m7_text, bold = true)
+        updateBanner?.addView(updateText)
+        updateBanner?.addView(spacer(6))
+        val updateBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        updateActionBtn = primaryButton("Download & Install") {
+            val ready = downloadedApk
+            val info = pendingUpdate
+            if (ready != null && ready.isFile) {
+                triggerApkInstall(ready)
+            } else if (info != null) {
+                startUpdateDownload(info)
+            }
+        }
+        updateOpenBtn = secondaryButton("Open release") {
+            pendingUpdate?.let { UpdateChecker.openReleasePage(this, it.releaseUrl) }
+        }
+        updateBtns.addView(updateActionBtn, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
+        updateBtns.addView(updateOpenBtn, LinearLayout.LayoutParams(0, -2, 1f))
+        updateBanner?.addView(updateBtns)
+        updateBanner?.let {
+            updates.addView(it, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        }
+        content.addView(updates)
+        content.addView(spacer(10))
+
+        content.addView(sectionTitle("Privacy"))
+        content.addView(cardContainer().apply {
+            addView(toggle("Share anonymous diagnostics", config.diagnosticsEnabled) { checked ->
+                config = config.copy(diagnosticsEnabled = checked, diagnosticsPromptShown = true)
+                store.save(config)
+                if (checked) {
+                    DiagnosticsClient.syncHeartbeatIfEnabled(this@MainActivity, config)
+                    DiagnosticsClient.syncPendingCrashIfEnabled(this@MainActivity, config)
+                }
+            })
+        })
+        content.addView(spacer(10))
+
+        content.addView(sectionTitle("Tools"))
+        val tools = cardContainer()
+        tools.addView(secondaryButton("Copy bug report") {
+            val report = store.buildRedactedReport(config, null)
+            val clip = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clip.setPrimaryClip(ClipData.newPlainText("M7Wallpaper Report", report))
+            toast("Copied redacted report")
+        }, LinearLayout.LayoutParams(-1, -2))
+        tools.addView(spacer(6))
+        tools.addView(secondaryButton("Add shader file") {
+            pickShadersLauncher.launch("*/*")
+        }, LinearLayout.LayoutParams(-1, -2))
+        tools.addView(spacer(6))
+        tools.addView(secondaryButton("Open live wallpaper picker") {
+            runCatching {
+                startActivity(Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
+                    putExtra(
+                        WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT,
+                        ComponentName(this@MainActivity, M7WallpaperService::class.java)
+                    )
+                })
+            }
+        }, LinearLayout.LayoutParams(-1, -2))
+        content.addView(tools)
+        content.addView(spacer(10))
+
+        content.addView(sectionTitle("About"))
+        content.addView(cardContainer().apply {
+            addView(text("M7Wallpaper Android", 13f, R.color.m7_text, bold = true))
+            addView(text("v${UpdateChecker.currentVersionName(this@MainActivity)} · GLES 3.0 + MediaPlayer",
+                11f, R.color.m7_muted))
+            addView(text("Windows is the stable release; Android is a preview track.",
+                11f, R.color.m7_muted).apply { setPadding(0, dp(4), 0, 0) })
+        })
+    }
+
+    private fun tintPresetsRow(): LinearLayout {
+        val presets = intArrayOf(
+            0xFFFFFFFF.toInt(),
+            0xFFA78BFA.toInt(),
+            0xFF38BDF8.toInt(),
+            0xFFFB923C.toInt(),
+            0xFFF472B6.toInt(),
+        )
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        presets.forEach { color ->
+            val selected = config.tintColor == color
+            val dot = View(this).apply {
+                background = GradientDrawable().apply {
+                    setColor(color)
+                    shape = GradientDrawable.OVAL
+                    if (selected) setStroke(dp(2), getColor(R.color.m7_accent))
+                }
+                isClickable = true
+                setOnClickListener {
+                    config = config.copy(tintColor = color)
+                    store.save(config)
+                    rebuildSettingsContent()
+                }
+            }
+            row.addView(dot, LinearLayout.LayoutParams(dp(26), dp(26)).apply { marginEnd = dp(10) })
+        }
+        return row
+    }
+
+    // ---------------------------------------------------------------- updates
+
+    private fun runUpdateCheck(manual: Boolean) {
+        if (updateBusy) return
+        updateBusy = true
+        checkUpdatesBtn?.isEnabled = false
+        if (manual) statusLabel.text = "Checking GitHub releases…"
+        val appCtx = applicationContext
+        Thread({
+            val result = UpdateChecker.checkLatest(appCtx)
+            runOnUiThread {
+                updateBusy = false
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                checkUpdatesBtn?.isEnabled = true
+                when (result) {
+                    is UpdateChecker.CheckResult.Available -> {
+                        if (!manual && UpdateChecker.recentlyFailed(appCtx, result.info.version)) {
+                            return@runOnUiThread
+                        }
+                        pendingUpdate = result.info
+                        downloadedApk = null
+                        setUpdateMessage("Update available: v${result.info.version} (${result.info.assetName})")
+                        updateActionBtn?.text = "Download & Install"
+                        updateActionBtn?.isEnabled = true
+                        updateBanner?.visibility = View.VISIBLE
+                        statusLabel.text = "Update v${result.info.version} available"
+                    }
+                    is UpdateChecker.CheckResult.UpToDate -> {
+                        if (manual) {
+                            statusLabel.text = "Up to date (v${UpdateChecker.currentVersionName(appCtx)})"
+                        }
+                    }
+                    is UpdateChecker.CheckResult.Error -> {
+                        if (manual) statusLabel.text = "Update check failed: ${result.message}"
+                    }
+                }
+            }
+        }, "m7wall-update-check").start()
+    }
+
+    private fun startUpdateDownload(info: UpdateChecker.UpdateInfo) {
+        if (updateBusy) return
+        updateBusy = true
+        updateActionBtn?.isEnabled = false
+        checkUpdatesBtn?.isEnabled = false
+        val appCtx = applicationContext
+        UpdateChecker.recordAttempt(appCtx, info.version)
+        Thread({
+            try {
+                val file = UpdateChecker.downloadAndVerify(appCtx, info) { done, total ->
+                    val doneMb = done / (1024.0 * 1024.0)
+                    val totalMb = total / (1024.0 * 1024.0)
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            setUpdateMessage("Downloading v${info.version} (%.1f / %.1f MB)…".format(doneMb, totalMb))
+                        }
+                    }
+                }
+                runOnUiThread {
+                    updateBusy = false
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    downloadedApk = file
+                    updateActionBtn?.isEnabled = true
+                    updateActionBtn?.text = "Install Update"
+                    checkUpdatesBtn?.isEnabled = true
+                    setUpdateMessage("v${info.version} verified (SHA-256). Ready to install.")
+                    triggerApkInstall(file)
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    updateBusy = false
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    updateActionBtn?.isEnabled = true
+                    checkUpdatesBtn?.isEnabled = true
+                    val msg = e.message?.take(120) ?: "Download failed"
+                    setUpdateMessage("Update failed: $msg")
+                    statusLabel.text = "Update failed: $msg"
+                }
+            }
+        }, "m7wall-update-dl").start()
+    }
+
+    private fun setUpdateMessage(message: String) {
+        updateMessage = message
+        updateText?.text = message
+    }
+
+    private fun triggerApkInstall(file: File) {
+        when (val res = UpdateChecker.installApk(this, file)) {
+            is UpdateChecker.InstallResult.Launched -> statusLabel.text = "Installer opened"
+            is UpdateChecker.InstallResult.NeedsPermission -> {
+                statusLabel.text = "Allow 'Install unknown apps', then tap Install Update"
+                toast("Enable Install unknown apps for M7Wallpaper")
+            }
+            is UpdateChecker.InstallResult.Error -> statusLabel.text = "Install failed: ${res.message}"
+        }
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private fun refreshErrorBanner() {
+        val lastErr = store.getLastError()
+        if (lastErr.isNullOrBlank()) {
+            errorBanner.visibility = View.GONE
+        } else {
+            errorBanner.text = "Last engine notice: $lastErr"
+            errorBanner.visibility = View.VISIBLE
+        }
+    }
+
+    private fun cardContainer(highlighted: Boolean = false): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = GradientDrawable().apply {
             setColor(getColor(R.color.m7_card))
-            cornerRadius = dp(12).toFloat()
+            cornerRadius = dp(7).toFloat()
             setStroke(
                 dp(if (highlighted) 2 else 1),
                 getColor(if (highlighted) R.color.m7_accent else R.color.m7_border)
             )
         }
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = bg
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+    }
+
+    private fun cardTitle(value: String): TextView = TextView(this).apply {
+        text = value
+        textSize = 15f
+        setTextColor(getColor(R.color.m7_text))
+        typeface = Typeface.create(FONT_DISPLAY, Typeface.NORMAL)
+        setPadding(0, 0, 0, dp(4))
+    }
+
+    private fun sectionTitle(value: String): TextView = TextView(this).apply {
+        text = value.uppercase()
+        textSize = 9f
+        letterSpacing = 0.16f
+        setTextColor(getColor(R.color.m7_muted))
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        setPadding(0, dp(8), 0, dp(6))
+    }
+
+    private fun iconButton(iconRes: Int, onClick: () -> Unit): FrameLayout {
+        val btn = FrameLayout(this).apply {
+            background = roundedBg(getColor(R.color.m7_surface), dp(6))
+            isClickable = true
+            isFocusable = true
+        }
+        btn.addView(ImageView(this).apply {
+            setImageResource(iconRes)
+            imageTintList = ColorStateList.valueOf(getColor(R.color.m7_text))
+        }, FrameLayout.LayoutParams(dp(17), dp(17), Gravity.CENTER))
+        btn.setOnClickListener { view ->
+            view.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80).withEndAction {
+                view.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+            }.start()
+            onClick()
+        }
+        return btn
+    }
+
+    private fun chip(label: String, selected: Boolean, onClick: () -> Unit): TextView = TextView(this).apply {
+        text = label
+        textSize = 10.5f
+        setTextColor(if (selected) Color.WHITE else getColor(R.color.m7_muted))
+        background = if (selected) {
+            roundedBg(getColor(R.color.m7_accent), dp(5))
+        } else {
+            borderBg(getColor(R.color.m7_border), dp(5), dp(1))
+        }
+        setPadding(dp(9), dp(5), dp(9), dp(5))
+        isClickable = true
+        setOnClickListener { view ->
+            view.animate().scaleX(0.95f).scaleY(0.95f).setDuration(70).withEndAction {
+                view.animate().scaleX(1f).scaleY(1f).setDuration(90).start()
+            }.start()
+            onClick()
         }
     }
 
-    private fun primaryButton(label: String, onClick: () -> Unit): Button {
-        val bg = GradientDrawable().apply {
-            setColor(getColor(R.color.m7_accent))
-            cornerRadius = dp(8).toFloat()
-        }
-        return Button(this).apply {
-            text = label
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            background = bg
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            minWidth = 0
-            minimumWidth = 0
-            setOnClickListener { onClick() }
-        }
+    private fun primaryButton(label: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        isAllCaps = false
+        setTextColor(Color.WHITE)
+        textSize = 13f
+        background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(
+            getColor(R.color.m7_accent), getColor(R.color.m7_accent_soft)
+        )).apply { cornerRadius = dp(6).toFloat() }
+        setPadding(dp(12), dp(7), dp(12), dp(7))
+        minWidth = 0
+        minimumWidth = 0
+        setOnClickListener { onClick() }
     }
 
-    private fun secondaryButton(label: String, onClick: () -> Unit): Button {
-        val bg = GradientDrawable().apply {
+    private fun secondaryButton(label: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        isAllCaps = false
+        setTextColor(getColor(R.color.m7_text))
+        textSize = 12f
+        background = borderBg(getColor(R.color.m7_border), dp(6), dp(1)).apply {
             setColor(getColor(R.color.m7_surface))
-            cornerRadius = dp(8).toFloat()
-            setStroke(dp(1), getColor(R.color.m7_border))
         }
-        return Button(this).apply {
-            text = label
-            isAllCaps = false
-            setTextColor(getColor(R.color.m7_text))
-            background = bg
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            minWidth = 0
-            minimumWidth = 0
-            setOnClickListener { onClick() }
-        }
+        setPadding(dp(10), dp(6), dp(10), dp(6))
+        minWidth = 0
+        minimumWidth = 0
+        setOnClickListener { onClick() }
     }
 
-    private fun toggle(label: String, checked: Boolean, onChanged: (Boolean) -> Unit): Switch {
-        return Switch(this).apply {
+    private fun toggle(label: String, checked: Boolean, onChanged: (Boolean) -> Unit): Switch =
+        Switch(this).apply {
             text = label
+            textSize = 12f
             isChecked = checked
             setTextColor(getColor(R.color.m7_text))
-            setPadding(0, dp(6), 0, dp(6))
+            setPadding(0, dp(5), 0, dp(5))
             setOnCheckedChangeListener { _, isChecked -> onChanged(isChecked) }
         }
+
+    private fun simpleSeek(onChange: (Int) -> Unit): SeekBar.OnSeekBarChangeListener =
+        object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) onChange(progress)
+            }
+            override fun onStartTrackingTouch(sb: SeekBar?) = Unit
+            override fun onStopTrackingTouch(sb: SeekBar?) = Unit
+        }
+
+    private fun text(
+        value: String,
+        sizeSp: Float,
+        colorRes: Int,
+        bold: Boolean = false,
+        font: String? = null,
+    ): TextView = TextView(this).apply {
+        text = value
+        textSize = sizeSp
+        setTextColor(getColor(colorRes))
+        typeface = Typeface.create(font ?: if (bold) "sans-serif-medium" else "sans-serif", Typeface.NORMAL)
+        if (bold) setTypeface(typeface, Typeface.BOLD)
     }
 
-    private fun text(value: String, sizeSp: Float, colorRes: Int, bold: Boolean = false): TextView {
-        return TextView(this).apply {
-            text = value
-            textSize = sizeSp
-            setTextColor(getColor(colorRes))
-            if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
-        }
+    private fun roundedBg(color: Int, radius: Int): GradientDrawable = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = radius.toFloat()
+    }
+
+    private fun borderBg(color: Int, radius: Int, stroke: Int): GradientDrawable = GradientDrawable().apply {
+        setColor(Color.TRANSPARENT)
+        cornerRadius = radius.toFloat()
+        setStroke(stroke, color)
     }
 
     private fun spacer(heightDp: Int): View = View(this).apply {
@@ -744,7 +1266,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
-    private fun toast(msg: String) {
-        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+    private fun toast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    companion object {
+        private const val FONT_DISPLAY = "sans-serif-black"
     }
 }

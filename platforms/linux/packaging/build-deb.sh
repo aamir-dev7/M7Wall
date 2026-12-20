@@ -21,6 +21,11 @@ install -m 0755 "$BIN_DIR/m7wall-linux-studio" "$PKG_ROOT/usr/bin/m7wall-linux-s
 install -m 0644 "$SCRIPT_DIR/m7wall.desktop" "$PKG_ROOT/usr/share/applications/m7wall.desktop"
 install -m 0644 "$SCRIPT_DIR/gnome-wayland-note.md" "$PKG_ROOT/usr/share/doc/m7wall/gnome-wayland-note.md"
 install -m 0644 "$ROOT"/shaders/*.wgsl "$PKG_ROOT/usr/share/m7wall/shaders/"
+REPO_ICON="$ROOT/../../assets/brand/m7wall_logo_512.png"
+if [ -f "$REPO_ICON" ]; then
+  mkdir -p "$PKG_ROOT/usr/share/icons/hicolor/512x512/apps"
+  install -m 0644 "$REPO_ICON" "$PKG_ROOT/usr/share/icons/hicolor/512x512/apps/m7wall.png"
+fi
 
 cat > "$PKG_ROOT/DEBIAN/control" <<EOF
 Package: m7wall

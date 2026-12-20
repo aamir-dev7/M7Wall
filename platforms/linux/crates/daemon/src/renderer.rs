@@ -180,6 +180,7 @@ pub struct SurfaceRenderer {
     video_bgl: wgpu::BindGroupLayout,
     video_bg: wgpu::BindGroup,
     video_tex: wgpu::Texture,
+    video_tex_format: wgpu::TextureFormat,
     video_tex_size: (u32, u32),
     sampler: wgpu::Sampler,
     vert_module: wgpu::ShaderModule,
@@ -313,8 +314,20 @@ impl SurfaceRenderer {
                     },
                 ],
             });
-        let (video_tex, video_bg) =
-            create_video_texture_and_bg(&gpu.device, &video_bgl, &uniform_buf, &sampler, 16, 16);
+        let video_tex_format = if format.is_srgb() {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        let (video_tex, video_bg) = create_video_texture_and_bg(
+            &gpu.device,
+            &video_bgl,
+            &uniform_buf,
+            &sampler,
+            16,
+            16,
+            video_tex_format,
+        );
 
         let vert_module = gpu
             .device
@@ -344,6 +357,7 @@ impl SurfaceRenderer {
             video_bgl,
             video_bg,
             video_tex,
+            video_tex_format,
             video_tex_size: (16, 16),
             sampler,
             vert_module,
@@ -370,7 +384,8 @@ impl SurfaceRenderer {
 
     pub fn set_wallpaper(&mut self, gpu: &GpuContext, wallpaper: &Wallpaper) {
         if wallpaper.kind.video() {
-            self.is_video = true;
+            // Keep the previous shader/frame until the first decoded frame arrives,
+            // so a slow video open never shows an uninitialized texture.
             self.active_key = format!("video:{}", wallpaper.id);
             self.last_shader_error = None;
             return;
@@ -421,6 +436,7 @@ impl SurfaceRenderer {
         if w == 0 || h == 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
             return;
         }
+        self.is_video = true;
         if self.video_tex_size != (w, h) {
             let (tex, bg) = create_video_texture_and_bg(
                 &gpu.device,
@@ -429,6 +445,7 @@ impl SurfaceRenderer {
                 &self.sampler,
                 w,
                 h,
+                self.video_tex_format,
             );
             self.video_tex = tex;
             self.video_bg = bg;
@@ -514,6 +531,7 @@ fn create_video_texture_and_bg(
     sampler: &wgpu::Sampler,
     width: u32,
     height: u32,
+    tex_format: wgpu::TextureFormat,
 ) -> (wgpu::Texture, wgpu::BindGroup) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("m7wall-video-tex"),
@@ -525,7 +543,7 @@ fn create_video_texture_and_bg(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format: tex_format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
