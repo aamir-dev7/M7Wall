@@ -418,15 +418,6 @@ impl eframe::App for StudioApp {
                     if let Some(snap) = self.snapshot.as_ref() {
                         let paused = snap.config.paused;
                         let pause_lbl = if paused { "Resume" } else { "Pause" };
-                        ui.horizontal(|ui| {
-                            if ui.button(pause_lbl).clicked() {
-                                self.dispatch(Command::Pause(!paused));
-                            }
-                            if ui.button("Next").clicked() {
-                                self.dispatch(Command::NextWallpaper);
-                            }
-                        });
-                        ui.add_space(8.0);
                         let cpu = snap
                             .telemetry
                             .cpu
@@ -437,19 +428,25 @@ impl eframe::App for StudioApp {
                             .ram_mb
                             .map(|m| format!("{m:.0} MB"))
                             .unwrap_or_else(|| "— MB".to_owned());
+                        let status = snap.telemetry.status.clone();
+                        ui.horizontal(|ui| {
+                            if ui.button(pause_lbl).clicked() {
+                                self.dispatch(Command::Pause(!paused));
+                            }
+                            if ui.button("Next").clicked() {
+                                self.dispatch(Command::NextWallpaper);
+                            }
+                        });
+                        ui.add_space(8.0);
                         ui.label(
                             RichText::new(format!("{cpu} · {ram}"))
                                 .size(11.0)
                                 .color(TEXT_MUTED),
                         );
                         ui.label(
-                            RichText::new(format!(
-                                "{} · {}",
-                                self.display_server.os_tag(),
-                                snap.telemetry.status
-                            ))
-                            .size(11.0)
-                            .color(TEXT_MUTED),
+                            RichText::new(format!("{} · {}", self.display_server.os_tag(), status))
+                                .size(11.0)
+                                .color(TEXT_MUTED),
                         );
                     } else {
                         ui.horizontal(|ui| {

@@ -156,7 +156,7 @@ pub fn build_proxy(id: &str, source: &Path, target_w: u32, target_h: u32) -> Res
         let _ = fs::remove_file(&tmp);
         bail!("ffmpeg proxy encode exited with {status}");
     }
-    if fs::metadata(&tmp).is_err_or(|m| m.len() <= MIN_PROXY_BYTES) {
+    if !fs::metadata(&tmp).is_ok_and(|m| m.len() > MIN_PROXY_BYTES) {
         let _ = fs::remove_file(&tmp);
         bail!("Generated proxy file was empty");
     }

@@ -530,7 +530,7 @@ fn attach_missing_surfaces(
             &wl_surface,
             Some(&out.wl_output),
             Layer::Background,
-            "m7wall",
+            "m7wall".to_string(),
             qh,
             out.id.clone(),
         );
