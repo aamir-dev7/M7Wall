@@ -2,7 +2,6 @@ package com.m7wall.android
 
 import android.content.Context
 import android.graphics.SurfaceTexture
-import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.net.Uri
 import android.opengl.GLES11Ext
@@ -99,7 +98,7 @@ class VideoSurfaceRenderer(private val context: Context) {
     }
 
     // Full reset of the video output; used when the decoder keeps failing.
-    fun recover(source: String) {
+    fun recover(source: String, rotationDegrees: Int = videoRotationDegrees) {
         Log.d(tag, "recovering video pipeline")
         stopPlayer()
         releaseOutput()
@@ -111,17 +110,18 @@ class VideoSurfaceRenderer(private val context: Context) {
             setOnFrameAvailableListener({ frameAvailable = true }, Handler(Looper.getMainLooper()))
         }
         surface = Surface(surfaceTexture)
-        prepare(source)
+        prepare(source, rotationDegrees)
     }
 
-    fun prepare(source: String) {
+    // Uses cached rotationDegrees so switching wallpapers never blocks the GL thread.
+    fun prepare(source: String, rotationDegrees: Int = 0) {
         if (source == activeSource && mediaPlayer != null) {
             return
         }
         stopPlayer()
         activeSource = source
         lastError = null
-        videoRotationDegrees = readVideoRotation(source)
+        videoRotationDegrees = rotationDegrees
         val targetSurface = surface ?: return
         Log.d(tag, "prepare source=$source rotation=$videoRotationDegrees")
         try {
@@ -272,23 +272,6 @@ class VideoSurfaceRenderer(private val context: Context) {
         if (vao != 0) {
             GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0)
             vao = 0
-        }
-    }
-
-    private fun readVideoRotation(source: String): Int {
-        val retriever = MediaMetadataRetriever()
-        return try {
-            if (source.startsWith("content://") || source.startsWith("file://")) {
-                retriever.setDataSource(context, Uri.parse(source))
-            } else {
-                retriever.setDataSource(source)
-            }
-            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
-                ?.toIntOrNull() ?: 0
-        } catch (_: Exception) {
-            0
-        } finally {
-            runCatching { retriever.release() }
         }
     }
 

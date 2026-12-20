@@ -59,6 +59,8 @@ class MainActivity : AppCompatActivity() {
     private var settingsOpen = false
 
     private var updateBanner: LinearLayout? = null
+    private var favButton: FrameLayout? = null
+    private var favIcon: ImageView? = null
     private var updateStatusLabel: TextView? = null
     private var updateText: TextView? = null
     private var updateActionBtn: Button? = null
@@ -173,20 +175,30 @@ class MainActivity : AppCompatActivity() {
         root.addView(errorBanner)
         root.addView(spacer(14))
 
-        // Library header: title + favorites + add.
+        // Library header: title + favorites (★) + add (+) grouped on the left.
         val libHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         libHeader.addView(text("Library", 17f, R.color.m7_text, bold = true, font = FONT_DISPLAY),
-            LinearLayout.LayoutParams(0, -2, 1f))
-        libHeader.addView(iconButton(R.drawable.ic_m7_star) {
+            LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(10) })
+        val starBtn = iconButton(R.drawable.ic_m7_star) {
             favoritesOnly = !favoritesOnly
+            updateFavoritesButtonUi()
             renderLibrary()
-        }, LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(6) })
+        }.apply {
+            contentDescription = "Filter favorites"
+        }
+        favButton = starBtn
+        favIcon = starBtn.getChildAt(0) as? ImageView
+        libHeader.addView(starBtn, LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(6) })
         libHeader.addView(iconButton(R.drawable.ic_m7_add) {
             pickVideosLauncher.launch("video/*")
+        }.apply {
+            contentDescription = "Add video wallpaper"
         }, LinearLayout.LayoutParams(dp(34), dp(34)))
+        libHeader.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        updateFavoritesButtonUi()
         root.addView(libHeader)
         root.addView(spacer(8))
 
@@ -552,6 +564,11 @@ class MainActivity : AppCompatActivity() {
         Thread({
             val added = mutableListOf<WallpaperItem>()
             var failed = 0
+            var tooLarge = 0
+            val isLowEnd = VideoOptimizer.isLowEndDevice(applicationContext)
+            val dm = resources.displayMetrics
+            val maxLongSide = WallpaperStore.resolveTargetMaxLongSide(dm.widthPixels, dm.heightPixels, isLowEnd)
+            val targetFps = if (isLowEnd) 30 else 60
             for (uri in batch) {
                 runCatching {
                     store.persistUriPermission(uri)
@@ -564,8 +581,44 @@ class MainActivity : AppCompatActivity() {
                     val id = "wp_${UUID.randomUUID().toString().replace("-", "").take(12)}"
                     val localPath = store.copyToPrivateStorage(id, uri, kind, rawName)
                         ?: throw IllegalStateException("Copy failed")
+                    var rotationDegrees = 0
+                    if (kind == WallpaperKind.VIDEO) {
+                        val meta = VideoOptimizer.probe(applicationContext, uri)
+                        rotationDegrees = meta.rotationDegrees
+                        if (WallpaperStore.shouldOptimizeVideo(
+                                meta.width, meta.height, maxLongSide, isLowEnd, meta.fps
+                            )
+                        ) {
+                            runOnUiThread {
+                                if (!isFinishing && !isDestroyed) {
+                                    statusLabel.text = "Optimizing video for smooth playback…"
+                                }
+                            }
+                            val (capW, capH) = WallpaperStore.computeVideoCapDimensions(
+                                meta.width, meta.height, maxLongSide
+                            )
+                            val srcFile = File(localPath)
+                            val optimized = VideoOptimizer.optimizeToMp4(
+                                srcFile = srcFile,
+                                outFile = srcFile,
+                                targetW = capW,
+                                targetH = capH,
+                                targetFps = targetFps,
+                                rotationDegrees = meta.rotationDegrees,
+                            )
+                            if (!optimized && maxOf(meta.width, meta.height) > 2160) {
+                                // Refuse raw 4K clips that would freeze low-end phones.
+                                srcFile.delete()
+                                tooLarge++
+                                throw IllegalStateException("4K video could not be optimized")
+                            }
+                            if (optimized) {
+                                rotationDegrees = meta.rotationDegrees
+                            }
+                        }
+                    }
                     val thumbPath = if (kind == WallpaperKind.VIDEO) {
-                        store.generateVideoThumbnail(id, localPath ?: uri.toString())
+                        store.generateVideoThumbnail(id, localPath)
                     } else null
                     added += WallpaperItem(
                         id = id,
@@ -574,6 +627,7 @@ class MainActivity : AppCompatActivity() {
                         uri = uri.toString(),
                         localPath = localPath,
                         thumbPath = thumbPath,
+                        rotationDegrees = rotationDegrees,
                     )
                 }.onFailure { failed++ }
             }
@@ -591,7 +645,11 @@ class MainActivity : AppCompatActivity() {
                         if (failed > 0) append(" · $failed failed")
                     }
                 } else {
-                    statusLabel.text = "Import failed · unsupported or unreadable file"
+                    statusLabel.text = if (tooLarge > 0) {
+                        "4K video too heavy for this device — try a 1080p/720p clip"
+                    } else {
+                        "Import failed · unsupported or unreadable file"
+                    }
                 }
             }
         }, "m7wall-import").start()
@@ -1068,6 +1126,18 @@ class MainActivity : AppCompatActivity() {
         setTextColor(getColor(R.color.m7_muted))
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         setPadding(0, dp(8), 0, dp(6))
+    }
+
+    private fun updateFavoritesButtonUi() {
+        val btn = favButton ?: return
+        val icon = favIcon ?: return
+        if (favoritesOnly) {
+            btn.background = roundedBg(getColor(R.color.m7_accent), dp(6))
+            icon.imageTintList = ColorStateList.valueOf(Color.WHITE)
+        } else {
+            btn.background = roundedBg(getColor(R.color.m7_surface), dp(6))
+            icon.imageTintList = ColorStateList.valueOf(getColor(R.color.m7_text))
+        }
     }
 
     private fun iconButton(iconRes: Int, onClick: () -> Unit): FrameLayout {

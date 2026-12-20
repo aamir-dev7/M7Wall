@@ -94,4 +94,16 @@ class WallpaperStoreTest {
         assertEquals("unknown", WallpaperStore.normalizeGpuVendor(null))
         assertEquals("other", WallpaperStore.normalizeGpuVendor("Imagination PowerVR"))
     }
+
+    @Test
+    fun videoCapDimensionsAndLowEndRules() {
+        assertEquals(1280, WallpaperStore.resolveTargetMaxLongSide(1600, 720, isLowEnd = true))
+        assertEquals(1920, WallpaperStore.resolveTargetMaxLongSide(2400, 1080, isLowEnd = false))
+        assertEquals(1280 to 720, WallpaperStore.computeVideoCapDimensions(3840, 2160, 1280))
+        assertEquals(720 to 1280, WallpaperStore.computeVideoCapDimensions(2160, 3840, 1280))
+        assertEquals(1080 to 1080, WallpaperStore.computeVideoCapDimensions(1080, 1080, 1280))
+        assertTrue(WallpaperStore.shouldOptimizeVideo(3840, 2160, 1280, isLowEnd = true, fps = 30f))
+        assertTrue(WallpaperStore.shouldOptimizeVideo(1280, 720, 1280, isLowEnd = true, fps = 60f))
+        assertFalse(WallpaperStore.shouldOptimizeVideo(1280, 720, 1280, isLowEnd = true, fps = 30f))
+    }
 }

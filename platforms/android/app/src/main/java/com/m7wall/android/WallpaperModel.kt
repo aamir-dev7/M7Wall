@@ -30,6 +30,7 @@ data class WallpaperItem(
     val thumbPath: String? = null,
     val assetName: String? = null,
     val favorite: Boolean = false,
+    val rotationDegrees: Int = 0,
 ) {
     fun playbackSource(): String? = localPath?.takeIf { it.isNotBlank() } ?: uri
 }

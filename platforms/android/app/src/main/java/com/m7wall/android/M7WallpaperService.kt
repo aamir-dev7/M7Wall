@@ -238,6 +238,7 @@ class M7WallpaperService : WallpaperService() {
             var videoRetryCount = 0
             var videoRetryAt = 0L
             var videoEverDrew = false
+            var anyFrameEverDrawn = false
 
             try {
                 while (running) {
@@ -266,7 +267,6 @@ class M7WallpaperService : WallpaperService() {
                             !(config.pauseOnBatterySaver && powerManager.isPowerSaveMode)
                         ) {
                             videoRenderer.setPaused(false)
-                            videoRenderer.invalidateFrame()
                         }
                         continue
                     }
@@ -274,7 +274,6 @@ class M7WallpaperService : WallpaperService() {
                     if (configDirty) {
                         config = store.load()
                         configDirty = false
-                        videoRenderer.invalidateFrame()
                     }
 
                     val active = config.activeWallpaper()
@@ -287,7 +286,7 @@ class M7WallpaperService : WallpaperService() {
                         videoEverDrew = false
                         if (active.kind == WallpaperKind.VIDEO && source != null) {
                             isVideo = true
-                            videoRenderer.prepare(source)
+                            videoRenderer.prepare(source, active.rotationDegrees)
                             store.setLastError(videoRenderer.lastError)
                         } else {
                             isVideo = false
@@ -327,49 +326,29 @@ class M7WallpaperService : WallpaperService() {
                             videoRetryCount++
                             val backoff = minOf(60_000_000_000L, 2_000_000_000L * videoRetryCount)
                             videoRetryAt = System.nanoTime() + backoff
-                            source?.let { videoRenderer.recover(it) }
+                            source?.let { videoRenderer.recover(it, active.rotationDegrees) }
                         }
-                        if (vidErr != null) {
-                            shaderRenderer.draw(
-                                surfaceW,
-                                surfaceH,
-                                elapsed,
-                                tintRgb,
-                                silentAudio,
-                                1f,
-                                1f,
-                                touchX,
-                                touchY,
-                                touchPressed,
-                                touchInside,
-                            )
+                        val drew = if (vidErr == null) {
+                            videoRenderer.draw(surfaceW, surfaceH, config.scalingMode, tintRgb)
+                        } else {
+                            false
+                        }
+                        if (drew) {
+                            videoEverDrew = true
+                            anyFrameEverDrawn = true
+                            videoRetryCount = 0
+                            swapped = true
+                        } else if (!anyFrameEverDrawn) {
+                            // Never flash anime_multiverse for a user-selected video.
+                            // Show clean dark canvas until the first decoded frame arrives.
+                            android.opengl.GLES30.glViewport(0, 0, surfaceW.coerceAtLeast(1), surfaceH.coerceAtLeast(1))
+                            android.opengl.GLES30.glClearColor(0.043f, 0.051f, 0.078f, 1f)
+                            android.opengl.GLES30.glClear(android.opengl.GLES30.GL_COLOR_BUFFER_BIT)
+                            anyFrameEverDrawn = true
                             swapped = true
                         } else {
-                            val drew = videoRenderer.draw(surfaceW, surfaceH, config.scalingMode, tintRgb)
-                            if (drew) {
-                                videoEverDrew = true
-                                videoRetryCount = 0
-                                swapped = true
-                            } else if (!videoEverDrew) {
-                                // No decoded frame yet: keep the shader animating
-                                // instead of showing an empty surface.
-                                shaderRenderer.draw(
-                                    surfaceW,
-                                    surfaceH,
-                                    elapsed,
-                                    tintRgb,
-                                    silentAudio,
-                                    1f,
-                                    1f,
-                                    touchX,
-                                    touchY,
-                                    touchPressed,
-                                    touchInside,
-                                )
-                                swapped = true
-                            } else {
-                                swapped = false
-                            }
+                            // Hold the last good frame while preparing/recovering — zero flicker.
+                            swapped = false
                         }
                     } else {
                         shaderRenderer.draw(
@@ -385,6 +364,7 @@ class M7WallpaperService : WallpaperService() {
                             touchPressed,
                             touchInside,
                         )
+                        anyFrameEverDrawn = true
                         swapped = true
                     }
 

@@ -38,7 +38,8 @@ class WallpaperStore(private val context: Context) {
 
     fun save(config: AppConfig) {
         val sanitized = sanitizeConfig(config)
-        prefs.edit().putString(KEY_CONFIG, encodeConfigJson(sanitized)).apply()
+        // Synchronous commit guarantees M7WallpaperService reads the latest selection immediately.
+        prefs.edit().putString(KEY_CONFIG, encodeConfigJson(sanitized)).commit()
     }
 
     fun close() {
@@ -47,6 +48,7 @@ class WallpaperStore(private val context: Context) {
     }
 
     // Drops entries whose backed file is gone and that have no fallback URI.
+    // Never silently switches the user's active wallpaper unless that entry is truly missing.
     private fun pruneMissingFiles(config: AppConfig): AppConfig {
         val kept = config.library.filter { item ->
             item.kind == WallpaperKind.BUILTIN ||
@@ -54,7 +56,11 @@ class WallpaperStore(private val context: Context) {
                 item.localPath?.let { File(it).isFile } == true
         }
         if (kept.size == config.library.size) return config
-        val current = if (kept.any { it.id == config.currentId }) config.currentId else "anime_multiverse"
+        val current = if (kept.any { it.id == config.currentId }) {
+            config.currentId
+        } else {
+            kept.firstOrNull { it.kind != WallpaperKind.BUILTIN }?.id ?: "anime_multiverse"
+        }
         return config.copy(library = kept, currentId = current)
     }
 
@@ -269,6 +275,36 @@ class WallpaperStore(private val context: Context) {
             }
         }
 
+        fun resolveTargetMaxLongSide(displayW: Int, displayH: Int, isLowEnd: Boolean): Int {
+            val screenLong = maxOf(displayW, displayH).coerceAtLeast(640)
+            val ceiling = if (isLowEnd) 1280 else 1920
+            return minOf(screenLong, ceiling).coerceAtLeast(640)
+        }
+
+        fun shouldOptimizeVideo(
+            srcW: Int,
+            srcH: Int,
+            maxLongSide: Int,
+            isLowEnd: Boolean,
+            fps: Float,
+        ): Boolean {
+            val longSide = maxOf(srcW, srcH)
+            return longSide > maxLongSide || (isLowEnd && fps > 35f)
+        }
+
+        fun computeVideoCapDimensions(srcW: Int, srcH: Int, maxLongSide: Int): Pair<Int, Int> {
+            val safeW = srcW.coerceAtLeast(2)
+            val safeH = srcH.coerceAtLeast(2)
+            val longSide = maxOf(safeW, safeH)
+            val scale = if (longSide > maxLongSide) maxLongSide.toDouble() / longSide.toDouble() else 1.0
+            var outW = (safeW * scale).toInt().coerceAtLeast(2)
+            var outH = (safeH * scale).toInt().coerceAtLeast(2)
+            // H.264 encoders require even dimensions.
+            if (outW % 2 != 0) outW -= 1
+            if (outH % 2 != 0) outH -= 1
+            return outW.coerceAtLeast(2) to outH.coerceAtLeast(2)
+        }
+
         fun isValidSafeId(id: String): Boolean {
             return id.isNotEmpty() && id.length <= 128 &&
                 id.all { it.isLetterOrDigit() || it == '-' || it == '_' }
@@ -325,6 +361,7 @@ class WallpaperStore(private val context: Context) {
                     .put("title", item.title)
                     .put("kind", item.kind.name)
                     .put("favorite", item.favorite)
+                    .put("rotationDegrees", item.rotationDegrees)
                 if (item.uri != null) obj.put("uri", item.uri)
                 if (item.localPath != null) obj.put("localPath", item.localPath)
                 if (item.thumbPath != null) obj.put("thumbPath", item.thumbPath)
@@ -362,7 +399,8 @@ class WallpaperStore(private val context: Context) {
                     val thumbPath = obj.optString("thumbPath", "").ifBlank { null }
                     val asset = obj.optString("assetName", "").ifBlank { null }
                     val fav = obj.optBoolean("favorite", false)
-                    items.add(WallpaperItem(id, title, kind, uri, localPath, thumbPath, asset, fav))
+                    val rot = obj.optInt("rotationDegrees", 0)
+                    items.add(WallpaperItem(id, title, kind, uri, localPath, thumbPath, asset, fav, rot))
                 }
                 sanitizeConfig(
                     AppConfig(
