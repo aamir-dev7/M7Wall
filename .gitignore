@@ -31,3 +31,5 @@ DRAFT_firestore.rules
 *.pfx
 /.aistudio/
 /public/assets/aistudio/
+/platforms/android/dist/
+/platforms/linux/target/

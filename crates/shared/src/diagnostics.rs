@@ -87,8 +87,13 @@ fn state_path() -> Result<PathBuf> {
     Ok(config_dir()?.join("diagnostics-state.json"))
 }
 
-fn pending_crash_path() -> Result<PathBuf> {
-    Ok(config_dir()?.join("pending-crash.json"))
+fn pending_crash_path(source: &str) -> Result<PathBuf> {
+    let file_name = match source {
+        "daemon" => "pending-crash-daemon.json",
+        "studio" => "pending-crash-studio.json",
+        _ => "pending-crash.json",
+    };
+    Ok(config_dir()?.join(file_name))
 }
 
 fn remote_flags_path() -> Result<PathBuf> {
@@ -366,7 +371,7 @@ pub fn record_pending_crash(source: &str, severity: &str, raw_message: &str) {
         return;
     };
     let _ = fs::create_dir_all(&dir);
-    let Ok(path) = pending_crash_path() else {
+    let Ok(path) = pending_crash_path(safe_source) else {
         return;
     };
     let payload = PendingCrash {
@@ -575,71 +580,85 @@ fn run_sync_once(
         }
     }
 
-    // 3. Flush pending crash written safely by an earlier panic hook (zero retries on failure).
-    if let Ok(crash_path) = pending_crash_path()
-        && crash_path.is_file()
-    {
-        let within_cap = (state.crashes_sent_today as usize) < MAX_CRASHES_PER_LAUNCH;
-        let maybe_bytes = fs::metadata(&crash_path)
-            .ok()
-            .filter(|m| m.len() <= MAX_PENDING_CRASH_BYTES)
-            .and_then(|_| fs::read(&crash_path).ok());
-        // Always clear pending file so a malformed/rejected report never loops.
-        let _ = fs::remove_file(&crash_path);
+    // 3. Flush per-source pending crashes written safely by earlier panic hooks.
+    // Remove a file only after HTTP 200/409 (or if corrupt/oversized) so offline crashes retry next launch.
+    for queue_source in ["daemon", "studio", "legacy"] {
+        if (state.crashes_sent_today as usize) >= MAX_CRASHES_PER_LAUNCH {
+            break;
+        }
+        let Ok(crash_path) = pending_crash_path(queue_source) else {
+            continue;
+        };
+        if !crash_path.is_file() {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&crash_path) else {
+            continue;
+        };
+        if meta.len() > MAX_PENDING_CRASH_BYTES {
+            let _ = fs::remove_file(&crash_path);
+            continue;
+        }
+        let Ok(bytes) = fs::read(&crash_path) else {
+            continue;
+        };
+        let Ok(pending) = serde_json::from_slice::<PendingCrash>(&bytes) else {
+            let _ = fs::remove_file(&crash_path);
+            continue;
+        };
 
-        if within_cap
-            && let Some(bytes) = maybe_bytes
-            && let Ok(pending) = serde_json::from_slice::<PendingCrash>(&bytes)
+        let clean_msg = sanitize_diagnostic_message(&pending.message);
+        let source = if pending.source == "daemon" {
+            "daemon"
+        } else {
+            "studio"
+        };
+        let severity = match pending.severity.as_str() {
+            "PANIC" => "PANIC",
+            "WARN" => "WARN",
+            _ => "ERROR",
+        };
+        let sig_prefix: String = clean_msg.chars().take(80).collect();
+        let signature_hash = sha256_bytes_cng(
+            format!("windows|{version}|{severity}|{source}|{sig_prefix}").as_bytes(),
+        )?;
+        let doc_id = sha256_bytes_cng(
+            format!("{}_{signature_hash}_{today}", state.install_hash).as_bytes(),
+        )?;
+        let doc_name = format!(
+            "projects/{}/databases/{}/documents/crashes/{doc_id}",
+            firebase_project_id(),
+            firebase_database_id()
+        );
+        let payload = json!({
+            "writes": [{
+                "update": {
+                    "name": doc_name,
+                    "fields": {
+                        "signature_hash": { "stringValue": signature_hash },
+                        "platform": { "stringValue": "windows" },
+                        "version": { "stringValue": version },
+                        "severity": { "stringValue": severity },
+                        "source": { "stringValue": source },
+                        "message": { "stringValue": clean_msg },
+                        "os_build": { "stringValue": os_build },
+                        "gpu_vendor": { "stringValue": vendor },
+                        "gpu_backend": { "stringValue": backend },
+                        "display_count": { "integerValue": display_count.to_string() },
+                        "status": { "stringValue": "open" }
+                    }
+                },
+                "updateTransforms": [{
+                    "fieldPath": "created_at",
+                    "setToServerValue": "REQUEST_TIME"
+                }],
+                "currentDocument": { "exists": false }
+            }]
+        });
+        if let Ok(status) = firestore_commit(&payload)
+            && (status == 200 || status == 409)
         {
-            let clean_msg = sanitize_diagnostic_message(&pending.message);
-            let source = if pending.source == "daemon" {
-                "daemon"
-            } else {
-                "studio"
-            };
-            let severity = match pending.severity.as_str() {
-                "PANIC" => "PANIC",
-                "WARN" => "WARN",
-                _ => "ERROR",
-            };
-            let sig_prefix: String = clean_msg.chars().take(80).collect();
-            let signature_hash = sha256_bytes_cng(
-                format!("windows|{version}|{severity}|{source}|{sig_prefix}").as_bytes(),
-            )?;
-            let doc_id = sha256_bytes_cng(
-                format!("{}_{signature_hash}_{today}", state.install_hash).as_bytes(),
-            )?;
-            let doc_name = format!(
-                "projects/{}/databases/{}/documents/crashes/{doc_id}",
-                firebase_project_id(),
-                firebase_database_id()
-            );
-            let payload = json!({
-                "writes": [{
-                    "update": {
-                        "name": doc_name,
-                        "fields": {
-                            "signature_hash": { "stringValue": signature_hash },
-                            "platform": { "stringValue": "windows" },
-                            "version": { "stringValue": version },
-                            "severity": { "stringValue": severity },
-                            "source": { "stringValue": source },
-                            "message": { "stringValue": clean_msg },
-                            "os_build": { "stringValue": os_build },
-                            "gpu_vendor": { "stringValue": vendor },
-                            "gpu_backend": { "stringValue": backend },
-                            "display_count": { "integerValue": display_count.to_string() },
-                            "status": { "stringValue": "open" }
-                        }
-                    },
-                    "updateTransforms": [{
-                        "fieldPath": "created_at",
-                        "setToServerValue": "REQUEST_TIME"
-                    }],
-                    "currentDocument": { "exists": false }
-                }]
-            });
-            let _ = firestore_commit(&payload);
+            let _ = fs::remove_file(&crash_path);
             state.crashes_sent_today = state.crashes_sent_today.saturating_add(1);
         }
     }
@@ -891,6 +910,24 @@ mod tests {
         assert_eq!(
             sha256_bytes_cng(b"abc").unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn pending_crash_paths_are_isolated_per_source() {
+        let daemon = pending_crash_path("daemon").unwrap();
+        let studio = pending_crash_path("studio").unwrap();
+        let legacy = pending_crash_path("legacy").unwrap();
+        assert_ne!(daemon, studio);
+        assert_ne!(daemon, legacy);
+        assert_ne!(studio, legacy);
+        assert_eq!(
+            daemon.file_name().and_then(|n| n.to_str()),
+            Some("pending-crash-daemon.json")
+        );
+        assert_eq!(
+            studio.file_name().and_then(|n| n.to_str()),
+            Some("pending-crash-studio.json")
         );
     }
 }
