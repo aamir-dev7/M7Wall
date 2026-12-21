@@ -239,19 +239,27 @@ class M7WallpaperService : WallpaperService() {
             var videoRetryAt = 0L
             var videoEverDrew = false
             var anyFrameEverDrawn = false
+            var confirmedApplyNonce = 0L
 
             try {
                 while (running) {
                     val isVisibleNow = visible
                     val screenOn = powerManager.isInteractive
                     val batteryPaused = config.pauseOnBatterySaver && powerManager.isPowerSaveMode
+                    val hasPendingApply = store.getPendingApply() != null
 
-                    // Sleep on condition while hidden or screen-off (0 CPU wakeups).
-                    if (!isVisibleNow || !screenOn || batteryPaused) {
+                    // Sleep on condition while hidden or screen-off (0 CPU wakeups),
+                    // EXCEPT while fulfilling a user-triggered apply request so the real
+                    // live frame confirms onto the wallpaper surface immediately.
+                    if ((!isVisibleNow && !hasPendingApply) || !screenOn || (batteryPaused && !hasPendingApply)) {
                         videoRenderer.setPaused(true)
                         lock.withLock {
-                            while (running && (!visible || !powerManager.isInteractive ||
-                                    (config.pauseOnBatterySaver && powerManager.isPowerSaveMode))) {
+                            while (running &&
+                                ((!visible && store.getPendingApply() == null) ||
+                                    !powerManager.isInteractive ||
+                                    (config.pauseOnBatterySaver && powerManager.isPowerSaveMode &&
+                                        store.getPendingApply() == null))
+                            ) {
                                 if (configDirty) break
                                 // Timed wait: even if a screen-on broadcast is missed,
                                 // the loop re-checks visibility every half second.
@@ -267,6 +275,8 @@ class M7WallpaperService : WallpaperService() {
                             !(config.pauseOnBatterySaver && powerManager.isPowerSaveMode)
                         ) {
                             videoRenderer.setPaused(false)
+                            videoRenderer.resetFrameWatchdog()
+                            videoRenderer.ensurePlaying(System.nanoTime())
                         }
                         continue
                     }
@@ -279,15 +289,26 @@ class M7WallpaperService : WallpaperService() {
                     val active = config.activeWallpaper()
                     val source = active.playbackSource()
                     val key = "${active.id}:$source:${active.assetName}"
+                    val pendingApply = store.getPendingApply()
+                    var applyNonceForKey = if (pendingApply != null && pendingApply.first == active.id) {
+                        pendingApply.second
+                    } else {
+                        0L
+                    }
                     if (key != loadedKey) {
                         loadedKey = key
                         lastVideoError = null
                         videoRetryCount = 0
                         videoEverDrew = false
+                        confirmedApplyNonce = 0L
                         if (active.kind == WallpaperKind.VIDEO && source != null) {
                             isVideo = true
                             videoRenderer.prepare(source, active.rotationDegrees)
-                            store.setLastError(videoRenderer.lastError)
+                            val err = videoRenderer.lastError
+                            store.setLastError(err)
+                            if (err != null && applyNonceForKey != 0L) {
+                                store.reportApplyFailure(active.id, applyNonceForKey, err)
+                            }
                         } else {
                             isVideo = false
                             videoRenderer.stopPlayer()
@@ -295,8 +316,13 @@ class M7WallpaperService : WallpaperService() {
                             if (frag != null && shaderRenderer.compileFragment(frag)) {
                                 store.setLastError(null)
                             } else {
+                                val err = shaderRenderer.lastError ?: "Shader failed to load"
                                 // Keep fallback shader active so a bad import never turns black.
-                                store.setLastError(shaderRenderer.lastError ?: "Shader failed to load")
+                                store.setLastError(err)
+                                if (applyNonceForKey != 0L) {
+                                    store.reportApplyFailure(active.id, applyNonceForKey, err)
+                                    applyNonceForKey = 0L
+                                }
                                 if (fallbackFrag != null) {
                                     shaderRenderer.compileFragment(fallbackFrag)
                                 }
@@ -311,12 +337,17 @@ class M7WallpaperService : WallpaperService() {
                     val frameStart = System.nanoTime()
                     val elapsed = ((frameStart - startNanos) / 1_000_000_000.0).toFloat() * config.shaderSpeed
                     val swapped: Boolean
+                    var liveFrameReadyForConfirm = false
                     if (isVideo) {
                         videoRenderer.setPaused(false)
+                        videoRenderer.ensurePlaying(frameStart)
                         val vidErr = videoRenderer.lastError
                         if (vidErr != null && vidErr != lastVideoError) {
                             lastVideoError = vidErr
                             store.setLastError(lastVideoError)
+                            if (applyNonceForKey != 0L) {
+                                store.reportApplyFailure(active.id, applyNonceForKey, vidErr)
+                            }
                             videoRetryAt = System.nanoTime() + 1_500_000_000L
                         }
                         if (vidErr != null && System.nanoTime() >= videoRetryAt) {
@@ -326,6 +357,11 @@ class M7WallpaperService : WallpaperService() {
                             videoRetryCount++
                             val backoff = minOf(60_000_000_000L, 2_000_000_000L * videoRetryCount)
                             videoRetryAt = System.nanoTime() + backoff
+                            source?.let { videoRenderer.recover(it, active.rotationDegrees) }
+                        } else if (vidErr == null && videoRenderer.isStalled(frameStart, 4_500_000_000L)) {
+                            // Watchdog: decoder stopped delivering frames silently — recover automatically.
+                            videoRetryCount++
+                            videoRenderer.resetFrameWatchdog(frameStart)
                             source?.let { videoRenderer.recover(it, active.rotationDegrees) }
                         }
                         val drew = if (vidErr == null) {
@@ -338,6 +374,7 @@ class M7WallpaperService : WallpaperService() {
                             anyFrameEverDrawn = true
                             videoRetryCount = 0
                             swapped = true
+                            liveFrameReadyForConfirm = true
                         } else if (!anyFrameEverDrawn) {
                             // Never flash anime_multiverse for a user-selected video.
                             // Show clean dark canvas until the first decoded frame arrives.
@@ -366,6 +403,7 @@ class M7WallpaperService : WallpaperService() {
                         )
                         anyFrameEverDrawn = true
                         swapped = true
+                        liveFrameReadyForConfirm = true
                     }
 
                     if (swapped) {
@@ -373,9 +411,18 @@ class M7WallpaperService : WallpaperService() {
                             val err = EGL14.eglGetError()
                             if (err == EGL14.EGL_BAD_SURFACE || err == 0x300E /* EGL_CONTEXT_LOST */) {
                                 store.setLastError("Display surface lost; recreating renderer")
+                                if (applyNonceForKey != 0L) {
+                                    store.reportApplyFailure(active.id, applyNonceForKey, "Display surface lost ($err)")
+                                }
                                 surfaceLost = true
                                 break
                             }
+                        } else if (liveFrameReadyForConfirm && applyNonceForKey != 0L &&
+                            applyNonceForKey != confirmedApplyNonce
+                        ) {
+                            // Confirm ONLY after a real frame of the selected wallpaper swapped onto screen.
+                            confirmedApplyNonce = applyNonceForKey
+                            store.confirmApplyLive(active.id, applyNonceForKey)
                         }
                     }
 

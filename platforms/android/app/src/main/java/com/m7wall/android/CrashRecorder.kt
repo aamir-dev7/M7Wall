@@ -30,6 +30,12 @@ object CrashRecorder {
         }
     }
 
+    fun recordPayload(context: Context, payload: JSONObject) {
+        runCatching {
+            File(context.filesDir, FILE_NAME).writeText(payload.toString())
+        }
+    }
+
     fun read(context: Context): JSONObject? = runCatching {
         val file = File(context.filesDir, FILE_NAME)
         if (!file.isFile) null else JSONObject(file.readText())

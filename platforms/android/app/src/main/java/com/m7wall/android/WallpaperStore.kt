@@ -22,7 +22,7 @@ class WallpaperStore(private val context: Context) {
     // SharedPreferences listeners are per-process, not per-instance. This is how the
     // running wallpaper engine learns about changes made from MainActivity.
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == KEY_CONFIG) {
+        if (key == KEY_CONFIG || key == KEY_APPLY_NONCE) {
             listeners.forEach { it() }
         }
     }
@@ -77,6 +77,63 @@ class WallpaperStore(private val context: Context) {
     }
 
     fun getGpuVendor(): String = prefs.getString(KEY_GPU_VENDOR, "unknown") ?: "unknown"
+
+    data class ApplyReceipt(
+        val id: String,
+        val nonce: Long,
+        val status: String, // "pending", "live", "error"
+        val error: String?,
+        val updatedAtMs: Long,
+    )
+
+    fun requestApply(wallpaperId: String): Long {
+        val nonce = System.nanoTime()
+        prefs.edit()
+            .putString(KEY_APPLY_ID, wallpaperId)
+            .putLong(KEY_APPLY_NONCE, nonce)
+            .putString(KEY_APPLY_STATUS, "pending")
+            .remove(KEY_APPLY_ERROR)
+            .putLong(KEY_APPLY_AT_MS, System.currentTimeMillis())
+            .commit()
+        return nonce
+    }
+
+    fun getPendingApply(): Pair<String, Long>? {
+        if (prefs.getString(KEY_APPLY_STATUS, null) != "pending") return null
+        val id = prefs.getString(KEY_APPLY_ID, null)?.takeIf { it.isNotBlank() } ?: return null
+        val nonce = prefs.getLong(KEY_APPLY_NONCE, 0L)
+        if (nonce == 0L) return null
+        return id to nonce
+    }
+
+    fun confirmApplyLive(wallpaperId: String, nonce: Long) {
+        if (prefs.getLong(KEY_APPLY_NONCE, 0L) != nonce) return
+        if (prefs.getString(KEY_APPLY_ID, null) != wallpaperId) return
+        prefs.edit()
+            .putString(KEY_APPLY_STATUS, "live")
+            .remove(KEY_APPLY_ERROR)
+            .putLong(KEY_APPLY_AT_MS, System.currentTimeMillis())
+            .commit()
+    }
+
+    fun reportApplyFailure(wallpaperId: String, nonce: Long, error: String) {
+        if (prefs.getLong(KEY_APPLY_NONCE, 0L) != nonce) return
+        if (prefs.getString(KEY_APPLY_ID, null) != wallpaperId) return
+        prefs.edit()
+            .putString(KEY_APPLY_STATUS, "error")
+            .putString(KEY_APPLY_ERROR, redactUserText(error))
+            .putLong(KEY_APPLY_AT_MS, System.currentTimeMillis())
+            .commit()
+    }
+
+    fun getApplyReceipt(): ApplyReceipt? {
+        val id = prefs.getString(KEY_APPLY_ID, null)?.takeIf { it.isNotBlank() } ?: return null
+        val nonce = prefs.getLong(KEY_APPLY_NONCE, 0L)
+        val status = prefs.getString(KEY_APPLY_STATUS, null) ?: return null
+        val err = prefs.getString(KEY_APPLY_ERROR, null)
+        val at = prefs.getLong(KEY_APPLY_AT_MS, 0L)
+        return ApplyReceipt(id, nonce, status, err, at)
+    }
 
     fun addListener(listener: () -> Unit) {
         listeners.add(listener)
@@ -243,6 +300,11 @@ class WallpaperStore(private val context: Context) {
         private const val KEY_CONFIG = "config_v1"
         private const val KEY_LAST_ERROR = "last_error_v1"
         private const val KEY_GPU_VENDOR = "gpu_vendor_v1"
+        private const val KEY_APPLY_ID = "apply_id_v1"
+        private const val KEY_APPLY_NONCE = "apply_nonce_v1"
+        private const val KEY_APPLY_STATUS = "apply_status_v1"
+        private const val KEY_APPLY_ERROR = "apply_error_v1"
+        private const val KEY_APPLY_AT_MS = "apply_at_ms_v1"
         private const val MAX_SHADER_BYTES = 2 * 1024 * 1024L
         private const val MAX_VIDEO_COPY_BYTES = 250 * 1024 * 1024L
 

@@ -59,6 +59,12 @@ class MainActivity : AppCompatActivity() {
     private var settingsOpen = false
 
     private var updateBanner: LinearLayout? = null
+    private var applyingOverlay: ApplyingOverlayView? = null
+    private var activeApplyItem: WallpaperItem? = null
+    private var activeApplyNonce: Long = 0L
+    private var activeApplyStartMs: Long = 0L
+    private val uiHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var applyPollRunnable: Runnable? = null
     private var favButton: FrameLayout? = null
     private var favIcon: ImageView? = null
     private var updateStatusLabel: TextView? = null
@@ -113,6 +119,13 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(root)
         rootFrame.addView(scroll, FrameLayout.LayoutParams(-1, -1))
         buildContent(root)
+        val overlay = ApplyingOverlayView(this).apply {
+            onOpenPicker = { openLiveWallpaperPicker() }
+            onRetry = { activeApplyItem?.let { beginApplyWithOverlay(it) } }
+            onDismissed = { stopApplyPolling() }
+        }
+        applyingOverlay = overlay
+        rootFrame.addView(overlay, FrameLayout.LayoutParams(-1, -1))
         setContentView(rootFrame)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -140,6 +153,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        stopApplyPolling()
         store.close()
         thumbExecutor.shutdownNow()
         super.onDestroy()
@@ -480,20 +494,99 @@ class MainActivity : AppCompatActivity() {
         else -> intArrayOf(0xFF1E293B.toInt(), 0xFF6366F1.toInt())
     }
 
-    private fun selectWallpaper(item: WallpaperItem) {
-        if (config.currentId == item.id) return
-        config = config.copy(currentId = item.id)
-        store.save(config)
-        // A fresh apply attempt invalidates the previous engine notice.
-        store.setLastError(null)
-        refreshErrorBanner()
-        statusLabel.text = "Applied · ${item.title}"
-        updateSelectionUi(item.id)
-        cardViews[item.id]?.let { card ->
-            card.animate().scaleX(1.03f).scaleY(1.03f).setDuration(110).withEndAction {
-                card.animate().scaleX(1f).scaleY(1f).setDuration(140).start()
-            }.start()
+    private fun openLiveWallpaperPicker() {
+        val intent = Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
+            putExtra(
+                WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT,
+                ComponentName(this@MainActivity, M7WallpaperService::class.java)
+            )
         }
+        runCatching { startActivity(intent) }
+            .onFailure { toast("Your launcher does not support the live wallpaper picker.") }
+    }
+
+    private fun isLiveWallpaperServiceActive(): Boolean = runCatching {
+        val info = WallpaperManager.getInstance(this).wallpaperInfo
+        info?.packageName == packageName
+    }.getOrDefault(false)
+
+    private fun selectWallpaper(item: WallpaperItem) {
+        if (config.currentId == item.id && isLiveWallpaperServiceActive()) {
+            beginApplyWithOverlay(item)
+            return
+        }
+        beginApplyWithOverlay(item)
+    }
+
+    private fun beginApplyWithOverlay(item: WallpaperItem) {
+        stopApplyPolling()
+        activeApplyItem = item
+        config = config.copy(currentId = item.id)
+        store.setLastError(null)
+        val nonce = store.requestApply(item.id)
+        activeApplyNonce = nonce
+        activeApplyStartMs = System.currentTimeMillis()
+        store.save(config)
+        refreshErrorBanner()
+        updateSelectionUi(item.id)
+
+        if (!isLiveWallpaperServiceActive()) {
+            statusLabel.text = "Selected · ${item.title} (tap Set as Live Wallpaper)"
+            applyingOverlay?.showNeedsPicker(item.title)
+            return
+        }
+
+        statusLabel.text = "Applying · ${item.title}…"
+        val initialPhase = if (item.kind == WallpaperKind.VIDEO) "Preparing video decoder…" else "Compiling GPU shader…"
+        applyingOverlay?.showApplying(item.title, initialPhase)
+
+        val timeoutMs = if (item.kind == WallpaperKind.VIDEO) 8500L else 4500L
+        val poll = object : Runnable {
+            override fun run() {
+                if (isFinishing || isDestroyed || activeApplyNonce != nonce) return
+                val receipt = store.getApplyReceipt()
+                val elapsedMs = System.currentTimeMillis() - activeApplyStartMs
+                if (receipt != null && receipt.nonce == nonce && receipt.id == item.id) {
+                    when (receipt.status) {
+                        "live" -> {
+                            stopApplyPolling()
+                            statusLabel.text = "Live · ${item.title}"
+                            applyingOverlay?.showConfirmed(item.title)
+                            return
+                        }
+                        "error" -> {
+                            stopApplyPolling()
+                            val err = receipt.error ?: "Renderer reported failure"
+                            statusLabel.text = "Apply failed · $err"
+                            applyingOverlay?.showFailed(item.title, err)
+                            DiagnosticsClient.reportApplyFailure(applicationContext, config, "kind=${item.kind.name} err=$err")
+                            return
+                        }
+                    }
+                }
+                if (elapsedMs > 1800L && elapsedMs <= 4200L) {
+                    applyingOverlay?.updatePhase("Verifying live frame on screen…")
+                } else if (elapsedMs > 4200L) {
+                    applyingOverlay?.updatePhase("Waiting for display surface…")
+                }
+                if (elapsedMs >= timeoutMs) {
+                    stopApplyPolling()
+                    val reason = "Live confirmation timeout after ${timeoutMs}ms (kind=${item.kind.name})"
+                    statusLabel.text = "Apply not confirmed"
+                    applyingOverlay?.showFailed(item.title, "Engine did not confirm a live frame in time.")
+                    DiagnosticsClient.reportApplyFailure(applicationContext, config, reason)
+                    return
+                }
+                uiHandler.postDelayed(this, 110L)
+            }
+        }
+        applyPollRunnable = poll
+        uiHandler.postDelayed(poll, 120L)
+    }
+
+    private fun stopApplyPolling() {
+        applyPollRunnable?.let { uiHandler.removeCallbacks(it) }
+        applyPollRunnable = null
     }
 
     private fun updateSelectionUi(activeId: String) {

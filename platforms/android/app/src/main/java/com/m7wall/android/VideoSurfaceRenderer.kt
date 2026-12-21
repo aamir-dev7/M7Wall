@@ -34,6 +34,10 @@ class VideoSurfaceRenderer(private val context: Context) {
     @Volatile private var videoWidth = 1920
     @Volatile private var videoHeight = 1080
     @Volatile private var videoRotationDegrees = 0
+    @Volatile private var prepared = false
+    @Volatile private var lastFrameNanos = 0L
+    @Volatile private var lastStartKickNanos = 0L
+    @Volatile private var seekingToStart = false
     private var paused = false
 
     var lastError: String? = null
@@ -121,6 +125,9 @@ class VideoSurfaceRenderer(private val context: Context) {
         stopPlayer()
         activeSource = source
         lastError = null
+        prepared = false
+        seekingToStart = false
+        lastFrameNanos = System.nanoTime()
         videoRotationDegrees = rotationDegrees
         val targetSurface = surface ?: return
         Log.d(tag, "prepare source=$source rotation=$videoRotationDegrees")
@@ -136,12 +143,26 @@ class VideoSurfaceRenderer(private val context: Context) {
                 }
                 // Live wallpapers are strictly silent.
                 setVolume(0f, 0f)
-                // Completion-based loop is gentler than isLooping on some decoders.
+                // Completion -> seekTo(0) -> OnSeekComplete -> start() avoids decoder stalls on loops.
+                setOnSeekCompleteListener { player ->
+                    if (mediaPlayer !== player) return@setOnSeekCompleteListener
+                    seekingToStart = false
+                    if (!paused) {
+                        runCatching {
+                            player.setVolume(0f, 0f)
+                            player.start()
+                            lastStartKickNanos = System.nanoTime()
+                        }
+                    }
+                }
                 setOnCompletionListener { player ->
                     if (mediaPlayer !== player) return@setOnCompletionListener
+                    seekingToStart = true
                     runCatching {
                         player.seekTo(0)
-                        player.start()
+                    }.onFailure {
+                        seekingToStart = false
+                        if (!paused) runCatching { player.start() }
                     }
                 }
                 setOnVideoSizeChangedListener { player, w, h ->
@@ -157,12 +178,15 @@ class VideoSurfaceRenderer(private val context: Context) {
                 setOnErrorListener { player, what, extra ->
                     if (mediaPlayer !== player) return@setOnErrorListener true
                     Log.e(tag, "MediaPlayer error what=$what extra=$extra")
+                    prepared = false
                     lastError = "Video decoder error ($what/$extra)"
                     true
                 }
                 setOnPreparedListener { player ->
                     if (mediaPlayer !== player) return@setOnPreparedListener
                     Log.d(tag, "prepared ${player.videoWidth}x${player.videoHeight} dur=${player.duration}ms")
+                    prepared = true
+                    lastFrameNanos = System.nanoTime()
                     if (player.videoWidth > 0 && player.videoHeight > 0) {
                         this@VideoSurfaceRenderer.videoWidth = player.videoWidth
                         this@VideoSurfaceRenderer.videoHeight = player.videoHeight
@@ -177,7 +201,10 @@ class VideoSurfaceRenderer(private val context: Context) {
                         }
                     }
                     if (!paused) {
-                        player.start()
+                        runCatching {
+                            player.start()
+                            lastStartKickNanos = System.nanoTime()
+                        }
                     }
                 }
                 prepareAsync()
@@ -203,16 +230,48 @@ class VideoSurfaceRenderer(private val context: Context) {
     }
 
     fun setPaused(shouldPause: Boolean) {
-        if (paused == shouldPause) return
+        val stateChanged = paused != shouldPause
         paused = shouldPause
         runCatching {
             val mp = mediaPlayer ?: return
-            if (shouldPause && mp.isPlaying) {
-                mp.pause()
-            } else if (!shouldPause && !mp.isPlaying) {
+            if (!prepared) return
+            if (shouldPause) {
+                if (stateChanged && mp.isPlaying) {
+                    mp.pause()
+                }
+            } else {
+                // Always verify playback resumes even if paused was already false after a stall/loop.
+                if (!mp.isPlaying && !seekingToStart) {
+                    mp.setVolume(0f, 0f)
+                    mp.start()
+                    lastStartKickNanos = System.nanoTime()
+                }
+            }
+        }
+    }
+
+    // Throttled watchdog kick so MediaPlayer can never sit silently paused while visible.
+    fun ensurePlaying(nowNanos: Long) {
+        if (paused || !prepared || seekingToStart) return
+        if (nowNanos - lastStartKickNanos < 1_200_000_000L) return
+        lastStartKickNanos = nowNanos
+        runCatching {
+            val mp = mediaPlayer ?: return
+            if (!mp.isPlaying) {
+                Log.w(tag, "watchdog restarting paused MediaPlayer")
+                mp.setVolume(0f, 0f)
                 mp.start()
             }
         }
+    }
+
+    fun isStalled(nowNanos: Long, thresholdNanos: Long = 4_500_000_000L): Boolean {
+        if (paused || !prepared || lastError != null) return false
+        return (nowNanos - lastFrameNanos) > thresholdNanos
+    }
+
+    fun resetFrameWatchdog(nowNanos: Long = System.nanoTime()) {
+        lastFrameNanos = nowNanos
     }
 
     // Returns true only when a new frame arrived so callers skip redundant EGL swaps.
@@ -221,6 +280,7 @@ class VideoSurfaceRenderer(private val context: Context) {
         if (!frameAvailable) return false
         frameAvailable = false
         runCatching { st.updateTexImage() }
+        lastFrameNanos = System.nanoTime()
         val firstFrame = !hasRenderedOnce
         hasRenderedOnce = true
         if (firstFrame) Log.d(tag, "first video frame drawn ${videoWidth}x$videoHeight")
@@ -256,6 +316,8 @@ class VideoSurfaceRenderer(private val context: Context) {
         activeSource = null
         frameAvailable = false
         hasRenderedOnce = false
+        prepared = false
+        seekingToStart = false
     }
 
     fun release() {

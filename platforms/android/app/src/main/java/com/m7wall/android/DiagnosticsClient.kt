@@ -55,6 +55,24 @@ object DiagnosticsClient {
         }, "m7wall-crash-upload").start()
     }
 
+    // Records a redacted wallpaper-apply failure locally and uploads it to the Admin panel if opted in.
+    // Note: source MUST stay "android" to satisfy firestore.rules allowlist.
+    fun reportApplyFailure(context: Context, config: AppConfig, reason: String) {
+        val redacted = WallpaperStore.redactUserText("[apply] $reason").take(400)
+        val payload = JSONObject()
+            .put("severity", "ERROR")
+            .put("message", redacted)
+            .put("createdDay", System.currentTimeMillis() / 86_400_000L)
+        CrashRecorder.recordPayload(context, payload)
+        if (!config.diagnosticsEnabled) return
+        val appCtx = context.applicationContext
+        Thread({
+            runCatching {
+                if (sendCrash(appCtx, payload)) CrashRecorder.clear(appCtx)
+            }
+        }, "m7wall-apply-log").start()
+    }
+
     fun checkLatestRelease(callback: (String?) -> Unit) {
         Thread({
             val tag = runCatching {
