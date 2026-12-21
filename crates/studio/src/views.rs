@@ -5,7 +5,7 @@ use eframe::egui::{
     Slider, Stroke, StrokeKind, TextEdit, Ui, Vec2, pos2, vec2,
 };
 use m7wall_shared::{
-    Command, Fps, Scaling, Wallpaper, config_dir, system_executable, validate_local_file,
+    Command, Fps, Scaling, Wallpaper, catalog, config_dir, system_executable, validate_local_file,
 };
 
 use crate::{
@@ -26,6 +26,7 @@ impl Studio {
         );
         match self.page {
             Page::Library | Page::Shaders => self.library(ui, bounds),
+            Page::Discover => self.discover(ui, bounds),
             Page::Audio | Page::Displays | Page::Settings => {
                 let area = Rect::from_min_max(pos2(x, y + 46.0), bounds.max);
                 let mut body = child(ui, area, "tools");
@@ -44,6 +45,173 @@ impl Studio {
                     });
             }
         }
+    }
+
+    fn discover(&mut self, ui: &mut Ui, bounds: Rect) {
+        let (x, y, width) = (bounds.left(), bounds.top(), bounds.width());
+        let top_y = y + 45.0;
+        let refresh_label = if self.catalog_loading {
+            "Refreshing…"
+        } else {
+            "Refresh"
+        };
+        if button(
+            ui,
+            rect(x, top_y, 112.0, 34.0),
+            refresh_label,
+            Some("search"),
+            Tone::Primary,
+        )
+        .clicked()
+        {
+            let ctx = ui.ctx().clone();
+            self.trigger_catalog_fetch(true, &ctx);
+        }
+        text(
+            ui.painter(),
+            pos2(x + 124.0, top_y + 17.0),
+            Align2::LEFT_CENTER,
+            "Curated wallpapers — verified with SHA-256 before importing",
+            12.0,
+            MUTED,
+        );
+
+        let y_grid = top_y + 50.0;
+        let mut grid = child(
+            ui,
+            Rect::from_min_max(pos2(x - 2.0, y_grid), bounds.max),
+            "discover_grid",
+        );
+        ScrollArea::vertical()
+            .max_height(bounds.bottom() - y_grid)
+            .auto_shrink([false; 2])
+            .show(&mut grid, |ui| {
+                if let Some(err) = self.catalog_error.as_deref() {
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(format!("Could not load catalog: {err}"))
+                            .color(Color32::from_rgb(245, 158, 11)),
+                    );
+                    ui.add_space(8.0);
+                }
+                if self.catalog_loading && self.catalog_items.is_empty() {
+                    ui.add_space(22.0);
+                    ui.label(RichText::new("Loading Discover catalog…").color(MUTED));
+                    return;
+                }
+                if self.catalog_items.is_empty() {
+                    ui.add_space(22.0);
+                    ui.label(
+                        RichText::new("No wallpapers published yet.")
+                            .size(16.0)
+                            .color(TEXT),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Publish wallpapers from your admin panel to show them here.",
+                        )
+                        .color(MUTED),
+                    );
+                    return;
+                }
+
+                let gap = 9.0;
+                let card_width = (width - 2.0 * gap - 1.0) / 3.0;
+                let preview_height = card_width * 0.625;
+                let height = preview_height + 68.0;
+                let items = self.catalog_items.clone();
+                let (allocated, _) = ui.allocate_exact_size(
+                    vec2(width, items.len().div_ceil(3) as f32 * (height + gap)),
+                    Sense::hover(),
+                );
+                let mut to_download = None;
+                for (index, item) in items.iter().enumerate() {
+                    let row = (index / 3) as f32;
+                    let col = (index % 3) as f32;
+                    let card = Rect::from_min_size(
+                        allocated.min + vec2(col * (card_width + gap), row * (height + gap)),
+                        vec2(card_width, height),
+                    );
+                    let preview = Rect::from_min_size(card.min, vec2(card_width, preview_height));
+                    let p = ui.painter();
+                    style::panel(p, card, 8);
+                    p.rect_filled(
+                        preview,
+                        CornerRadius::same(7),
+                        Color32::from_rgb(28, 22, 47),
+                    );
+                    if let Some(bytes) = self.catalog_thumbs.get(&item.id) {
+                        egui::Image::from_bytes(
+                            format!("bytes://m7-cat-{}.img", item.id),
+                            bytes.clone(),
+                        )
+                        .corner_radius(CornerRadius::same(7))
+                        .paint_at(ui, preview);
+                    } else {
+                        icon(
+                            ui,
+                            Rect::from_center_size(preview.center(), Vec2::splat(26.0)),
+                            if item.kind == "shader" {
+                                "shaders"
+                            } else {
+                                "play"
+                            },
+                        );
+                    }
+                    let tag_w = tag(
+                        ui,
+                        pos2(card.left() + 8.0, preview.bottom() + 7.0),
+                        &item.kind.to_uppercase(),
+                        10.0,
+                    );
+                    let p = ui.painter();
+                    style::clipped_text(
+                        p,
+                        rect(
+                            card.left() + 8.0 + tag_w,
+                            preview.bottom() + 6.0,
+                            (card_width - 16.0 - tag_w).max(40.0),
+                            22.0,
+                        ),
+                        &item.title,
+                        13.0,
+                        TEXT,
+                    );
+                    text(
+                        p,
+                        pos2(card.left() + 8.0, preview.bottom() + 44.0),
+                        Align2::LEFT_CENTER,
+                        &format!(
+                            "{} · {}",
+                            item.resolution,
+                            catalog::format_bytes(item.size_bytes)
+                        ),
+                        11.0,
+                        MUTED,
+                    );
+
+                    let in_library = self.snapshot.config.library.iter().any(|w| {
+                        w.title.eq_ignore_ascii_case(&item.title) || w.id.contains(&item.id)
+                    });
+                    let btn_rect = rect(card.right() - 96.0, preview.bottom() + 34.0, 88.0, 26.0);
+                    if let Some((done, total)) = self.catalog_downloads.get(&item.id) {
+                        let pct = if *total > 0 {
+                            ((*done as f32 / *total as f32) * 100.0).clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        };
+                        let _ = button(ui, btn_rect, &format!("{pct:.0}%"), None, Tone::Neutral);
+                    } else if in_library {
+                        let _ = button(ui, btn_rect, "In Library", None, Tone::Neutral);
+                    } else if button(ui, btn_rect, "Download", None, Tone::Primary).clicked() {
+                        to_download = Some(item.clone());
+                    }
+                }
+                if let Some(item) = to_download {
+                    let ctx = ui.ctx().clone();
+                    self.trigger_catalog_download(item, &ctx);
+                }
+            });
     }
 
     fn library(&mut self, ui: &mut Ui, bounds: Rect) {

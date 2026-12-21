@@ -20,7 +20,7 @@ use eframe::egui::{
     self, Align2, Color32, Context, Image, Rect, Ui, Vec2, ViewportCommand, pos2, vec2,
 };
 use m7wall_shared::{
-    Command, Config, Reply, Snapshot, Wallpaper, append_log, config_dir, diagnostics,
+    Command, Config, Reply, Snapshot, Wallpaper, append_log, catalog, config_dir, diagnostics,
     dpi_awareness, send, updater, validate_thumbnail_path,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -524,6 +524,7 @@ fn open_discord() -> anyhow::Result<()> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Library,
+    Discover,
     Shaders,
     Audio,
     Displays,
@@ -531,8 +532,9 @@ enum Page {
 }
 
 impl Page {
-    const ITEMS: [(Self, &'static str, &'static str); 4] = [
+    const ITEMS: [(Self, &'static str, &'static str); 5] = [
         (Self::Library, "Library", "library"),
+        (Self::Discover, "Discover", "search"),
         (Self::Shaders, "HLSL Shaders", "shaders"),
         (Self::Audio, "Audio Reactive", "audio"),
         (Self::Displays, "Displays", "displays"),
@@ -603,6 +605,25 @@ enum UpdateEvent {
     },
 }
 
+enum CatalogEvent {
+    Loaded(Result<Vec<catalog::CatalogItem>, String>),
+    Thumb(String, Vec<u8>),
+    Progress {
+        id: String,
+        done: u64,
+        total: u64,
+    },
+    Downloaded {
+        id: String,
+        title: String,
+        path: PathBuf,
+    },
+    DownloadFailed {
+        id: String,
+        message: String,
+    },
+}
+
 struct Studio {
     page: Page,
     filter: Filter,
@@ -616,6 +637,14 @@ struct Studio {
     notice: Option<(String, bool, Instant)>,
     dialog: Option<Dialog>,
     previews: HashMap<String, Arc<[u8]>>,
+    catalog_items: Vec<catalog::CatalogItem>,
+    catalog_loading: bool,
+    catalog_loaded_once: bool,
+    catalog_error: Option<String>,
+    catalog_thumbs: HashMap<String, Arc<[u8]>>,
+    catalog_downloads: HashMap<String, (u64, u64)>,
+    catalog_rx: mpsc::Receiver<CatalogEvent>,
+    catalog_tx: mpsc::Sender<CatalogEvent>,
     live: Option<live_preview::Preview>,
     requests: mpsc::Sender<Command>,
     replies: mpsc::Receiver<(bool, anyhow::Result<Reply>)>,
@@ -660,6 +689,7 @@ impl Studio {
         let (update_tx, update_events) = mpsc::channel();
         let update_ctx = ctx.clone();
         thread::spawn(move || update_worker(update_rx, update_tx, update_ctx));
+        let (catalog_tx, catalog_rx) = mpsc::channel();
         Self {
             page: Page::Library,
             filter: Filter::All,
@@ -680,6 +710,14 @@ impl Studio {
             notice: None,
             dialog: None,
             previews: HashMap::new(),
+            catalog_items: Vec::new(),
+            catalog_loading: false,
+            catalog_loaded_once: false,
+            catalog_error: None,
+            catalog_thumbs: HashMap::new(),
+            catalog_downloads: HashMap::new(),
+            catalog_rx,
+            catalog_tx,
             live: render.map(live_preview::Preview::new),
             requests,
             replies,
@@ -695,6 +733,61 @@ impl Studio {
             pending_install: None,
             transparent,
         }
+    }
+
+    fn trigger_catalog_fetch(&mut self, force: bool, ctx: &Context) {
+        if self.catalog_loading {
+            return;
+        }
+        self.catalog_loading = true;
+        self.catalog_error = None;
+        let tx = self.catalog_tx.clone();
+        let rep = ctx.clone();
+        thread::spawn(move || {
+            let res = catalog::fetch_catalog(force).map_err(|e| e.to_string());
+            let items_for_thumbs = res.as_ref().ok().cloned().unwrap_or_default();
+            let _ = tx.send(CatalogEvent::Loaded(res));
+            rep.request_repaint();
+            for item in items_for_thumbs {
+                if let Some(bytes) = catalog::fetch_thumbnail_cached(&item) {
+                    let _ = tx.send(CatalogEvent::Thumb(item.id, bytes));
+                    rep.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn trigger_catalog_download(&mut self, item: catalog::CatalogItem, ctx: &Context) {
+        if self.catalog_downloads.contains_key(&item.id) {
+            return;
+        }
+        self.catalog_downloads
+            .insert(item.id.clone(), (0, item.size_bytes));
+        let tx = self.catalog_tx.clone();
+        let rep = ctx.clone();
+        thread::spawn(move || {
+            let id = item.id.clone();
+            let title = item.title.clone();
+            match catalog::download_catalog_item(&item, |done, total| {
+                let _ = tx.send(CatalogEvent::Progress {
+                    id: id.clone(),
+                    done,
+                    total,
+                });
+                rep.request_repaint();
+            }) {
+                Ok(path) => {
+                    let _ = tx.send(CatalogEvent::Downloaded { id, title, path });
+                }
+                Err(err) => {
+                    let _ = tx.send(CatalogEvent::DownloadFailed {
+                        id,
+                        message: err.to_string(),
+                    });
+                }
+            }
+            rep.request_repaint();
+        });
     }
 
     fn trigger_update_check(&mut self, manual: bool, auto_update: bool) {
@@ -1074,6 +1167,44 @@ impl eframe::App for Studio {
                     }
                 }
             }
+        }
+        while let Ok(event) = self.catalog_rx.try_recv() {
+            match event {
+                CatalogEvent::Loaded(Ok(items)) => {
+                    self.catalog_loading = false;
+                    self.catalog_loaded_once = true;
+                    self.catalog_error = None;
+                    self.catalog_items = items;
+                }
+                CatalogEvent::Loaded(Err(err)) => {
+                    self.catalog_loading = false;
+                    self.catalog_loaded_once = true;
+                    self.catalog_error = Some(err);
+                }
+                CatalogEvent::Thumb(id, bytes) => {
+                    self.catalog_thumbs.insert(id, Arc::from(bytes));
+                }
+                CatalogEvent::Progress { id, done, total } => {
+                    self.catalog_downloads.insert(id, (done, total));
+                }
+                CatalogEvent::Downloaded { id, title, path } => {
+                    self.catalog_downloads.remove(&id);
+                    self.command(Command::Import(vec![path]));
+                    self.notice = Some((
+                        format!("Downloaded & added \"{title}\" to Library"),
+                        false,
+                        Instant::now(),
+                    ));
+                }
+                CatalogEvent::DownloadFailed { id, message } => {
+                    self.catalog_downloads.remove(&id);
+                    self.notice =
+                        Some((format!("Download failed: {message}"), true, Instant::now()));
+                }
+            }
+        }
+        if self.page == Page::Discover && !self.catalog_loaded_once && !self.catalog_loading {
+            self.trigger_catalog_fetch(false, ctx);
         }
         if let Some((version, installer_path, queued_at)) = self.pending_install.clone() {
             if queued_at.elapsed() >= Duration::from_millis(180) {

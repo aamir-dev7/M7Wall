@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 mod desktop;
 pub use desktop::{Display, displays, dpi_awareness, set_startup, startup_enabled};
+pub mod catalog;
 pub mod diagnostics;
 pub mod playback_cache;
 pub mod shaders;
