@@ -48,7 +48,7 @@ Play videos or interactive GPU shaders right behind your icons with near-zero CP
 | Platform | Status | Latest Download | Size |
 |:--|:--|:--|:--|
 | **Windows 10 (1809+) / 11 x64** | 🟢 **Stable** | [`M7Wallpaper-Setup.exe`](https://github.com/aamir-dev7/M7Wall/releases/download/v0.1.5/M7Wallpaper-Setup.exe) (`v0.1.5`) | 9.00 MB |
-| **Android 8.0+ (API 26–35)** | 🟢 **Ready (Signed)** | [`M7Wallpaper-Android-v0.1.3.apk`](https://github.com/aamir-dev7/M7Wall/releases/download/v0.1.5/M7Wallpaper-Android-v0.1.3.apk) (`v0.1.3`) | 1.73 MB |
+| **Android 8.0+ (API 26–35)** | 🟢 **Ready (Signed)** | [`M7Wallpaper-Android-v0.1.4.apk`](https://github.com/aamir-dev7/M7Wall/releases/download/v0.1.5/M7Wallpaper-Android-v0.1.4.apk) (`v0.1.4`) | 1.74 MB |
 | **Linux x86_64** | 🟢 **Ready** | [`AppImage`](https://github.com/aamir-dev7/M7Wall/releases/download/v0.1.5/M7Wallpaper-0.1.0-x86_64.AppImage) · [`.deb`](https://github.com/aamir-dev7/M7Wall/releases/download/v0.1.5/m7wall_0.1.0_amd64.deb) (`linux-v0.1.0`) | 9.60 MB / 7.47 MB |
 
 All installers and APKs ship with verified **`SHA256SUMS.txt`** digests on the [Releases page](https://github.com/aamir-dev7/M7Wall/releases).
@@ -152,7 +152,7 @@ Standalone Rust workspace supporting **`wlr-layer-shell`** compositors (KDE Plas
 4. Press `Ctrl + Alt + Right` to jump to the next wallpaper. Logs live in `%APPDATA%\M7Wall\logs\`.
 
 ### Android
-1. Install [`M7Wallpaper-Android-v0.1.3.apk`](https://github.com/aamir-dev7/M7Wall/releases/download/v0.1.5/M7Wallpaper-Android-v0.1.3.apk).
+1. Install [`M7Wallpaper-Android-v0.1.4.apk`](https://github.com/aamir-dev7/M7Wall/releases/download/v0.1.5/M7Wallpaper-Android-v0.1.4.apk).
 2. Tap **Set as Live Wallpaper** and pick your video or shader.
 3. Check **Settings → Updates** anytime for SHA-256 verified updates (live status shown inline).
 
