@@ -20,6 +20,7 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import {
+  CATALOG_PLATFORMS,
   DEFAULT_REMOTE_CONFIG,
   PLATFORMS,
   SCHEMA_LIMITS,
@@ -388,10 +389,9 @@ function mapCatalog(snap: QueryDocumentSnapshot): CatalogDoc {
     id: snap.id,
     title: String(d.title ?? ''),
     kind: (d.kind === 'shader' ? 'shader' : 'video') as CatalogKind,
-    platform:
-      d.platform === 'desktop' || d.platform === 'mobile'
-        ? (d.platform as CatalogPlatform)
-        : 'all',
+    platform: CATALOG_PLATFORMS.includes(d.platform as CatalogPlatform)
+      ? (d.platform as CatalogPlatform)
+      : 'all',
     resolution: String(d.resolution ?? 'unknown'),
     size_bytes: Number(d.size_bytes ?? 0),
     sha256: String(d.sha256 ?? '').toLowerCase(),
@@ -438,7 +438,17 @@ export async function saveCatalogItem(
     .slice(0, SCHEMA_LIMITS.MAX_CATALOG_TAGS);
   try {
     const ref = doc(db, 'catalog', id);
-    if (existingCreatedAt) {
+    let preservedCreatedAt = existingCreatedAt ?? null;
+    if (!preservedCreatedAt) {
+      const existingSnap = await getDoc(ref);
+      if (existingSnap.exists()) {
+        const raw = existingSnap.data()?.created_at;
+        if (raw instanceof Timestamp) {
+          preservedCreatedAt = raw;
+        }
+      }
+    }
+    if (preservedCreatedAt) {
       await updateDoc(ref, {
         title: input.title.trim(),
         kind: input.kind,
@@ -451,7 +461,7 @@ export async function saveCatalogItem(
         tags: cleanTags,
         featured: input.featured,
         enabled: input.enabled,
-        created_at: existingCreatedAt,
+        created_at: preservedCreatedAt,
         updated_at: serverTimestamp(),
       });
     } else {
