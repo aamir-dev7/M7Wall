@@ -1,15 +1,19 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   Check,
   Copy,
   ExternalLink,
   Eye,
   EyeOff,
-  Files,
+  Film,
+  Monitor,
   Pencil,
-  Plus,
+  Smartphone,
+  Sparkles,
   Star,
+  Terminal,
   Trash2,
+  UploadCloud,
   X,
 } from 'lucide-react';
 import {
@@ -35,32 +39,10 @@ interface Props {
   onDelete: (id: string) => Promise<void>;
 }
 
-const EMPTY_FORM: CatalogInput = {
-  id: '',
-  title: '',
-  kind: 'video',
-  platform: 'windows',
-  resolution: '1920x1080',
-  size_bytes: 0,
-  sha256: '',
-  download_url: '',
-  thumb_url: '',
-  tags: [],
-  featured: false,
-  enabled: true,
-};
-
-const DEVICE_SELECT_OPTIONS: CatalogPlatform[] = [
-  'windows',
-  'linux',
-  'android',
-  'desktop',
-  'all',
-];
-
 type FilterTab = 'everything' | 'windows' | 'linux' | 'android' | 'desktop' | 'all';
+type KindChoice = 'auto' | CatalogKind;
 
-interface BulkRow {
+interface QueuedFile {
   fileName: string;
   id: string;
   title: string;
@@ -69,7 +51,38 @@ interface BulkRow {
   resolution: string;
   size_bytes: number;
   sha256: string;
-  thumb_url: string;
+}
+
+const DEVICE_PILLS: { id: CatalogPlatform; label: string; short: string }[] = [
+  { id: 'windows', label: 'Windows', short: 'Win' },
+  { id: 'linux', label: 'Linux', short: 'Linux' },
+  { id: 'android', label: 'Android', short: 'Android' },
+  { id: 'desktop', label: 'Desktop', short: 'PC' },
+  { id: 'all', label: 'All Devices', short: 'All' },
+];
+
+const KIND_PILLS: { id: KindChoice; label: string }[] = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'video', label: 'Video' },
+  { id: 'shader', label: 'Shader' },
+];
+
+const TAG_STORAGE_KEY = 'm7wall_catalog_tag';
+
+function getSavedTag(): string {
+  try {
+    return window.localStorage.getItem(TAG_STORAGE_KEY) || 'pack-02';
+  } catch {
+    return 'pack-02';
+  }
+}
+
+function saveTag(tag: string) {
+  try {
+    window.localStorage.setItem(TAG_STORAGE_KEY, tag);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function slugifyId(raw: string): string {
@@ -86,7 +99,7 @@ function titleFromFileName(name: string): string {
   return capped ? capped.replace(/\b\w/g, (c) => c.toUpperCase()) : 'Wallpaper';
 }
 
-function guessKind(fileName: string): CatalogKind {
+function detectKindFromName(fileName: string): CatalogKind {
   const ext = fileName.split('.').pop()?.toLowerCase() ?? '';
   if (ext === 'wgsl' || ext === 'glsl' || ext === 'frag') return 'shader';
   return 'video';
@@ -98,6 +111,45 @@ async function sha256FileHex(file: File): Promise<string> {
   return Array.from(new Uint8Array(hash))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
+}
+
+function detectVideoResolution(file: File): Promise<string> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    let settled = false;
+    const finish = (value: string) => {
+      if (settled) return;
+      settled = true;
+      URL.revokeObjectURL(url);
+      video.removeAttribute('src');
+      video.load();
+      resolve(value);
+    };
+    const timer = window.setTimeout(() => finish('unknown'), 3500);
+    video.preload = 'metadata';
+    video.muted = true;
+    video.onloadedmetadata = () => {
+      window.clearTimeout(timer);
+      const w = video.videoWidth;
+      const h = video.videoHeight;
+      if (w > 0 && h > 0 && w <= 99999 && h <= 99999) {
+        finish(`${w}x${h}`);
+      } else {
+        finish('unknown');
+      }
+    };
+    video.onerror = () => {
+      window.clearTimeout(timer);
+      finish('unknown');
+    };
+    video.src = url;
+  });
+}
+
+async function detectResolution(file: File, kind: CatalogKind): Promise<string> {
+  if (kind === 'shader') return '3840x2160';
+  return detectVideoResolution(file);
 }
 
 function matchesFilter(item: CatalogDoc, filter: FilterTab): boolean {
@@ -122,61 +174,168 @@ export function CatalogView({
   onSave,
   onDelete,
 }: Props) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Direct publish composer state
+  const [targetPlatform, setTargetPlatform] = useState<CatalogPlatform>('windows');
+  const [kindChoice, setKindChoice] = useState<KindChoice>('auto');
+  const [optionalTitle, setOptionalTitle] = useState('');
+  const [releaseTag, setReleaseTag] = useState<string>(getSavedTag);
+  const [queue, setQueue] = useState<QueuedFile[]>([]);
+  const [dragging, setDragging] = useState(false);
+  const [processing, setProcessing] = useState(false);
+  const [publishing, setPublishing] = useState(false);
+  const [composerError, setComposerError] = useState<string | null>(null);
+  const [composerSuccess, setComposerSuccess] = useState<string | null>(null);
+  const [copiedCli, setCopiedCli] = useState(false);
+
+  // Grid filter + compact edit modal
   const [filterTab, setFilterTab] = useState<FilterTab>('everything');
   const [editing, setEditing] = useState<CatalogDoc | null>(null);
-  const [modalOpen, setModalOpen] = useState(false);
-  const [form, setForm] = useState<CatalogInput>(EMPTY_FORM);
-  const [tagsText, setTagsText] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
-
-  // Bulk multi-file add state
-  const [bulkOpen, setBulkOpen] = useState(false);
-  const [bulkTag, setBulkTag] = useState('pack-02');
-  const [bulkPlatform, setBulkPlatform] = useState<CatalogPlatform>('windows');
-  const [bulkResolution, setBulkResolution] = useState('1920x1080');
-  const [bulkTagsText, setBulkTagsText] = useState('');
-  const [bulkEnabled, setBulkEnabled] = useState(true);
-  const [bulkRows, setBulkRows] = useState<BulkRow[]>([]);
-  const [bulkHashing, setBulkHashing] = useState(false);
-  const [bulkSaving, setBulkSaving] = useState(false);
-  const [bulkError, setBulkError] = useState<string | null>(null);
-  const [bulkCopied, setBulkCopied] = useState(false);
+  const [editForm, setEditForm] = useState<CatalogInput | null>(null);
+  const [editSaving, setEditSaving] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
 
   const filteredItems = useMemo(
     () => items.filter((item) => matchesFilter(item, filterTab)),
     [items, filterTab],
   );
 
-  function openAdd() {
-    setEditing(null);
-    setForm({
-      ...EMPTY_FORM,
-      platform:
-        filterTab === 'windows' || filterTab === 'linux' || filterTab === 'android' || filterTab === 'desktop'
-          ? filterTab
-          : 'all',
-    });
-    setTagsText('');
-    setFormError(null);
-    setModalOpen(true);
+  async function ingestFiles(fileList: FileList | File[] | null) {
+    if (!fileList) return;
+    const files = Array.from(fileList).slice(0, 30);
+    if (files.length === 0) return;
+
+    setComposerError(null);
+    setComposerSuccess(null);
+    setProcessing(true);
+
+    try {
+      const added: QueuedFile[] = [];
+      for (const file of files) {
+        if (file.size <= 0 || file.size > SCHEMA_LIMITS.MAX_CATALOG_BYTES) {
+          setComposerError(`"${file.name}" skipped (must be 1 B – 250 MB).`);
+          continue;
+        }
+        const detectedKind =
+          kindChoice === 'auto' ? detectKindFromName(file.name) : kindChoice;
+        const [sha256, resolution] = await Promise.all([
+          sha256FileHex(file),
+          detectResolution(file, detectedKind),
+        ]);
+        const baseTitle = titleFromFileName(file.name);
+        const title =
+          files.length === 1 && optionalTitle.trim()
+            ? optionalTitle.trim().slice(0, SCHEMA_LIMITS.MAX_CATALOG_TITLE)
+            : baseTitle;
+        const id =
+          slugifyId(title) ||
+          slugifyId(file.name.replace(/\.[^.]+$/, '')) ||
+          `wp-${sha256.slice(0, 8)}`;
+
+        added.push({
+          fileName: file.name,
+          id,
+          title,
+          kind: detectedKind,
+          platform: targetPlatform,
+          resolution,
+          size_bytes: file.size,
+          sha256,
+        });
+      }
+      setQueue((prev) => [...prev, ...added]);
+    } catch (err) {
+      setComposerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProcessing(false);
+    }
   }
 
-  function openBulk() {
-    setBulkPlatform(
-      filterTab === 'windows' || filterTab === 'linux' || filterTab === 'android' || filterTab === 'desktop'
-        ? filterTab
-        : 'windows',
-    );
-    setBulkRows([]);
-    setBulkError(null);
-    setBulkCopied(false);
-    setBulkOpen(true);
+  function selectPlatform(platform: CatalogPlatform) {
+    setTargetPlatform(platform);
+    setQueue((prev) => prev.map((q) => ({ ...q, platform })));
+  }
+
+  function selectKind(choice: KindChoice) {
+    setKindChoice(choice);
+    if (choice !== 'auto') {
+      setQueue((prev) =>
+        prev.map((q) => ({
+          ...q,
+          kind: choice,
+          resolution: choice === 'shader' && q.resolution === 'unknown' ? '3840x2160' : q.resolution,
+        })),
+      );
+    }
+  }
+
+  function buildUploadCli(): string {
+    const tag = releaseTag.trim() || 'pack-02';
+    const files = queue.map((q) => `"${q.fileName}"`).join(' ');
+    return `gh release create ${tag} --repo aamir-dev7/M7Wall-Wallpapers --title "${tag}" ${files}`;
+  }
+
+  async function handlePublishQueue() {
+    const cleanTag = releaseTag.trim() || 'pack-02';
+    if (/[\s/\\?#]/.test(cleanTag)) {
+      setComposerError('Release tag cannot contain spaces or slashes.');
+      return;
+    }
+    if (queue.length === 0) return;
+
+    saveTag(cleanTag);
+    const payloads: CatalogInput[] = [];
+    for (let i = 0; i < queue.length; i += 1) {
+      const q = queue[i];
+      const finalTitle =
+        queue.length === 1 && optionalTitle.trim()
+          ? optionalTitle.trim().slice(0, SCHEMA_LIMITS.MAX_CATALOG_TITLE)
+          : q.title;
+      const payload: CatalogInput = {
+        id: queue.length === 1 && optionalTitle.trim() ? slugifyId(finalTitle) || q.id : q.id,
+        title: finalTitle,
+        kind: q.kind,
+        platform: q.platform,
+        resolution: q.resolution || 'unknown',
+        size_bytes: Math.floor(q.size_bytes),
+        sha256: q.sha256.toLowerCase(),
+        download_url: `https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/${cleanTag}/${encodeURIComponent(q.fileName)}`,
+        thumb_url: '',
+        tags: [],
+        featured: false,
+        enabled: true,
+      };
+      const invalid = validateCatalogInput(payload);
+      if (invalid) {
+        setComposerError(`${q.fileName}: ${invalid}`);
+        return;
+      }
+      payloads.push(payload);
+    }
+
+    setComposerError(null);
+    setComposerSuccess(null);
+    setPublishing(true);
+    try {
+      for (const payload of payloads) {
+        await onSave(payload, null);
+      }
+      setComposerSuccess(
+        `Published ${payloads.length} wallpaper${payloads.length === 1 ? '' : 's'} to ${catalogPlatformLabel(targetPlatform)}.`,
+      );
+      setQueue([]);
+      setOptionalTitle('');
+    } catch (err) {
+      setComposerError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPublishing(false);
+    }
   }
 
   function openEdit(item: CatalogDoc) {
     setEditing(item);
-    setForm({
+    setEditForm({
       id: item.id,
       title: item.title,
       kind: item.kind,
@@ -190,236 +349,315 @@ export function CatalogView({
       featured: item.featured,
       enabled: item.enabled,
     });
-    setTagsText(item.tags.join(', '));
-    setFormError(null);
-    setModalOpen(true);
+    setEditError(null);
   }
 
-  async function handleSubmit(e: React.FormEvent) {
+  async function handleEditSave(e: React.FormEvent) {
     e.preventDefault();
-    const tags = tagsText
-      .split(',')
-      .map((t) => t.trim())
-      .filter((t) => t.length > 0);
+    if (!editing || !editForm) return;
     const payload: CatalogInput = {
-      ...form,
-      id: editing ? editing.id : form.id.trim() || slugifyId(form.title),
-      sha256: form.sha256.trim().toLowerCase(),
-      size_bytes: Math.floor(Number(form.size_bytes) || 0),
-      tags,
+      ...editForm,
+      id: editing.id,
+      title: editForm.title.trim() || titleFromFileName(editing.id),
+      sha256: editForm.sha256.trim().toLowerCase(),
+      size_bytes: Math.floor(Number(editForm.size_bytes) || 0),
     };
     const invalid = validateCatalogInput(payload);
     if (invalid) {
-      setFormError(invalid);
+      setEditError(invalid);
       return;
     }
-    setFormError(null);
-    setSaving(true);
+    setEditSaving(true);
+    setEditError(null);
     try {
       await onSave(payload, editing);
-      setModalOpen(false);
+      setEditing(null);
+      setEditForm(null);
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : String(err));
+      setEditError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSaving(false);
-    }
-  }
-
-  async function handleBulkFilesSelected(fileList: FileList | null) {
-    if (!fileList || fileList.length === 0) return;
-    setBulkError(null);
-    setBulkHashing(true);
-    try {
-      const files = Array.from(fileList).slice(0, 30);
-      const nextRows: BulkRow[] = [];
-      for (const file of files) {
-        if (file.size <= 0 || file.size > SCHEMA_LIMITS.MAX_CATALOG_BYTES) {
-          setBulkError(
-            `"${file.name}" skipped (size must be 1 byte – 250 MB).`,
-          );
-          continue;
-        }
-        const sha256 = await sha256FileHex(file);
-        const title = titleFromFileName(file.name);
-        const id = slugifyId(file.name.replace(/\.[^.]+$/, '')) || `wp-${sha256.slice(0, 8)}`;
-        nextRows.push({
-          fileName: file.name,
-          id,
-          title,
-          kind: guessKind(file.name),
-          platform: bulkPlatform,
-          resolution: bulkResolution.trim() || 'unknown',
-          size_bytes: file.size,
-          sha256,
-          thumb_url: '',
-        });
-      }
-      setBulkRows((prev) => [...prev, ...nextRows]);
-    } catch (err) {
-      setBulkError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBulkHashing(false);
-    }
-  }
-
-  function applyPlatformToAllRows(platform: CatalogPlatform) {
-    setBulkPlatform(platform);
-    setBulkRows((prev) => prev.map((r) => ({ ...r, platform })));
-  }
-
-  function buildGhUploadCommand(): string {
-    const cleanTag = bulkTag.trim() || 'pack-02';
-    const names = bulkRows.map((r) => `"${r.fileName}"`).join(' ');
-    return `gh release create ${cleanTag} --repo aamir-dev7/M7Wall-Wallpapers --title "${cleanTag}" ${names}`;
-  }
-
-  async function handleBulkSave() {
-    const cleanTag = bulkTag.trim();
-    if (!cleanTag || /[\s/\\?#]/.test(cleanTag)) {
-      setBulkError('Enter a valid Release Tag (e.g. pack-02) with no spaces or slashes.');
-      return;
-    }
-    if (bulkRows.length === 0) {
-      setBulkError('Select at least one wallpaper file first.');
-      return;
-    }
-    const tags = bulkTagsText
-      .split(',')
-      .map((t) => t.trim())
-      .filter((t) => t.length > 0)
-      .slice(0, SCHEMA_LIMITS.MAX_CATALOG_TAGS);
-
-    const payloads: CatalogInput[] = [];
-    for (const row of bulkRows) {
-      const payload: CatalogInput = {
-        id: row.id.trim() || slugifyId(row.title),
-        title: row.title.trim(),
-        kind: row.kind,
-        platform: row.platform,
-        resolution: row.resolution.trim() || 'unknown',
-        size_bytes: Math.floor(row.size_bytes),
-        sha256: row.sha256.trim().toLowerCase(),
-        download_url: `https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/${cleanTag}/${encodeURIComponent(row.fileName)}`,
-        thumb_url: row.thumb_url.trim(),
-        tags,
-        featured: false,
-        enabled: bulkEnabled,
-      };
-      const invalid = validateCatalogInput(payload);
-      if (invalid) {
-        setBulkError(`${row.fileName}: ${invalid}`);
-        return;
-      }
-      payloads.push(payload);
-    }
-
-    setBulkError(null);
-    setBulkSaving(true);
-    try {
-      for (const payload of payloads) {
-        await onSave(payload, null);
-      }
-      setBulkOpen(false);
-      setBulkRows([]);
-    } catch (err) {
-      setBulkError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBulkSaving(false);
+      setEditSaving(false);
     }
   }
 
   async function handleToggle(item: CatalogDoc, field: 'enabled' | 'featured') {
-    const payload: CatalogInput = {
-      id: item.id,
-      title: item.title,
-      kind: item.kind,
-      platform: item.platform,
-      resolution: item.resolution,
-      size_bytes: item.size_bytes,
-      sha256: item.sha256,
-      download_url: item.download_url,
-      thumb_url: item.thumb_url,
-      tags: item.tags,
-      featured: field === 'featured' ? !item.featured : item.featured,
-      enabled: field === 'enabled' ? !item.enabled : item.enabled,
-    };
-    await onSave(payload, item);
+    await onSave(
+      {
+        id: item.id,
+        title: item.title,
+        kind: item.kind,
+        platform: item.platform,
+        resolution: item.resolution,
+        size_bytes: item.size_bytes,
+        sha256: item.sha256,
+        download_url: item.download_url,
+        thumb_url: item.thumb_url,
+        tags: item.tags,
+        featured: field === 'featured' ? !item.featured : item.featured,
+        enabled: field === 'enabled' ? !item.enabled : item.enabled,
+      },
+      item,
+    );
   }
 
   const filterTabs: { id: FilterTab; label: string }[] = [
-    { id: 'everything', label: 'All Entries' },
+    { id: 'everything', label: 'All' },
     { id: 'windows', label: 'Windows' },
     { id: 'linux', label: 'Linux' },
     { id: 'android', label: 'Android' },
-    { id: 'desktop', label: 'Desktop Only' },
-    { id: 'all', label: 'Shared (All)' },
+    { id: 'desktop', label: 'Desktop' },
   ];
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-base font-semibold text-slate-100">
-            Discover Catalog
-          </h2>
-          <p className="text-xs text-slate-400 mt-0.5">
-            Target specific devices (<span className="text-slate-200">Windows</span>,{' '}
-            <span className="text-slate-200">Linux</span>,{' '}
-            <span className="text-slate-200">Android</span>, or{' '}
-            <span className="text-slate-200">All</span>) hosted on{' '}
-            <a
-              href="https://github.com/aamir-dev7/M7Wall-Wallpapers/releases"
-              target="_blank"
-              rel="noreferrer"
-              className="text-violet-400 hover:text-violet-300 inline-flex items-center gap-1"
-            >
-              M7Wall-Wallpapers Releases
-              <ExternalLink className="w-3 h-3" />
-            </a>
-            .
+    <div className="space-y-6">
+      {/* Premium Direct Drop & Publish Studio */}
+      <section className="relative overflow-hidden rounded-2xl border border-violet-500/20 bg-gradient-to-br from-[#141726] via-[#10131e] to-[#0c0e17] p-5 sm:p-6 shadow-[0_20px_60px_-24px_rgba(124,58,237,0.35)]">
+        <div className="pointer-events-none absolute -top-24 -right-24 h-56 w-56 rounded-full bg-violet-600/15 blur-3xl" />
+
+        <div className="relative flex flex-wrap items-start justify-between gap-3 mb-5">
+          <div>
+            <h2 className="text-lg font-semibold tracking-tight text-white">
+              Quick Publish
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Drop files, pick device, hit publish — resolution &amp; SHA-256 auto-detected.
+            </p>
+          </div>
+          <a
+            href="https://github.com/aamir-dev7/M7Wall-Wallpapers/releases"
+            target="_blank"
+            rel="noreferrer"
+            className="h-8 px-3 rounded-lg border border-slate-700/70 bg-slate-900/70 text-[11px] text-slate-300 hover:text-white hover:border-slate-500 inline-flex items-center gap-1.5"
+          >
+            Releases
+            <ExternalLink className="w-3 h-3" />
+          </a>
+        </div>
+
+        {/* Minimal Direct Controls */}
+        <div className="relative grid grid-cols-1 lg:grid-cols-12 gap-3 mb-4">
+          <div className="lg:col-span-5 flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-[#090b12]/90 border border-slate-800/80">
+            {DEVICE_PILLS.map((pill) => {
+              const active = targetPlatform === pill.id;
+              return (
+                <button
+                  key={pill.id}
+                  type="button"
+                  onClick={() => selectPlatform(pill.id)}
+                  className={`flex-1 min-w-[60px] h-8 px-2.5 rounded-lg text-[11px] font-medium transition-all cursor-pointer inline-flex items-center justify-center gap-1 ${
+                    active
+                      ? 'bg-violet-600 text-white shadow-[0_0_16px_rgba(124,58,237,0.45)]'
+                      : 'text-slate-400 hover:text-slate-100'
+                  }`}
+                >
+                  {pill.id === 'android' ? (
+                    <Smartphone className="w-3 h-3 hidden sm:block" />
+                  ) : pill.id === 'windows' || pill.id === 'linux' || pill.id === 'desktop' ? (
+                    <Monitor className="w-3 h-3 hidden sm:block" />
+                  ) : null}
+                  {pill.short}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="lg:col-span-3 flex items-center gap-1 p-1 rounded-xl bg-[#090b12]/90 border border-slate-800/80">
+            {KIND_PILLS.map((pill) => {
+              const active = kindChoice === pill.id;
+              return (
+                <button
+                  key={pill.id}
+                  type="button"
+                  onClick={() => selectKind(pill.id)}
+                  className={`flex-1 h-8 px-2 rounded-lg text-[11px] font-medium transition-all cursor-pointer inline-flex items-center justify-center gap-1 ${
+                    active
+                      ? 'bg-slate-800 text-white border border-slate-600/70'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {pill.id === 'shader' && <Sparkles className="w-3 h-3" />}
+                  {pill.id === 'video' && <Film className="w-3 h-3" />}
+                  {pill.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="lg:col-span-4 flex items-center gap-2">
+            <input
+              value={optionalTitle}
+              onChange={(e) => setOptionalTitle(e.target.value)}
+              maxLength={SCHEMA_LIMITS.MAX_CATALOG_TITLE}
+              placeholder="Title (optional — blank = auto)"
+              className="flex-1 h-10 px-3.5 rounded-xl bg-[#090b12]/90 border border-slate-800/80 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-violet-500"
+            />
+            <input
+              value={releaseTag}
+              onChange={(e) => setReleaseTag(e.target.value)}
+              title="GitHub Release Tag"
+              placeholder="pack-02"
+              className="w-24 h-10 px-2.5 rounded-xl bg-[#090b12]/90 border border-slate-800/80 text-[11px] font-mono text-violet-200 text-center focus:outline-none focus:border-violet-500"
+            />
+          </div>
+        </div>
+
+        {/* Drag & Drop Zone */}
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragging(true);
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragging(false);
+            void ingestFiles(e.dataTransfer.files);
+          }}
+          onClick={() => fileInputRef.current?.click()}
+          className={`relative rounded-2xl border-2 border-dashed transition-all px-6 py-9 text-center cursor-pointer ${
+            dragging
+              ? 'border-violet-400 bg-violet-600/15 scale-[1.005]'
+              : 'border-slate-700/80 bg-[#090b12]/60 hover:border-violet-500/60 hover:bg-violet-950/15'
+          }`}
+        >
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept=".mp4,.webm,.mkv,.wgsl,.glsl,.frag"
+            className="hidden"
+            onChange={(e) => {
+              void ingestFiles(e.target.files);
+              e.target.value = '';
+            }}
+          />
+          <div className="mx-auto mb-3 h-11 w-11 rounded-2xl bg-violet-600/15 border border-violet-500/30 flex items-center justify-center text-violet-300">
+            <UploadCloud className="w-5 h-5" />
+          </div>
+          <p className="text-sm font-medium text-slate-100">
+            {processing
+              ? 'Detecting resolution & hashing...'
+              : 'Drag & drop wallpapers here, or click to browse'}
+          </p>
+          <p className="text-[11px] text-slate-500 mt-1">
+            MP4 · WebM · MKV · WGSL · GLSL &nbsp;•&nbsp; Multiple files supported &nbsp;•&nbsp; Max 250 MB
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={openBulk}
-            className="h-9 px-3.5 rounded-lg border border-slate-700 bg-slate-900 text-xs font-medium text-slate-100 hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <Files className="w-3.5 h-3.5 text-violet-400" />
-            Bulk Add Files
-          </button>
-          <button
-            type="button"
-            onClick={openAdd}
-            className="h-9 px-4 rounded-lg bg-violet-600 text-xs font-medium text-white hover:bg-violet-500 inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Add Wallpaper
-          </button>
-        </div>
-      </div>
+        {/* Queued Files Preview */}
+        {queue.length > 0 && (
+          <div className="relative mt-4 space-y-2.5">
+            <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+              {queue.map((q, idx) => (
+                <div
+                  key={`${q.fileName}-${idx}`}
+                  className="flex items-center justify-between gap-3 rounded-xl border border-slate-800 bg-[#0b0d14]/90 px-3.5 py-2.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-medium text-slate-100 truncate">
+                        {queue.length === 1 && optionalTitle.trim()
+                          ? optionalTitle.trim()
+                          : q.title}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-500/30 text-[10px] font-medium text-violet-200 shrink-0">
+                        {catalogPlatformLabel(q.platform)}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono uppercase text-slate-300 shrink-0">
+                        {q.kind}
+                      </span>
+                    </div>
+                    <p className="text-[11px] font-mono text-slate-500 truncate mt-0.5">
+                      {q.resolution} · {formatBytes(q.size_bytes)} · {q.fileName}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setQueue((prev) => prev.filter((_, i) => i !== idx))}
+                    className="h-7 w-7 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-950/40 inline-flex items-center justify-center shrink-0 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
 
-      {/* Device Filter Pills */}
-      <div className="flex flex-wrap items-center gap-1.5">
-        {filterTabs.map((tab) => {
-          const count = items.filter((item) => matchesFilter(item, tab.id)).length;
-          const active = filterTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setFilterTab(tab.id)}
-              className={`h-8 px-3 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
-                active
-                  ? 'bg-violet-600/20 border-violet-500/70 text-violet-200'
-                  : 'bg-[#10131e] border-slate-800 text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              {tab.label} <span className="ml-1 font-mono text-[10px] opacity-75">{count}</span>
-            </button>
-          );
-        })}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard.writeText(buildUploadCli());
+                  setCopiedCli(true);
+                  setTimeout(() => setCopiedCli(false), 1800);
+                }}
+                className="h-9 px-3 rounded-xl border border-slate-700/80 bg-slate-900/70 text-[11px] text-slate-300 hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {copiedCli ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                ) : (
+                  <Terminal className="w-3.5 h-3.5 text-slate-400" />
+                )}
+                {copiedCli ? 'CLI copied!' : 'Copy GitHub upload CLI'}
+                {!copiedCli && <Copy className="w-3 h-3 opacity-60" />}
+              </button>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setQueue([])}
+                  className="h-9 px-3 rounded-xl text-xs text-slate-400 hover:text-slate-100 cursor-pointer"
+                >
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  disabled={publishing || processing}
+                  onClick={() => void handlePublishQueue()}
+                  className="h-9 px-5 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 hover:from-violet-500 hover:to-fuchsia-500 text-xs font-semibold text-white shadow-[0_6px_24px_-6px_rgba(124,58,237,0.7)] disabled:opacity-50 cursor-pointer"
+                >
+                  {publishing
+                    ? 'Publishing...'
+                    : `Publish ${queue.length > 1 ? `All (${queue.length})` : 'Now'}`}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {composerError && (
+          <p className="mt-3 text-xs text-rose-400 font-mono break-words">{composerError}</p>
+        )}
+        {composerSuccess && (
+          <p className="mt-3 text-xs text-emerald-400 font-medium">{composerSuccess}</p>
+        )}
+      </section>
+
+      {/* Filter Pills */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {filterTabs.map((tab) => {
+            const count = items.filter((item) => matchesFilter(item, tab.id)).length;
+            const active = filterTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setFilterTab(tab.id)}
+                className={`h-8 px-3 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-violet-600/20 border-violet-500/70 text-violet-200'
+                    : 'bg-[#10131e] border-slate-800 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {tab.label}
+                <span className="ml-1.5 font-mono text-[10px] opacity-70">{count}</span>
+              </button>
+            );
+          })}
+        </div>
+        <span className="text-[11px] font-mono text-slate-500">
+          {items.length} total in catalog
+        </span>
       </div>
 
       {error && (
@@ -435,22 +673,21 @@ export function CatalogView({
         </div>
       )}
 
+      {/* Published Catalog Grid */}
       {loading && items.length === 0 ? (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
           {[0, 1, 2].map((i) => (
             <div
               key={i}
-              className="h-56 rounded-xl border border-slate-800 bg-[#10131e] animate-pulse"
+              className="h-52 rounded-xl border border-slate-800 bg-[#10131e] animate-pulse"
             />
           ))}
         </div>
       ) : filteredItems.length === 0 ? (
-        <div className="rounded-xl border border-slate-800/80 bg-[#10131e] p-10 text-center space-y-2">
-          <p className="text-sm font-medium text-slate-200">
-            No wallpapers for this device filter
-          </p>
+        <div className="rounded-xl border border-slate-800/80 bg-[#10131e] p-10 text-center space-y-1">
+          <p className="text-sm font-medium text-slate-200">Nothing published here yet</p>
           <p className="text-xs text-slate-500">
-            Use Bulk Add Files or Add Wallpaper and pick the target device.
+            Drop a wallpaper in Quick Publish above to push it live.
           </p>
         </div>
       ) : (
@@ -458,11 +695,11 @@ export function CatalogView({
           {filteredItems.map((item) => (
             <div
               key={item.id}
-              className={`rounded-xl border bg-[#10131e] overflow-hidden flex flex-col ${
-                item.enabled ? 'border-slate-800/80' : 'border-slate-800/50 opacity-65'
+              className={`rounded-xl border bg-[#10131e] overflow-hidden flex flex-col transition-colors hover:border-slate-700 ${
+                item.enabled ? 'border-slate-800/80' : 'border-slate-800/50 opacity-60'
               }`}
             >
-              <div className="aspect-video bg-[#0b0d14] relative flex items-center justify-center overflow-hidden">
+              <div className="aspect-video bg-gradient-to-br from-[#171a2b] to-[#0b0d14] relative flex items-center justify-center overflow-hidden">
                 {item.thumb_url ? (
                   <img
                     src={item.thumb_url}
@@ -471,20 +708,20 @@ export function CatalogView({
                     className="w-full h-full object-cover"
                   />
                 ) : (
-                  <span className="text-[11px] font-mono uppercase tracking-wider text-slate-600">
+                  <span className="text-[11px] font-mono uppercase tracking-widest text-slate-600">
                     {item.kind}
                   </span>
                 )}
                 <div className="absolute top-2 left-2 flex items-center gap-1.5">
-                  <span className="px-2 py-0.5 rounded bg-slate-950/80 border border-slate-700/70 text-[10px] font-mono uppercase text-slate-200">
+                  <span className="px-2 py-0.5 rounded-md bg-slate-950/80 border border-slate-700/70 text-[10px] font-mono uppercase text-slate-200">
                     {item.kind}
                   </span>
-                  <span className="px-2 py-0.5 rounded bg-slate-950/80 border border-violet-500/40 text-[10px] font-medium text-violet-200">
+                  <span className="px-2 py-0.5 rounded-md bg-slate-950/80 border border-violet-500/40 text-[10px] font-medium text-violet-200">
                     {catalogPlatformLabel(item.platform)}
                   </span>
                 </div>
                 {item.featured && (
-                  <span className="absolute top-2 right-2 p-1 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300">
+                  <span className="absolute top-2 right-2 p-1 rounded-md bg-amber-500/20 border border-amber-500/40 text-amber-300">
                     <Star className="w-3 h-3 fill-current" />
                   </span>
                 )}
@@ -501,24 +738,10 @@ export function CatalogView({
                   </p>
                 </div>
 
-                {item.tags.length > 0 && (
-                  <div className="flex flex-wrap gap-1">
-                    {item.tags.slice(0, 4).map((tag) => (
-                      <span
-                        key={tag}
-                        className="px-2 py-0.5 rounded bg-slate-800/70 text-[10px] text-slate-300"
-                      >
-                        {tag}
-                      </span>
-                    ))}
-                  </div>
-                )}
-
                 <div className="mt-auto pt-2 border-t border-slate-800/80 flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1">
                     <button
                       type="button"
-                      title={item.enabled ? 'Hide from users' : 'Publish to users'}
                       onClick={() => void handleToggle(item, 'enabled')}
                       className={`h-7 px-2 rounded-md border text-[11px] inline-flex items-center gap-1 cursor-pointer ${
                         item.enabled
@@ -531,7 +754,6 @@ export function CatalogView({
                     </button>
                     <button
                       type="button"
-                      title="Toggle featured"
                       onClick={() => void handleToggle(item, 'featured')}
                       className={`h-7 w-7 rounded-md border inline-flex items-center justify-center cursor-pointer ${
                         item.featured
@@ -572,444 +794,94 @@ export function CatalogView({
         </div>
       )}
 
-      {/* Bulk Multi-File Modal */}
-      {bulkOpen && (
-        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
-          <div className="w-full max-w-3xl max-h-[90vh] overflow-y-auto rounded-xl border border-slate-800 bg-[#10131e] p-6 space-y-4">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <div>
-                <h3 className="text-sm font-semibold text-slate-100">
-                  Bulk Add Multiple Wallpapers
-                </h3>
-                <p className="text-[11px] text-slate-400 mt-0.5">
-                  Select multiple files — size, SHA-256 hash, title, and download URLs are calculated automatically in your browser.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setBulkOpen(false)}
-                className="text-slate-400 hover:text-slate-100 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-              <div className="space-y-1">
-                <label className="text-xs text-slate-400">Target Device</label>
-                <select
-                  value={bulkPlatform}
-                  onChange={(e) => applyPlatformToAllRows(e.target.value as CatalogPlatform)}
-                  className="w-full h-9 px-2.5 text-xs bg-[#0b0d14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-violet-500"
-                >
-                  {DEVICE_SELECT_OPTIONS.map((p) => (
-                    <option key={p} value={p}>
-                      {catalogPlatformLabel(p)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="space-y-1">
-                <label className="text-xs text-slate-400">Release Tag</label>
-                <input
-                  value={bulkTag}
-                  onChange={(e) => setBulkTag(e.target.value)}
-                  placeholder="pack-02"
-                  className="w-full h-9 px-3 text-xs font-mono bg-[#0b0d14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-violet-500"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-xs text-slate-400">Default Resolution</label>
-                <input
-                  value={bulkResolution}
-                  onChange={(e) => setBulkResolution(e.target.value)}
-                  placeholder="1920x1080"
-                  className="w-full h-9 px-3 text-xs font-mono bg-[#0b0d14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-violet-500"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-xs text-slate-400">Tags (optional)</label>
-                <input
-                  value={bulkTagsText}
-                  onChange={(e) => setBulkTagsText(e.target.value)}
-                  placeholder="anime, dark"
-                  className="w-full h-9 px-3 text-xs bg-[#0b0d14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-violet-500"
-                />
-              </div>
-            </div>
-
-            <div className="rounded-lg border border-dashed border-slate-700 bg-[#0b0d14] p-4 flex flex-wrap items-center justify-between gap-3">
-              <div className="text-xs text-slate-300">
-                <p className="font-medium">Choose multiple `.mp4`, `.webm`, `.mkv`, `.wgsl`, or `.glsl` files</p>
-                <p className="text-[11px] text-slate-500 mt-0.5">
-                  Files stay local while hashing. Upload them to GitHub Release{' '}
-                  <code className="text-violet-300">{bulkTag || 'pack-02'}</code> using the command below.
-                </p>
-              </div>
-              <label className="h-9 px-4 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-white inline-flex items-center cursor-pointer">
-                {bulkHashing ? 'Hashing...' : 'Select Files'}
-                <input
-                  type="file"
-                  multiple
-                  disabled={bulkHashing}
-                  accept=".mp4,.webm,.mkv,.wgsl,.glsl,.frag"
-                  className="hidden"
-                  onChange={(e) => {
-                    void handleBulkFilesSelected(e.target.files);
-                    e.target.value = '';
-                  }}
-                />
-              </label>
-            </div>
-
-            {bulkRows.length > 0 && (
-              <>
-                <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
-                  {bulkRows.map((row, idx) => (
-                    <div
-                      key={`${row.fileName}-${idx}`}
-                      className="rounded-lg border border-slate-800 bg-[#0b0d14] p-3 grid grid-cols-1 sm:grid-cols-12 gap-2 items-center"
-                    >
-                      <div className="sm:col-span-3 space-y-1">
-                        <input
-                          value={row.title}
-                          onChange={(e) =>
-                            setBulkRows((prev) =>
-                              prev.map((r, i) =>
-                                i === idx ? { ...r, title: e.target.value, id: slugifyId(e.target.value) || r.id } : r,
-                              ),
-                            )
-                          }
-                          className="w-full h-8 px-2 text-xs bg-[#10131e] border border-slate-800 rounded text-slate-100"
-                        />
-                        <p className="text-[10px] font-mono text-slate-500 truncate">
-                          {row.fileName} · {formatBytes(row.size_bytes)}
-                        </p>
-                      </div>
-                      <div className="sm:col-span-2">
-                        <select
-                          value={row.kind}
-                          onChange={(e) =>
-                            setBulkRows((prev) =>
-                              prev.map((r, i) =>
-                                i === idx ? { ...r, kind: e.target.value as CatalogKind } : r,
-                              ),
-                            )
-                          }
-                          className="w-full h-8 px-2 text-xs bg-[#10131e] border border-slate-800 rounded text-slate-100"
-                        >
-                          {CATALOG_KINDS.map((k) => (
-                            <option key={k} value={k}>
-                              {k}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className="sm:col-span-3">
-                        <select
-                          value={row.platform}
-                          onChange={(e) =>
-                            setBulkRows((prev) =>
-                              prev.map((r, i) =>
-                                i === idx ? { ...r, platform: e.target.value as CatalogPlatform } : r,
-                              ),
-                            )
-                          }
-                          className="w-full h-8 px-2 text-xs bg-[#10131e] border border-slate-800 rounded text-slate-100"
-                        >
-                          {DEVICE_SELECT_OPTIONS.map((p) => (
-                            <option key={p} value={p}>
-                              {catalogPlatformLabel(p)}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className="sm:col-span-3">
-                        <input
-                          value={row.resolution}
-                          onChange={(e) =>
-                            setBulkRows((prev) =>
-                              prev.map((r, i) =>
-                                i === idx ? { ...r, resolution: e.target.value } : r,
-                              ),
-                            )
-                          }
-                          placeholder="1920x1080"
-                          className="w-full h-8 px-2 text-xs font-mono bg-[#10131e] border border-slate-800 rounded text-slate-100"
-                        />
-                      </div>
-                      <div className="sm:col-span-1 flex justify-end">
-                        <button
-                          type="button"
-                          onClick={() => setBulkRows((prev) => prev.filter((_, i) => i !== idx))}
-                          className="h-8 w-8 rounded border border-slate-800 text-rose-400 hover:bg-rose-950/40 inline-flex items-center justify-center cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-
-                <div className="rounded-lg border border-slate-800 bg-[#0b0d14] p-3 flex items-center justify-between gap-2">
-                  <code className="text-[11px] font-mono text-slate-300 truncate">
-                    {buildGhUploadCommand()}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void navigator.clipboard.writeText(buildGhUploadCommand());
-                      setBulkCopied(true);
-                      setTimeout(() => setBulkCopied(false), 1800);
-                    }}
-                    className="h-7 px-2.5 rounded border border-slate-700 text-[11px] text-slate-200 hover:bg-slate-800 inline-flex items-center gap-1 shrink-0 cursor-pointer"
-                  >
-                    {bulkCopied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                    {bulkCopied ? 'Copied' : 'Copy CLI'}
-                  </button>
-                </div>
-              </>
-            )}
-
-            <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={bulkEnabled}
-                onChange={(e) => setBulkEnabled(e.target.checked)}
-                className="accent-violet-600"
-              />
-              Publish immediately (visible only on each wallpaper's selected device)
-            </label>
-
-            {bulkError && (
-              <p className="text-xs text-rose-400 font-mono break-words">{bulkError}</p>
-            )}
-
-            <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
-              <button
-                type="button"
-                onClick={() => setBulkOpen(false)}
-                className="h-9 px-4 rounded-lg border border-slate-700 text-xs text-slate-300 hover:bg-slate-800 cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={bulkSaving || bulkHashing || bulkRows.length === 0}
-                onClick={() => void handleBulkSave()}
-                className="h-9 px-4 rounded-lg bg-violet-600 text-xs font-medium text-white hover:bg-violet-500 disabled:opacity-50 cursor-pointer"
-              >
-                {bulkSaving ? 'Saving...' : `Publish ${bulkRows.length} Wallpaper${bulkRows.length === 1 ? '' : 's'}`}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Single Add / Edit Modal */}
-      {modalOpen && (
+      {/* Compact Edit Modal */}
+      {editing && editForm && (
         <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
           <form
-            onSubmit={handleSubmit}
-            className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-xl border border-slate-800 bg-[#10131e] p-6 space-y-4"
+            onSubmit={handleEditSave}
+            className="w-full max-w-md rounded-2xl border border-slate-800 bg-[#10131e] p-5 space-y-3.5"
           >
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h3 className="text-sm font-semibold text-slate-100">
-                {editing ? 'Edit Catalog Wallpaper' : 'Add Catalog Wallpaper'}
-              </h3>
+            <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
+              <h3 className="text-sm font-semibold text-slate-100">Edit Wallpaper</h3>
               <button
                 type="button"
-                onClick={() => setModalOpen(false)}
-                className="text-slate-400 hover:text-slate-100 cursor-pointer"
+                onClick={() => {
+                  setEditing(null);
+                  setEditForm(null);
+                }}
+                className="text-slate-400 hover:text-white cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <label className="text-xs text-slate-400">Title</label>
-                <input
-                  required
-                  maxLength={SCHEMA_LIMITS.MAX_CATALOG_TITLE}
-                  value={form.title}
-                  onChange={(e) => {
-                    const title = e.target.value;
-                    setForm((prev) => ({
-                      ...prev,
-                      title,
-                      id: editing ? prev.id : prev.id || slugifyId(title),
-                    }));
-                  }}
-                  placeholder="Cosmic Horizon"
-                  className="w-full h-9 px-3 text-xs bg-[#0b0d14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-violet-500"
-                />
-              </div>
+            <input
+              maxLength={SCHEMA_LIMITS.MAX_CATALOG_TITLE}
+              value={editForm.title}
+              onChange={(e) => setEditForm({ ...editForm, title: e.target.value })}
+              placeholder="Title (optional)"
+              className="w-full h-9 px-3 text-xs bg-[#0b0d14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-violet-500"
+            />
 
-              <div className="space-y-1">
-                <label className="text-xs text-slate-400">Slug ID</label>
-                <input
-                  required
-                  disabled={Boolean(editing)}
-                  maxLength={128}
-                  value={form.id}
-                  onChange={(e) => setForm({ ...form, id: e.target.value })}
-                  placeholder="cosmic-horizon"
-                  className="w-full h-9 px-3 text-xs font-mono bg-[#0b0d14] border border-slate-800 rounded-lg text-slate-100 disabled:opacity-50 focus:outline-none focus:border-violet-500"
-                />
-              </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              <select
+                value={editForm.platform}
+                onChange={(e) =>
+                  setEditForm({ ...editForm, platform: e.target.value as CatalogPlatform })
+                }
+                className="h-9 px-2.5 text-xs bg-[#0b0d14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-violet-500"
+              >
+                {CATALOG_PLATFORMS.map((p) => (
+                  <option key={p} value={p}>
+                    {catalogPlatformLabel(p)}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={editForm.kind}
+                onChange={(e) =>
+                  setEditForm({ ...editForm, kind: e.target.value as CatalogKind })
+                }
+                className="h-9 px-2.5 text-xs bg-[#0b0d14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-violet-500"
+              >
+                {CATALOG_KINDS.map((k) => (
+                  <option key={k} value={k}>
+                    {k}
+                  </option>
+                ))}
+              </select>
             </div>
 
-            <div className="grid grid-cols-3 gap-3">
-              <div className="space-y-1">
-                <label className="text-xs text-slate-400">Kind</label>
-                <select
-                  value={form.kind}
-                  onChange={(e) => setForm({ ...form, kind: e.target.value as CatalogKind })}
-                  className="w-full h-9 px-2.5 text-xs bg-[#0b0d14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-violet-500"
-                >
-                  {CATALOG_KINDS.map((k) => (
-                    <option key={k} value={k}>
-                      {k}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="space-y-1">
-                <label className="text-xs text-slate-400">Target Device</label>
-                <select
-                  value={form.platform}
-                  onChange={(e) =>
-                    setForm({ ...form, platform: e.target.value as CatalogPlatform })
-                  }
-                  className="w-full h-9 px-2.5 text-xs bg-[#0b0d14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-violet-500"
-                >
-                  {CATALOG_PLATFORMS.map((p) => (
-                    <option key={p} value={p}>
-                      {catalogPlatformLabel(p)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="space-y-1">
-                <label className="text-xs text-slate-400">Resolution</label>
-                <input
-                  value={form.resolution}
-                  onChange={(e) => setForm({ ...form, resolution: e.target.value })}
-                  placeholder="1920x1080"
-                  className="w-full h-9 px-3 text-xs font-mono bg-[#0b0d14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-violet-500"
-                />
-              </div>
-            </div>
+            <input
+              type="url"
+              maxLength={SCHEMA_LIMITS.MAX_CATALOG_URL}
+              value={editForm.thumb_url}
+              onChange={(e) => setEditForm({ ...editForm, thumb_url: e.target.value })}
+              placeholder="Thumbnail URL (optional)"
+              className="w-full h-9 px-3 text-xs font-mono bg-[#0b0d14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-violet-500"
+            />
 
-            <div className="space-y-1">
-              <label className="text-xs text-slate-400">
-                Download URL (GitHub Releases asset)
-              </label>
-              <input
-                required
-                type="url"
-                maxLength={SCHEMA_LIMITS.MAX_CATALOG_URL}
-                value={form.download_url}
-                onChange={(e) => setForm({ ...form, download_url: e.target.value })}
-                placeholder="https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/pack-01/clip.mp4"
-                className="w-full h-9 px-3 text-xs font-mono bg-[#0b0d14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-violet-500"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label className="text-xs text-slate-400">
-                Thumbnail URL (optional)
-              </label>
-              <input
-                type="url"
-                maxLength={SCHEMA_LIMITS.MAX_CATALOG_URL}
-                value={form.thumb_url}
-                onChange={(e) => setForm({ ...form, thumb_url: e.target.value })}
-                placeholder="https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/pack-01/thumb.jpg"
-                className="w-full h-9 px-3 text-xs font-mono bg-[#0b0d14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-violet-500"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <label className="text-xs text-slate-400">Size (bytes)</label>
-                <input
-                  required
-                  type="number"
-                  min={1}
-                  max={SCHEMA_LIMITS.MAX_CATALOG_BYTES}
-                  value={form.size_bytes || ''}
-                  onChange={(e) =>
-                    setForm({ ...form, size_bytes: Number(e.target.value) || 0 })
-                  }
-                  placeholder="8421000"
-                  className="w-full h-9 px-3 text-xs font-mono bg-[#0b0d14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-violet-500"
-                />
-              </div>
-
-              <div className="space-y-1">
-                <label className="text-xs text-slate-400">Tags (comma separated)</label>
-                <input
-                  value={tagsText}
-                  onChange={(e) => setTagsText(e.target.value)}
-                  placeholder="space, dark, 4k"
-                  className="w-full h-9 px-3 text-xs bg-[#0b0d14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-violet-500"
-                />
-              </div>
-            </div>
-
-            <div className="space-y-1">
-              <label className="text-xs text-slate-400">SHA-256 Digest (64 hex chars)</label>
-              <input
-                required
-                maxLength={64}
-                value={form.sha256}
-                onChange={(e) => setForm({ ...form, sha256: e.target.value })}
-                placeholder="0123456789abcdef..."
-                className="w-full h-9 px-3 text-xs font-mono bg-[#0b0d14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-violet-500"
-              />
-            </div>
-
-            <div className="flex items-center gap-5 pt-1 text-xs text-slate-300">
-              <label className="inline-flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={form.enabled}
-                  onChange={(e) => setForm({ ...form, enabled: e.target.checked })}
-                  className="accent-violet-600"
-                />
-                Published (visible in Discover)
-              </label>
-              <label className="inline-flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={form.featured}
-                  onChange={(e) => setForm({ ...form, featured: e.target.checked })}
-                  className="accent-amber-500"
-                />
-                Featured
-              </label>
-            </div>
-
-            {formError && (
-              <p className="text-xs text-rose-400 font-mono break-words">{formError}</p>
+            {editError && (
+              <p className="text-xs text-rose-400 font-mono break-words">{editError}</p>
             )}
 
             <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
               <button
                 type="button"
-                onClick={() => setModalOpen(false)}
-                className="h-9 px-4 rounded-lg border border-slate-700 text-xs text-slate-300 hover:bg-slate-800 cursor-pointer"
+                onClick={() => {
+                  setEditing(null);
+                  setEditForm(null);
+                }}
+                className="h-8 px-3.5 rounded-lg border border-slate-700 text-xs text-slate-300 hover:bg-slate-800 cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                disabled={saving}
-                className="h-9 px-4 rounded-lg bg-violet-600 text-xs font-medium text-white hover:bg-violet-500 disabled:opacity-50 cursor-pointer"
+                disabled={editSaving}
+                className="h-8 px-4 rounded-lg bg-violet-600 text-xs font-medium text-white hover:bg-violet-500 disabled:opacity-50 cursor-pointer"
               >
-                {saving ? 'Saving...' : editing ? 'Save Changes' : 'Publish Wallpaper'}
+                {editSaving ? 'Saving...' : 'Save'}
               </button>
             </div>
           </form>
