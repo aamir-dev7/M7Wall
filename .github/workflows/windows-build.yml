@@ -81,11 +81,10 @@ jobs:
             Verify checksum: `Get-FileHash M7Wallpaper-Setup.exe` should match `SHA256SUMS.txt`.
 
             ### What's New in ${{ github.ref_name }}
-            - **Win 11 24H2+ Z-Order & Stability**: Reliable `Progman` child layering below `SHELLDLL_DefView`, post-show Z-order assertion (`ensure_zorder`), and multi-variant `0x052C` `WorkerW` probing
-            - **GPU Startup Safety**: Probes DX12 alone first to avoid broken Vulkan ICD/overlay crashes, plus `--safe-gpu` fallback and a clear notice if Studio is already running in the background
-            - **Media & Resource Fixes**: Safe long-path / percent-encoded `file://` URL handling, `DXGI_STATUS_OCCLUDED` retry logging, buffer overflow/null-pointer guards, `audio.set_paused()` during hold/fullscreen/battery, and PDH telemetry optimization
-            - **Crash Report Queue Reliability**: Separate `daemon` / `studio` pending crash queues and offline-safe retry so crashes are not lost when offline (sent only when the user opts in via Allow)
-            - **Privacy-Safe Bug Report & Setup Logging**: One-click **Copy bug report** in Settings (redacts paths/usernames) plus Inno Setup `SetupLogging=yes` diagnostics
+            - **Discover Catalog Tab**: Browse verified online wallpaper packs directly inside Studio (backed by GitHub Releases + Firestore metadata) with zero background daemon overhead
+            - **Strict SHA-256 & URL Verification**: Downloads are pinned to the official wallpaper catalog host, verified via Windows CNG SHA-256 before import, and never replace an active wallpaper on failure
+            - **Lazy Fetching & Local Cache**: Catalog metadata and thumbnails are only loaded when you open **Discover**, with a 15-minute local cache and progress tracking
+            - **Everything from v0.1.5**: Win 11 24H2+ `Progman`/`WorkerW` Z-order stability, DX12-first GPU startup safety, separate crash report queues, privacy-safe bug reports, and auto-update support
 
             Requires Windows 10 (1809+) or Windows 11 x64. Unsigned releases may trigger generic heuristic notices in some AV scanners while building reputation.
         run: |
