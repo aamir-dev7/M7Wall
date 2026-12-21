@@ -115,7 +115,7 @@ object CatalogClient {
             val fields = doc.optJSONObject("fields") ?: continue
             if (!fsBool(fields, "enabled")) continue
             val platform = fsString(fields, "platform").ifBlank { "all" }
-            if (platform != "all" && platform != "mobile") continue
+            if (platform != "all" && platform != "mobile" && platform != "android") continue
             val kind = fsString(fields, "kind")
             if (kind != "video" && kind != "shader") continue
             val title = fsString(fields, "title").trim().take(80)

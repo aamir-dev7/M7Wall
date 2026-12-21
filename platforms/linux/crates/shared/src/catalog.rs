@@ -248,7 +248,7 @@ pub fn parse_run_query_response(raw: &str) -> Result<Vec<CatalogItem>> {
             "" => "all",
             other => other,
         };
-        if platform != "all" && platform != "desktop" {
+        if platform != "all" && platform != "desktop" && platform != "linux" {
             continue;
         }
         let kind = fs_str(fields, "kind");

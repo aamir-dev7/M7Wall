@@ -217,7 +217,7 @@ pub fn parse_firestore_catalog(json_body: &str, desktop_only: bool) -> Result<Ve
             continue;
         }
         let platform = fs_string(fields, "platform");
-        if desktop_only && !matches!(platform.as_str(), "all" | "desktop") {
+        if desktop_only && !matches!(platform.as_str(), "all" | "desktop" | "windows") {
             continue;
         }
         let title = fs_string(fields, "title").trim().to_string();

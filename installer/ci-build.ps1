@@ -56,7 +56,11 @@ if ($setupLength -gt $maxSetupBytes) {
 $checksum = (Get-FileHash -LiteralPath $setup).Hash.ToLowerInvariant()
 
 $arguments = '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'
-$install = Start-Process -FilePath $setup -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
+$install = Start-Process -FilePath $setup -ArgumentList $arguments -PassThru -WindowStyle Hidden
+if (-not $install.WaitForExit(120000)) {
+    Stop-Process -Id $install.Id -Force -ErrorAction SilentlyContinue
+    throw 'M7Wallpaper installation timed out after 120s'
+}
 if ($install.ExitCode -ne 0) { throw "M7Wallpaper installation failed: $($install.ExitCode)" }
 
 $app = Join-Path $env:LOCALAPPDATA 'Programs\M7Wallpaper'
@@ -86,8 +90,17 @@ if ($task) {
     Write-Host 'Installed file hashes and HKCU Run startup fallback verified.'
 }
 
+$daemonExe = Join-Path $app 'm7wall-daemon.exe'
+if (Test-Path -LiteralPath $daemonExe) {
+    Start-Process -FilePath $daemonExe -ArgumentList '--exit' -WindowStyle Hidden | Out-Null
+    Start-Sleep -Milliseconds 600
+}
 $uninstaller = Join-Path $app 'unins000.exe'
-$uninstall = Start-Process -FilePath $uninstaller -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
+$uninstall = Start-Process -FilePath $uninstaller -ArgumentList $arguments -PassThru -WindowStyle Hidden
+if (-not $uninstall.WaitForExit(120000)) {
+    Stop-Process -Id $uninstall.Id -Force -ErrorAction SilentlyContinue
+    throw 'M7Wallpaper uninstall timed out after 120s'
+}
 $remainingTask = Get-ScheduledTask -TaskName 'M7Wallpaper' -ErrorAction SilentlyContinue
 $remainingRunValue = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'M7Wallpaper' -ErrorAction SilentlyContinue).M7Wallpaper
 if ($uninstall.ExitCode -ne 0 -or $remainingTask -or $remainingRunValue -or

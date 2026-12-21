@@ -42,8 +42,32 @@ export type Arch = (typeof ARCHES)[number];
 export const CATALOG_KINDS = ['video', 'shader'] as const;
 export type CatalogKind = (typeof CATALOG_KINDS)[number];
 
-export const CATALOG_PLATFORMS = ['all', 'desktop', 'mobile'] as const;
+export const CATALOG_PLATFORMS = [
+  'all',
+  'desktop',
+  'windows',
+  'linux',
+  'android',
+  'mobile',
+] as const;
 export type CatalogPlatform = (typeof CATALOG_PLATFORMS)[number];
+
+export function catalogPlatformLabel(platform: CatalogPlatform): string {
+  switch (platform) {
+    case 'all':
+      return 'All Devices';
+    case 'desktop':
+      return 'Desktop (Win + Linux)';
+    case 'windows':
+      return 'Windows Only';
+    case 'linux':
+      return 'Linux Only';
+    case 'android':
+      return 'Android Only';
+    case 'mobile':
+      return 'Android (Mobile)';
+  }
+}
 
 export const FPS_MODES = ['auto', '30', '60', 'unknown'] as const;
 export type FpsMode = (typeof FPS_MODES)[number];
@@ -283,7 +307,7 @@ export function validateCatalogInput(input: CatalogInput): string | null {
     return 'Kind must be video or shader.';
   }
   if (!CATALOG_PLATFORMS.includes(input.platform)) {
-    return 'Platform must be all, desktop, or mobile.';
+    return 'Platform must be all, desktop, windows, linux, android, or mobile.';
   }
   const res = input.resolution.trim();
   if (

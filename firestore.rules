@@ -154,7 +154,7 @@ service cloud.firestore {
         ])
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 80
         && data.kind is string && data.kind in ['video', 'shader']
-        && data.platform is string && data.platform in ['all', 'desktop', 'mobile']
+        && data.platform is string && data.platform in ['all', 'desktop', 'mobile', 'windows', 'linux', 'android']
         && data.resolution is string && data.resolution.size() >= 1 && data.resolution.size() <= 24
         && data.resolution.matches('^(unknown|[0-9]{1,5}x[0-9]{1,5})$')
         && data.size_bytes is int && data.size_bytes >= 1 && data.size_bytes <= 262144000
