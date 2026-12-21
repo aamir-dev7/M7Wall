@@ -1,3 +1,4 @@
+pub mod catalog;
 pub mod diagnostics;
 pub mod updater;
 

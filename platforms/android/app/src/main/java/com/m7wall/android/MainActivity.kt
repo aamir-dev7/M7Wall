@@ -48,6 +48,12 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var rootFrame: FrameLayout
     private lateinit var libraryContainer: LinearLayout
+    private lateinit var librarySection: LinearLayout
+    private lateinit var discoverSection: LinearLayout
+    private lateinit var discoverContainer: LinearLayout
+    private lateinit var discoverStatusLabel: TextView
+    private lateinit var tabLibraryBtn: TextView
+    private lateinit var tabDiscoverBtn: TextView
     private lateinit var statusLabel: TextView
     private lateinit var errorBanner: TextView
     private lateinit var scalingChips: LinearLayout
@@ -77,6 +83,13 @@ class MainActivity : AppCompatActivity() {
     private var updateStatusColorRes: Int = R.color.m7_muted
 
     private var favoritesOnly = false
+    private var showingDiscover = false
+    private var catalogLoadedOnce = false
+    private var catalogLoading = false
+    private var catalogError: String? = null
+    private var catalogItems: List<CatalogClient.CatalogItem> = emptyList()
+    private val catalogProgress = LinkedHashMap<String, Int>()
+    private val catalogFailed = LinkedHashMap<String, String>()
     private var updateBusy = false
     private var pendingUpdate: UpdateChecker.UpdateInfo? = null
     private var downloadedApk: File? = null
@@ -187,8 +200,23 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(3), 0, 0)
         }
         root.addView(errorBanner)
-        root.addView(spacer(14))
+        root.addView(spacer(12))
 
+        // Compact Library | Discover segmented switcher
+        val switcher = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = roundedBg(getColor(R.color.m7_surface), dp(8))
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+        }
+        tabLibraryBtn = segmentTab("Library", selected = true) { switchMainTab(discover = false) }
+        tabDiscoverBtn = segmentTab("Discover", selected = false) { switchMainTab(discover = true) }
+        switcher.addView(tabLibraryBtn, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(3) })
+        switcher.addView(tabDiscoverBtn, LinearLayout.LayoutParams(0, -2, 1f))
+        root.addView(switcher, LinearLayout.LayoutParams(-1, -2))
+        root.addView(spacer(12))
+
+        // Library section
+        librarySection = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         // Library header: title + favorites (★) + add (+) grouped on the left.
         val libHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -213,8 +241,8 @@ class MainActivity : AppCompatActivity() {
         }, LinearLayout.LayoutParams(dp(34), dp(34)))
         libHeader.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
         updateFavoritesButtonUi()
-        root.addView(libHeader)
-        root.addView(spacer(8))
+        librarySection.addView(libHeader)
+        librarySection.addView(spacer(8))
 
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -223,7 +251,37 @@ class MainActivity : AppCompatActivity() {
         }
         libraryContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         box.addView(libraryContainer)
-        root.addView(box)
+        librarySection.addView(box)
+        root.addView(librarySection)
+
+        // Discover section (lazy-loaded only when opened)
+        discoverSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        val discHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        discHeader.addView(
+            text("Discover", 17f, R.color.m7_text, bold = true, font = FONT_DISPLAY),
+            LinearLayout.LayoutParams(0, -2, 1f)
+        )
+        discHeader.addView(secondaryButton("Refresh") { loadCatalog(forceRefresh = true) })
+        discoverSection.addView(discHeader)
+        discoverStatusLabel = text("Online packs verified with SHA-256", 11f, R.color.m7_muted).apply {
+            setPadding(0, dp(3), 0, dp(6))
+        }
+        discoverSection.addView(discoverStatusLabel)
+        val discBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(getColor(R.color.m7_card), dp(7))
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        discoverContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        discBox.addView(discoverContainer)
+        discoverSection.addView(discBox)
+        root.addView(discoverSection)
         root.addView(spacer(12))
 
         root.addView(buildPlaybackCard())
@@ -313,6 +371,264 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) }
             )
         }
+    }
+
+    // ---------------------------------------------------------------- discover
+
+    private fun segmentTab(label: String, selected: Boolean, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            textSize = 12.5f
+            gravity = Gravity.CENTER
+            setTextColor(if (selected) Color.WHITE else getColor(R.color.m7_muted))
+            background = if (selected) roundedBg(getColor(R.color.m7_accent), dp(6)) else null
+            setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+        }
+
+    private fun styleSegmentTab(view: TextView, selected: Boolean) {
+        view.setTextColor(if (selected) Color.WHITE else getColor(R.color.m7_muted))
+        view.background = if (selected) roundedBg(getColor(R.color.m7_accent), dp(6)) else null
+        view.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+    }
+
+    private fun switchMainTab(discover: Boolean) {
+        showingDiscover = discover
+        styleSegmentTab(tabLibraryBtn, !discover)
+        styleSegmentTab(tabDiscoverBtn, discover)
+        librarySection.visibility = if (discover) View.GONE else View.VISIBLE
+        discoverSection.visibility = if (discover) View.VISIBLE else View.GONE
+        if (discover && !catalogLoadedOnce && !catalogLoading) {
+            loadCatalog(forceRefresh = false)
+        } else if (discover) {
+            renderDiscover()
+        }
+    }
+
+    private fun loadCatalog(forceRefresh: Boolean) {
+        if (catalogLoading) return
+        catalogLoading = true
+        catalogError = null
+        discoverStatusLabel.text = "Loading online catalog…"
+        renderDiscover()
+        Thread({
+            val result = runCatching { CatalogClient.fetchCatalog(applicationContext, forceRefresh) }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                catalogLoading = false
+                catalogLoadedOnce = true
+                result.onSuccess { items ->
+                    catalogItems = items
+                    catalogError = null
+                    discoverStatusLabel.text = if (items.isEmpty()) {
+                        "No packs published yet · check back soon"
+                    } else {
+                        "${items.size} verified wallpaper(s) available"
+                    }
+                }.onFailure { err ->
+                    catalogError = err.message ?: "Could not load catalog"
+                    discoverStatusLabel.text = "Offline or catalog unavailable"
+                }
+                renderDiscover()
+            }
+        }, "m7wall-catalog-fetch").start()
+    }
+
+    private fun findLibraryItemForCatalog(item: CatalogClient.CatalogItem): WallpaperItem? =
+        config.library.firstOrNull {
+            it.id == "cat_${item.id}" || it.title.equals(item.title, ignoreCase = true)
+        }
+
+    private fun renderDiscover() {
+        if (!::discoverContainer.isInitialized) return
+        discoverContainer.removeAllViews()
+        if (catalogLoading && catalogItems.isEmpty()) {
+            discoverContainer.addView(text("Fetching wallpaper catalog…", 12f, R.color.m7_muted))
+            return
+        }
+        val err = catalogError
+        if (err != null && catalogItems.isEmpty()) {
+            discoverContainer.addView(text("Could not load catalog: $err", 12f, R.color.m7_warn))
+            discoverContainer.addView(spacer(6))
+            discoverContainer.addView(secondaryButton("Retry") { loadCatalog(forceRefresh = true) })
+            return
+        }
+        if (catalogItems.isEmpty()) {
+            discoverContainer.addView(
+                text("No online wallpapers published yet. Add items in Admin → Catalog.", 12f, R.color.m7_muted)
+            )
+            return
+        }
+        val screenW = resources.displayMetrics.widthPixels
+        val gap = dp(8)
+        val cardW = (screenW - dp(18) * 2 - dp(10) * 2 - gap) / 2
+        val previewH = cardW * 10 / 9
+        for (chunk in catalogItems.chunked(2)) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            chunk.forEachIndexed { index, item ->
+                val card = buildCatalogCard(item, previewH)
+                val lp = LinearLayout.LayoutParams(cardW, -2)
+                if (index == 0 && chunk.size > 1) lp.marginEnd = gap
+                row.addView(card, lp)
+            }
+            if (chunk.size == 1) row.addView(View(this), LinearLayout.LayoutParams(cardW, 1))
+            discoverContainer.addView(row)
+            discoverContainer.addView(spacer(8))
+        }
+    }
+
+    private fun buildCatalogCard(item: CatalogClient.CatalogItem, previewH: Int): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(getColor(R.color.m7_surface), dp(7))
+            clipToOutline = true
+        }
+        val preview = FrameLayout(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                if (item.kind == "shader") intArrayOf(0xFF1A0C3A.toInt(), 0xFF6366F1.toInt())
+                else intArrayOf(0xFF101630.toInt(), 0xFF38BDF8.toInt())
+            )
+        }
+        val img = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+        preview.addView(img, FrameLayout.LayoutParams(-1, -1))
+        if (item.thumbUrl.isNotEmpty()) {
+            val key = "cat_thumb:${item.id}"
+            img.tag = key
+            thumbExecutor.execute {
+                val file = CatalogClient.fetchThumbnail(applicationContext, item) ?: return@execute
+                val bmp = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull() ?: return@execute
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (img.tag == key) img.setImageBitmap(bmp)
+                }
+            }
+        }
+        preview.addView(TextView(this).apply {
+            text = item.kind.uppercase()
+            textSize = 7f
+            letterSpacing = 0.08f
+            setTextColor(Color.WHITE)
+            setPadding(dp(5), dp(2), dp(5), dp(2))
+            background = roundedBg(0xAA000000.toInt(), dp(4))
+        }, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
+            setMargins(dp(6), dp(6), 0, 0)
+        })
+        card.addView(preview, LinearLayout.LayoutParams(-1, previewH))
+
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(7), dp(8), dp(8))
+        }
+        body.addView(text(item.title, 11.5f, R.color.m7_text, bold = true).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        body.addView(
+            text("${item.resolution} · ${CatalogClient.formatBytes(item.sizeBytes)}", 9.5f, R.color.m7_muted)
+                .apply { setPadding(0, dp(2), 0, dp(6)) }
+        )
+
+        val installed = findLibraryItemForCatalog(item)
+        val pct = catalogProgress[item.id]
+        val failMsg = catalogFailed[item.id]
+        val actionBtn: View = when {
+            pct != null -> secondaryButton("$pct%") {}.apply { isEnabled = false }
+            installed != null -> primaryButton("Apply") {
+                beginApplyWithOverlay(installed)
+            }
+            else -> primaryButton("Download") { startCatalogDownload(item) }
+        }
+        body.addView(actionBtn, LinearLayout.LayoutParams(-1, -2))
+        if (failMsg != null) {
+            body.addView(text(failMsg, 9f, R.color.m7_warn).apply {
+                maxLines = 2
+                setPadding(0, dp(3), 0, 0)
+            })
+        }
+        card.addView(body)
+        return card
+    }
+
+    private fun startCatalogDownload(item: CatalogClient.CatalogItem) {
+        if (catalogProgress.containsKey(item.id)) return
+        catalogFailed.remove(item.id)
+        catalogProgress[item.id] = 0
+        renderDiscover()
+        Thread({
+            val wpId = "cat_${item.id}"
+            val ext = CatalogClient.safeExtension(item)
+            val wpDir = File(filesDir, "wallpapers").apply { mkdirs() }
+            val outFile = File(wpDir, "$wpId.$ext")
+            val result = runCatching {
+                CatalogClient.downloadVerified(item, outFile) { done, total ->
+                    val pct = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 100) else 0
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (catalogProgress[item.id] != pct) {
+                            catalogProgress[item.id] = pct
+                            if (showingDiscover) renderDiscover()
+                        }
+                    }
+                }
+                val kind = if (item.kind == "shader") WallpaperKind.SHADER else WallpaperKind.VIDEO
+                var rotationDegrees = 0
+                if (kind == WallpaperKind.VIDEO) {
+                    val isLowEnd = VideoOptimizer.isLowEndDevice(applicationContext)
+                    val dm = resources.displayMetrics
+                    val maxLongSide = WallpaperStore.resolveTargetMaxLongSide(dm.widthPixels, dm.heightPixels, isLowEnd)
+                    val meta = VideoOptimizer.probe(applicationContext, Uri.fromFile(outFile))
+                    rotationDegrees = meta.rotationDegrees
+                    if (WallpaperStore.shouldOptimizeVideo(meta.width, meta.height, maxLongSide, isLowEnd, meta.fps)) {
+                        val (capW, capH) = WallpaperStore.computeVideoCapDimensions(meta.width, meta.height, maxLongSide)
+                        val optimized = VideoOptimizer.optimizeToMp4(
+                            srcFile = outFile,
+                            outFile = outFile,
+                            targetW = capW,
+                            targetH = capH,
+                            targetFps = if (isLowEnd) 30 else 60,
+                            rotationDegrees = meta.rotationDegrees,
+                        )
+                        if (!optimized && maxOf(meta.width, meta.height) > 2160) {
+                            outFile.delete()
+                            throw IllegalStateException("4K video too heavy for this device")
+                        }
+                    }
+                }
+                val thumbPath = if (kind == WallpaperKind.VIDEO) {
+                    store.generateVideoThumbnail(wpId, outFile.absolutePath)
+                } else null
+                WallpaperItem(
+                    id = wpId,
+                    title = item.title,
+                    kind = kind,
+                    uri = null,
+                    localPath = outFile.absolutePath,
+                    thumbPath = thumbPath,
+                    rotationDegrees = rotationDegrees,
+                )
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                catalogProgress.remove(item.id)
+                result.onSuccess { wp ->
+                    config = config.copy(
+                        library = config.library.filterNot { it.id == wp.id } + wp
+                    )
+                    store.save(config)
+                    renderLibrary()
+                    toast("Downloaded ${item.title}")
+                }.onFailure { err ->
+                    outFile.delete()
+                    catalogFailed[item.id] = err.message ?: "Download failed"
+                    toast("Download failed")
+                }
+                renderDiscover()
+            }
+        }, "m7wall-catalog-dl").start()
     }
 
     // ---------------------------------------------------------------- library

@@ -9,7 +9,9 @@ use std::{
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
 use m7wall_linux_shared::{
     ALL_DISPLAYS, APP_VERSION, Command, DisplayServer, Fps, Kind, Scaling, Snapshot, Wallpaper,
-    build_support_report, send_command,
+    build_support_report,
+    catalog::{self, CatalogItem},
+    send_command,
     updater::{self, UpdateInfo},
 };
 
@@ -24,6 +26,7 @@ const WARN_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Tab {
     Library,
+    Discover,
     Shaders,
     Audio,
     Displays,
@@ -31,8 +34,9 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Library,
+        Self::Discover,
         Self::Shaders,
         Self::Audio,
         Self::Displays,
@@ -42,12 +46,32 @@ impl Tab {
     fn label(self) -> &'static str {
         match self {
             Self::Library => "Library",
+            Self::Discover => "Discover",
             Self::Shaders => "Shaders",
             Self::Audio => "Audio",
             Self::Displays => "Displays",
             Self::Settings => "Settings",
         }
     }
+}
+
+enum CatalogMsg {
+    Loaded(Result<Vec<CatalogItem>, String>),
+    Thumb(String, Vec<u8>),
+    Progress {
+        id: String,
+        done: u64,
+        total: u64,
+    },
+    Downloaded {
+        id: String,
+        title: String,
+        path: PathBuf,
+    },
+    DownloadFailed {
+        id: String,
+        message: String,
+    },
 }
 
 enum UpdateMsg {
@@ -97,6 +121,15 @@ struct StudioApp {
     draft_speed: f32,
     draft_color: [u8; 3],
     drafts_initialized: bool,
+    catalog_tx: Sender<CatalogMsg>,
+    catalog_rx: Receiver<CatalogMsg>,
+    catalog_items: Vec<CatalogItem>,
+    catalog_loading: bool,
+    catalog_loaded_once: bool,
+    catalog_error: Option<String>,
+    catalog_thumbs: HashMap<String, egui::TextureHandle>,
+    catalog_thumb_requested: std::collections::HashSet<String>,
+    catalog_downloads: HashMap<String, (u64, u64)>,
 }
 
 impl StudioApp {
@@ -104,6 +137,7 @@ impl StudioApp {
         apply_dark_theme(&cc.egui_ctx);
         updater::cleanup_old_updates();
         let (update_tx, update_rx) = mpsc::channel();
+        let (catalog_tx, catalog_rx) = mpsc::channel();
         let mut app = Self {
             tab: Tab::Library,
             snapshot: None,
@@ -125,9 +159,120 @@ impl StudioApp {
             draft_speed: 1.0,
             draft_color: [255, 255, 255],
             drafts_initialized: false,
+            catalog_tx,
+            catalog_rx,
+            catalog_items: Vec::new(),
+            catalog_loading: false,
+            catalog_loaded_once: false,
+            catalog_error: None,
+            catalog_thumbs: HashMap::new(),
+            catalog_thumb_requested: std::collections::HashSet::new(),
+            catalog_downloads: HashMap::new(),
         };
         app.ensure_daemon_and_poll();
         app
+    }
+
+    fn trigger_catalog_fetch(&mut self, force_refresh: bool) {
+        if self.catalog_loading {
+            return;
+        }
+        self.catalog_loading = true;
+        self.catalog_error = None;
+        let tx = self.catalog_tx.clone();
+        std::thread::spawn(move || {
+            let res = catalog::fetch_catalog(force_refresh).map_err(|e| e.to_string());
+            let _ = tx.send(CatalogMsg::Loaded(res));
+        });
+    }
+
+    fn trigger_catalog_download(&mut self, item: CatalogItem) {
+        if self.catalog_downloads.contains_key(&item.id) {
+            return;
+        }
+        self.catalog_downloads
+            .insert(item.id.clone(), (0, item.size_bytes));
+        let tx = self.catalog_tx.clone();
+        std::thread::spawn(move || {
+            let id = item.id.clone();
+            let title = item.title.clone();
+            let prog_tx = tx.clone();
+            let prog_id = id.clone();
+            match catalog::download_verified(&item, move |done, total| {
+                let _ = prog_tx.send(CatalogMsg::Progress {
+                    id: prog_id.clone(),
+                    done,
+                    total,
+                });
+            }) {
+                Ok(path) => {
+                    let _ = tx.send(CatalogMsg::Downloaded { id, title, path });
+                }
+                Err(err) => {
+                    let _ = tx.send(CatalogMsg::DownloadFailed {
+                        id,
+                        message: err.to_string(),
+                    });
+                }
+            }
+        });
+    }
+
+    fn drain_catalog_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.catalog_rx.try_recv() {
+            match ev {
+                CatalogMsg::Loaded(Ok(items)) => {
+                    self.catalog_loading = false;
+                    self.catalog_loaded_once = true;
+                    self.catalog_error = None;
+                    for item in &items {
+                        if !item.thumb_url.is_empty()
+                            && self.catalog_thumb_requested.insert(item.id.clone())
+                        {
+                            let tx = self.catalog_tx.clone();
+                            let it = item.clone();
+                            std::thread::spawn(move || {
+                                if let Ok(bytes) = catalog::fetch_thumbnail(&it) {
+                                    let _ = tx.send(CatalogMsg::Thumb(it.id, bytes));
+                                }
+                            });
+                        }
+                    }
+                    self.catalog_items = items;
+                }
+                CatalogMsg::Loaded(Err(err)) => {
+                    self.catalog_loading = false;
+                    self.catalog_loaded_once = true;
+                    self.catalog_error = Some(err);
+                }
+                CatalogMsg::Thumb(id, bytes) => {
+                    if let Ok(img) = image::load_from_memory(&bytes) {
+                        let rgba = img.to_rgba8();
+                        let size = [rgba.width() as usize, rgba.height() as usize];
+                        let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                        let handle = ctx.load_texture(
+                            format!("cat_{id}"),
+                            color,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        self.catalog_thumbs.insert(id, handle);
+                    }
+                }
+                CatalogMsg::Progress { id, done, total } => {
+                    self.catalog_downloads.insert(id, (done, total));
+                }
+                CatalogMsg::Downloaded { id, title, path } => {
+                    self.catalog_downloads.remove(&id);
+                    self.dispatch(Command::Import(vec![path]));
+                    self.status_toast = Some((format!("Imported {title}"), Instant::now()));
+                }
+                CatalogMsg::DownloadFailed { id, message } => {
+                    self.catalog_downloads.remove(&id);
+                    self.error_toast =
+                        Some((format!("Download failed: {message}"), Instant::now()));
+                }
+            }
+        }
     }
 
     fn start_update_check(&mut self, manual: bool) {
@@ -335,6 +480,10 @@ impl eframe::App for StudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_dropped_files(ctx);
         self.drain_update_events();
+        self.drain_catalog_events(ctx);
+        if self.tab == Tab::Discover && !self.catalog_loaded_once && !self.catalog_loading {
+            self.trigger_catalog_fetch(false);
+        }
         if !self.auto_check_started
             && let Some(snap) = self.snapshot.as_ref()
         {
@@ -548,6 +697,7 @@ impl eframe::App for StudioApp {
 
                 match self.tab {
                     Tab::Library => self.ui_library(ui, ctx, false),
+                    Tab::Discover => self.ui_discover(ui),
                     Tab::Shaders => self.ui_library(ui, ctx, true),
                     Tab::Audio => self.ui_audio(ui),
                     Tab::Displays => self.ui_displays(ui),
@@ -558,6 +708,137 @@ impl eframe::App for StudioApp {
 }
 
 impl StudioApp {
+    fn ui_discover(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Discover")
+                    .size(22.0)
+                    .strong()
+                    .color(Color32::WHITE),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let lbl = if self.catalog_loading {
+                    "Refreshing…"
+                } else {
+                    "Refresh"
+                };
+                if ui
+                    .add_enabled(!self.catalog_loading, egui::Button::new(lbl))
+                    .clicked()
+                {
+                    self.trigger_catalog_fetch(true);
+                }
+            });
+        });
+        ui.label(
+            RichText::new("Verified online wallpapers from GitHub Releases (SHA-256 checked).")
+                .size(12.0)
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(12.0);
+
+        if self.catalog_loading && self.catalog_items.is_empty() {
+            ui.label(RichText::new("Loading online catalog…").color(TEXT_MUTED));
+            return;
+        }
+        if let Some(err) = self.catalog_error.as_deref()
+            && self.catalog_items.is_empty()
+        {
+            ui.label(
+                RichText::new(format!("Could not load catalog: {err}"))
+                    .color(Color32::from_rgb(252, 165, 165)),
+            );
+            return;
+        }
+        if self.catalog_items.is_empty() {
+            ui.label(
+                RichText::new("No online wallpapers published yet. Add items in Admin → Catalog.")
+                    .color(TEXT_MUTED),
+            );
+            return;
+        }
+
+        let items = self.catalog_items.clone();
+        let mut to_download = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for item in items {
+                    let in_library = self.snapshot.as_ref().is_some_and(|s| {
+                        s.config.library.iter().any(|w| {
+                            w.title.eq_ignore_ascii_case(&item.title) || w.id.contains(&item.id)
+                        })
+                    });
+                    Frame::new()
+                        .fill(BG_CARD)
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(236.0);
+                            if let Some(tex) = self.catalog_thumbs.get(&item.id) {
+                                ui.image(egui::load::SizedTexture::new(
+                                    tex.id(),
+                                    Vec2::new(236.0, 128.0),
+                                ));
+                            } else {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(236.0, 128.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(6),
+                                    Color32::from_rgb(28, 22, 47),
+                                );
+                                ui.painter().text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    item.kind.to_uppercase(),
+                                    egui::FontId::proportional(13.0),
+                                    TEXT_MUTED,
+                                );
+                            }
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(&item.title).strong().color(Color32::WHITE));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {} · {}",
+                                    item.kind.to_uppercase(),
+                                    item.resolution,
+                                    catalog::format_bytes(item.size_bytes)
+                                ))
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                            );
+                            ui.add_space(8.0);
+                            if let Some((done, total)) = self.catalog_downloads.get(&item.id) {
+                                let pct = if *total > 0 {
+                                    ((*done as f32 / *total as f32) * 100.0).clamp(0.0, 100.0)
+                                } else {
+                                    0.0
+                                };
+                                ui.add_enabled(false, egui::Button::new(format!("{pct:.0}%")));
+                            } else if in_library {
+                                ui.add_enabled(false, egui::Button::new("In Library"));
+                            } else if ui
+                                .add(
+                                    egui::Button::new("Download")
+                                        .fill(ACCENT)
+                                        .corner_radius(CornerRadius::same(6)),
+                                )
+                                .clicked()
+                            {
+                                to_download = Some(item);
+                            }
+                        });
+                }
+            });
+        });
+        if let Some(item) = to_download {
+            self.trigger_catalog_download(item);
+        }
+    }
+
     fn ui_library(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, shaders_only: bool) {
         let heading = if shaders_only { "Shaders" } else { "Library" };
         ui.horizontal(|ui| {
