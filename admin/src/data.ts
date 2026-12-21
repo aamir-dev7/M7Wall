@@ -24,8 +24,13 @@ import {
   PLATFORMS,
   SCHEMA_LIMITS,
   emptyRelease,
+  validateCatalogInput,
   validateReleaseInput,
   validateRemoteConfigInput,
+  type CatalogDoc,
+  type CatalogInput,
+  type CatalogKind,
+  type CatalogPlatform,
   type CrashDoc,
   type CrashStatus,
   type HeartbeatDoc,
@@ -373,5 +378,109 @@ export async function saveRelease(
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+function mapCatalog(snap: QueryDocumentSnapshot): CatalogDoc {
+  const d = snap.data();
+  const rawTags = Array.isArray(d.tags) ? d.tags : [];
+  return {
+    id: snap.id,
+    title: String(d.title ?? ''),
+    kind: (d.kind === 'shader' ? 'shader' : 'video') as CatalogKind,
+    platform:
+      d.platform === 'desktop' || d.platform === 'mobile'
+        ? (d.platform as CatalogPlatform)
+        : 'all',
+    resolution: String(d.resolution ?? 'unknown'),
+    size_bytes: Number(d.size_bytes ?? 0),
+    sha256: String(d.sha256 ?? '').toLowerCase(),
+    download_url: String(d.download_url ?? ''),
+    thumb_url: String(d.thumb_url ?? ''),
+    tags: rawTags
+      .map((t) => String(t).trim())
+      .filter((t) => t.length > 0)
+      .slice(0, SCHEMA_LIMITS.MAX_CATALOG_TAGS),
+    featured: Boolean(d.featured),
+    enabled: Boolean(d.enabled),
+    created_at: d.created_at instanceof Timestamp ? d.created_at : null,
+    updated_at: d.updated_at instanceof Timestamp ? d.updated_at : null,
+  };
+}
+
+export async function loadCatalog(): Promise<CatalogDoc[]> {
+  try {
+    const q = query(
+      collection(db, 'catalog'),
+      orderBy('updated_at', 'desc'),
+      limit(100),
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map(mapCatalog);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'catalog');
+  }
+}
+
+export async function saveCatalogItem(
+  input: CatalogInput,
+  existingCreatedAt?: Timestamp | null,
+): Promise<void> {
+  const err = validateCatalogInput(input);
+  if (err) {
+    throw new Error(err);
+  }
+  const id = input.id.trim();
+  const path = `catalog/${id}`;
+  const cleanTags = input.tags
+    .map((t) => t.trim().slice(0, 24))
+    .filter((t) => t.length > 0)
+    .slice(0, SCHEMA_LIMITS.MAX_CATALOG_TAGS);
+  try {
+    const ref = doc(db, 'catalog', id);
+    if (existingCreatedAt) {
+      await updateDoc(ref, {
+        title: input.title.trim(),
+        kind: input.kind,
+        platform: input.platform,
+        resolution: input.resolution.trim(),
+        size_bytes: input.size_bytes,
+        sha256: input.sha256.trim().toLowerCase(),
+        download_url: input.download_url.trim(),
+        thumb_url: input.thumb_url.trim(),
+        tags: cleanTags,
+        featured: input.featured,
+        enabled: input.enabled,
+        created_at: existingCreatedAt,
+        updated_at: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        title: input.title.trim(),
+        kind: input.kind,
+        platform: input.platform,
+        resolution: input.resolution.trim(),
+        size_bytes: input.size_bytes,
+        sha256: input.sha256.trim().toLowerCase(),
+        download_url: input.download_url.trim(),
+        thumb_url: input.thumb_url.trim(),
+        tags: cleanTags,
+        featured: input.featured,
+        enabled: input.enabled,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteCatalogItem(id: string): Promise<void> {
+  const path = `catalog/${id}`;
+  try {
+    await deleteDoc(doc(db, 'catalog', id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }

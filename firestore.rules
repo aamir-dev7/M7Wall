@@ -141,6 +141,35 @@ service cloud.firestore {
         && data.updated_at is timestamp;
     }
 
+    function isValidCatalogItem(data) {
+      return data.keys().hasAll([
+          'title', 'kind', 'platform', 'resolution', 'size_bytes', 'sha256',
+          'download_url', 'thumb_url', 'tags', 'featured', 'enabled',
+          'created_at', 'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'title', 'kind', 'platform', 'resolution', 'size_bytes', 'sha256',
+          'download_url', 'thumb_url', 'tags', 'featured', 'enabled',
+          'created_at', 'updated_at'
+        ])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 80
+        && data.kind is string && data.kind in ['video', 'shader']
+        && data.platform is string && data.platform in ['all', 'desktop', 'mobile']
+        && data.resolution is string && data.resolution.size() >= 1 && data.resolution.size() <= 24
+        && data.resolution.matches('^(unknown|[0-9]{1,5}x[0-9]{1,5})$')
+        && data.size_bytes is int && data.size_bytes >= 1 && data.size_bytes <= 262144000
+        && isSha256Hex(data.sha256)
+        && data.download_url is string && data.download_url.size() <= 300
+        && data.download_url.matches('^https://github\\.com/aamir-dev7/M7Wall-Wallpapers/releases/download/.+$')
+        && data.thumb_url is string && data.thumb_url.size() <= 300
+        && data.thumb_url.matches('^(|https://github\\.com/aamir-dev7/M7Wall-Wallpapers/releases/download/.+|https://raw\\.githubusercontent\\.com/aamir-dev7/M7Wall-Wallpapers/.+)$')
+        && data.tags is list && data.tags.size() <= 8
+        && data.featured is bool
+        && data.enabled is bool
+        && data.created_at is timestamp
+        && data.updated_at is timestamp;
+    }
+
     // --- Collection Rules ---
 
     // Private admin marker documents (created/revoked in Firebase Console only).
@@ -217,6 +246,23 @@ service cloud.firestore {
         && incoming().platform == existing().platform
         && incoming().updated_at == request.time;
       allow delete: if false;
+    }
+
+    // Discover cloud wallpaper catalog; public read of enabled items, admin-only curation.
+    match /catalog/{itemId} {
+      allow get: if isValidId(itemId) && (resource == null || existing().enabled == true || isAdmin());
+      allow list: if existing().enabled == true || isAdmin();
+      allow create: if isValidId(itemId)
+        && isAdmin()
+        && isValidCatalogItem(incoming())
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isValidId(itemId)
+        && isAdmin()
+        && isValidCatalogItem(incoming())
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time;
+      allow delete: if isValidId(itemId) && isAdmin();
     }
   }
 }

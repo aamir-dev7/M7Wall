@@ -39,6 +39,12 @@ export type GpuBackend = (typeof GPU_BACKENDS)[number];
 export const ARCHES = ['x86_64', 'aarch64', 'x86', 'arm', 'unknown'] as const;
 export type Arch = (typeof ARCHES)[number];
 
+export const CATALOG_KINDS = ['video', 'shader'] as const;
+export type CatalogKind = (typeof CATALOG_KINDS)[number];
+
+export const CATALOG_PLATFORMS = ['all', 'desktop', 'mobile'] as const;
+export type CatalogPlatform = (typeof CATALOG_PLATFORMS)[number];
+
 export const FPS_MODES = ['auto', '30', '60', 'unknown'] as const;
 export type FpsMode = (typeof FPS_MODES)[number];
 
@@ -58,6 +64,11 @@ export const SCHEMA_LIMITS = {
   MAX_NOTES_SUMMARY: 280,
   MAX_RELEASE_URL: 200,
   MAX_VERSION: 16,
+  MAX_CATALOG_TITLE: 80,
+  MAX_CATALOG_RES: 24,
+  MAX_CATALOG_URL: 300,
+  MAX_CATALOG_BYTES: 262_144_000,
+  MAX_CATALOG_TAGS: 8,
   PAGE_SIZE: 50,
   MAX_INSIGHTS_SAMPLE: 250,
 } as const;
@@ -65,6 +76,13 @@ export const SCHEMA_LIMITS = {
 export const OPTIONAL_SEMVER_REGEX = /^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})?$/;
 export const RELEASE_URL_REGEX =
   /^(https:\/\/github\.com\/aamir-dev7\/M7Wall(\/.*)?)?$/;
+export const CATALOG_RESOLUTION_REGEX = /^(unknown|[0-9]{1,5}x[0-9]{1,5})$/;
+export const SHA256_HEX_REGEX = /^[a-f0-9]{64}$/;
+export const CATALOG_DOWNLOAD_URL_REGEX =
+  /^https:\/\/github\.com\/aamir-dev7\/M7Wall-Wallpapers\/releases\/download\/.+$/;
+export const CATALOG_THUMB_URL_REGEX =
+  /^(|https:\/\/github\.com\/aamir-dev7\/M7Wall-Wallpapers\/releases\/download\/.+|https:\/\/raw\.githubusercontent\.com\/aamir-dev7\/M7Wall-Wallpapers\/.+)$/;
+export const CATALOG_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 
 export interface HeartbeatDoc {
   id: string;
@@ -117,6 +135,38 @@ export interface ReleaseDoc {
   release_url: string;
   notes_summary: string;
   updated_at: Timestamp | null;
+}
+
+export interface CatalogDoc {
+  id: string;
+  title: string;
+  kind: CatalogKind;
+  platform: CatalogPlatform;
+  resolution: string;
+  size_bytes: number;
+  sha256: string;
+  download_url: string;
+  thumb_url: string;
+  tags: string[];
+  featured: boolean;
+  enabled: boolean;
+  created_at: Timestamp | null;
+  updated_at: Timestamp | null;
+}
+
+export interface CatalogInput {
+  id: string;
+  title: string;
+  kind: CatalogKind;
+  platform: CatalogPlatform;
+  resolution: string;
+  size_bytes: number;
+  sha256: string;
+  download_url: string;
+  thumb_url: string;
+  tags: string[];
+  featured: boolean;
+  enabled: boolean;
 }
 
 export const DEFAULT_REMOTE_CONFIG: RemoteConfigDoc = {
@@ -209,6 +259,61 @@ export function validateReleaseInput(input: {
   }
   if (input.notes_summary.length > SCHEMA_LIMITS.MAX_NOTES_SUMMARY) {
     return `Notes summary must be ${SCHEMA_LIMITS.MAX_NOTES_SUMMARY} characters or fewer.`;
+  }
+  return null;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function validateCatalogInput(input: CatalogInput): string | null {
+  const id = input.id.trim();
+  if (!CATALOG_ID_REGEX.test(id)) {
+    return 'ID must be 1–128 characters using letters, numbers, "-" or "_".';
+  }
+  const title = input.title.trim();
+  if (title.length < 1 || title.length > SCHEMA_LIMITS.MAX_CATALOG_TITLE) {
+    return `Title must be 1–${SCHEMA_LIMITS.MAX_CATALOG_TITLE} characters.`;
+  }
+  if (!CATALOG_KINDS.includes(input.kind)) {
+    return 'Kind must be video or shader.';
+  }
+  if (!CATALOG_PLATFORMS.includes(input.platform)) {
+    return 'Platform must be all, desktop, or mobile.';
+  }
+  const res = input.resolution.trim();
+  if (
+    res.length < 1 ||
+    res.length > SCHEMA_LIMITS.MAX_CATALOG_RES ||
+    !CATALOG_RESOLUTION_REGEX.test(res)
+  ) {
+    return 'Resolution must be "unknown" or WxH (e.g. 1920x1080).';
+  }
+  if (
+    !Number.isInteger(input.size_bytes) ||
+    input.size_bytes < 1 ||
+    input.size_bytes > SCHEMA_LIMITS.MAX_CATALOG_BYTES
+  ) {
+    return `Size must be between 1 and ${SCHEMA_LIMITS.MAX_CATALOG_BYTES} bytes (250 MB max).`;
+  }
+  const hash = input.sha256.trim().toLowerCase();
+  if (!SHA256_HEX_REGEX.test(hash)) {
+    return 'SHA-256 must be exactly 64 hex characters.';
+  }
+  const dl = input.download_url.trim();
+  if (dl.length > SCHEMA_LIMITS.MAX_CATALOG_URL || !CATALOG_DOWNLOAD_URL_REGEX.test(dl)) {
+    return 'Download URL must point to https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/...';
+  }
+  const thumb = input.thumb_url.trim();
+  if (thumb.length > SCHEMA_LIMITS.MAX_CATALOG_URL || !CATALOG_THUMB_URL_REGEX.test(thumb)) {
+    return 'Thumbnail URL must be empty or from github.com / raw.githubusercontent.com M7Wall-Wallpapers.';
+  }
+  if (input.tags.length > SCHEMA_LIMITS.MAX_CATALOG_TAGS) {
+    return `Maximum ${SCHEMA_LIMITS.MAX_CATALOG_TAGS} tags allowed.`;
   }
   return null;
 }

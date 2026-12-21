@@ -12,6 +12,7 @@ import {
   Check,
   Copy,
   FileWarning,
+  LayoutGrid,
   LogOut,
   RefreshCw,
   SlidersHorizontal,
@@ -20,11 +21,14 @@ import {
 import { auth, googleProvider, testConnection } from './firebase';
 import {
   checkAdminAccess,
+  deleteCatalogItem,
   deleteCrash,
+  loadCatalog,
   loadCrashPage,
   loadOverviewMetrics,
   loadReleases,
   loadRemoteConfig,
+  saveCatalogItem,
   saveRelease,
   saveRemoteConfig,
   updateCrashStatus,
@@ -33,6 +37,8 @@ import {
 import {
   PLATFORMS,
   platformLabel,
+  type CatalogDoc,
+  type CatalogInput,
   type CrashDoc,
   type CrashStatus,
   type Platform,
@@ -46,11 +52,13 @@ import { LogsView } from './components/LogsView';
 import { InsightsView } from './components/InsightsView';
 import { RemoteConfigView } from './components/RemoteConfigView';
 import { ReleasesView } from './components/ReleasesView';
+import { CatalogView } from './components/CatalogView';
 
-type TabId = 'overview' | 'logs' | 'insights' | 'config' | 'releases';
+type TabId = 'overview' | 'catalog' | 'logs' | 'insights' | 'config' | 'releases';
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; icon: typeof Activity }> = [
   { id: 'overview', label: 'Overview', icon: Activity },
+  { id: 'catalog', label: 'Catalog', icon: LayoutGrid },
   { id: 'logs', label: 'Crash Logs', icon: FileWarning },
   { id: 'insights', label: 'Insights', icon: BarChart3 },
   { id: 'config', label: 'Remote Config', icon: SlidersHorizontal },
@@ -90,6 +98,10 @@ export function App() {
   const [releases, setReleases] = useState<Record<Platform, ReleaseDoc> | null>(null);
   const [releasesLoading, setReleasesLoading] = useState(false);
   const [releasesError, setReleasesError] = useState<string | null>(null);
+
+  const [catalog, setCatalog] = useState<CatalogDoc[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
 
   const showToast = useCallback((text: string, tone: 'ok' | 'err' = 'ok') => {
     setToast({ text, tone });
@@ -204,10 +216,25 @@ export function App() {
     }
   }, []);
 
+  const refreshCatalog = useCallback(async () => {
+    setCatalogLoading(true);
+    setCatalogError(null);
+    try {
+      const data = await loadCatalog();
+      setCatalog(data);
+    } catch (err) {
+      setCatalogError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCatalogLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!authReady || !user || !isAdmin) return;
     if (tab === 'overview' || tab === 'insights') {
       void refreshOverview();
+    } else if (tab === 'catalog') {
+      void refreshCatalog();
     } else if (tab === 'logs') {
       void refreshCrashes();
     } else if (tab === 'config') {
@@ -221,6 +248,7 @@ export function App() {
     isAdmin,
     tab,
     refreshOverview,
+    refreshCatalog,
     refreshCrashes,
     refreshRemoteConfig,
     refreshReleases,
@@ -325,9 +353,30 @@ export function App() {
     showToast(`Saved ${platformLabel(platform)} release info.`);
   }
 
+  async function handleSaveCatalogItem(
+    input: CatalogInput,
+    existing?: CatalogDoc | null,
+  ) {
+    await saveCatalogItem(input, existing?.created_at ?? null);
+    await refreshCatalog();
+    showToast(existing ? `Updated "${input.title}".` : `Published "${input.title}".`);
+  }
+
+  async function handleDeleteCatalogItem(id: string) {
+    try {
+      await deleteCatalogItem(id);
+      setCatalog((prev) => prev.filter((item) => item.id !== id));
+      showToast('Deleted catalog wallpaper.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    }
+  }
+
   function handleManualRefresh() {
     if (tab === 'overview' || tab === 'insights') {
       void refreshOverview();
+    } else if (tab === 'catalog') {
+      void refreshCatalog();
     } else if (tab === 'logs') {
       void refreshCrashes();
     } else if (tab === 'config') {
@@ -340,11 +389,13 @@ export function App() {
   const isRefreshing =
     (tab === 'overview' || tab === 'insights')
       ? overviewLoading
-      : tab === 'logs'
-        ? crashesLoading
-        : tab === 'config'
-          ? configLoading
-          : releasesLoading;
+      : tab === 'catalog'
+        ? catalogLoading
+        : tab === 'logs'
+          ? crashesLoading
+          : tab === 'config'
+            ? configLoading
+            : releasesLoading;
 
   if (!authReady) {
     return (
@@ -553,6 +604,17 @@ export function App() {
                 setTab('logs');
               }}
               onNavigateLogs={() => setTab('logs')}
+            />
+          )}
+
+          {tab === 'catalog' && (
+            <CatalogView
+              items={catalog}
+              loading={catalogLoading}
+              error={catalogError}
+              onRetry={() => void refreshCatalog()}
+              onSave={handleSaveCatalogItem}
+              onDelete={handleDeleteCatalogItem}
             />
           )}
 
