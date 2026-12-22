@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command as Process, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -25,9 +25,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use m7wall_shared::{
-    ALL_DISPLAYS, Command, Config, Display, Fps, Kind, RESUME_MESSAGE, Reply, Scaling, Snapshot,
-    Wallpaper, append_log, config_dir, config_path, displays, dpi_awareness, listen, read_message,
-    send, set_startup,
+    ALL_DISPLAYS, CatalogDownloadEntry, CatalogDownloadState, Command, Config, Display, Fps, Kind,
+    RESUME_MESSAGE, Reply, Scaling, Snapshot, Wallpaper, append_log, catalog,
+    catalog_item_in_library, config_dir, config_path, displays, dpi_awareness, listen,
+    read_message, send, set_startup,
     shaders::{MAX_SHADER_BYTES, read_hlsl},
     startup_enabled, validate_local_file, validate_safe_id, validate_thumbnail_path, write_message,
 };
@@ -167,7 +168,8 @@ fn run() -> Result<()> {
     let proxy_endpoint = endpoint.clone();
     let startup_endpoint = endpoint.clone();
     let seed_endpoint = endpoint.clone();
-    thread::spawn(move || pipe_loop(listener, endpoint));
+    let pipe_endpoint = endpoint.clone();
+    thread::spawn(move || pipe_loop(listener, pipe_endpoint));
     let (proxy_tx, proxy_rx) = mpsc::channel();
     let proxy_paused = Arc::new(AtomicBool::new(false));
     let worker_paused = proxy_paused.clone();
@@ -218,7 +220,7 @@ fn run() -> Result<()> {
                 .map(|path| path.to_string_lossy().to_ascii_lowercase())
         })
         .collect();
-    let mut daemon = Daemon::new(config, hwnd, proxy_tx, proxy_paused);
+    let mut daemon = Daemon::new(config, hwnd, proxy_tx, proxy_paused, endpoint.clone());
     daemon.update_hotkey();
     daemon.refresh();
     thread::spawn(move || startup_endpoint.post(Request::Startup(startup_enabled())));
@@ -275,6 +277,9 @@ fn run() -> Result<()> {
                     let result =
                         result.and_then(|(items, errors)| daemon.save_import(items, errors));
                     let _ = reply.send(daemon.reply(result));
+                }
+                Request::CatalogImported { id, title, result } => {
+                    daemon.finish_catalog_import(id, title, result);
                 }
                 Request::SeedExamples { items, dir_present } => {
                     daemon.seed_examples(items, dir_present);
@@ -352,6 +357,11 @@ type PipeReply = mpsc::SyncSender<Reply>;
 enum Request {
     Pipe(Command, PipeReply),
     Import(Result<(Vec<Wallpaper>, Vec<String>)>, PipeReply),
+    CatalogImported {
+        id: String,
+        title: String,
+        result: Result<Wallpaper>,
+    },
     SeedExamples {
         items: Vec<Wallpaper>,
         dir_present: bool,
@@ -544,6 +554,8 @@ struct Daemon {
     proxy_pending: HashSet<PathBuf>,
     proxy_failed: HashMap<PathBuf, Instant>,
     was_held: bool,
+    endpoint: Endpoint,
+    catalog_downloads: Arc<Mutex<Vec<CatalogDownloadEntry>>>,
 }
 
 impl Daemon {
@@ -552,6 +564,7 @@ impl Daemon {
         hwnd: HWND,
         proxy_tx: mpsc::Sender<proxy::Job>,
         proxy_paused: Arc<AtomicBool>,
+        endpoint: Endpoint,
     ) -> Self {
         Self {
             config,
@@ -575,6 +588,8 @@ impl Daemon {
             proxy_pending: HashSet::new(),
             proxy_failed: HashMap::new(),
             was_held: false,
+            endpoint,
+            catalog_downloads: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -858,12 +873,18 @@ impl Daemon {
             Ok(message) => (message, None),
             Err(error) => (None, Some(format!("{error:#}"))),
         };
+        let catalog_downloads = self
+            .catalog_downloads
+            .lock()
+            .map(|list| list.clone())
+            .unwrap_or_default();
         Reply {
             snapshot: Snapshot {
                 config: self.config.clone(),
                 displays: self.display_list.clone(),
                 telemetry,
                 startup: self.startup,
+                catalog_downloads,
             },
             message,
             error,
@@ -878,6 +899,18 @@ impl Daemon {
         let notice = match command {
             Command::Status | Command::Exit => return Ok(None),
             Command::Import(_) => bail!("Import must be prepared by the media worker"),
+            Command::DownloadCatalog(item) => {
+                return self.start_catalog_download(item);
+            }
+            Command::DismissCatalogError(id) => {
+                if let Ok(mut list) = self.catalog_downloads.lock() {
+                    list.retain(|entry| {
+                        entry.id != id
+                            || !matches!(entry.state, CatalogDownloadState::Failed { .. })
+                    });
+                }
+                return Ok(None);
+            }
             Command::Apply { id, display } => {
                 if !validate_safe_id(&id) {
                     bail!("Invalid wallpaper identifier");
@@ -1124,6 +1157,162 @@ impl Daemon {
                 errors.join("; ")
             )
         }))
+    }
+
+    fn start_catalog_download(&mut self, item: catalog::CatalogItem) -> Result<Option<String>> {
+        if !catalog::is_valid_safe_id(&item.id) {
+            bail!("Invalid catalog item identifier");
+        }
+        if !catalog::is_trusted_download_url(&item.download_url) {
+            bail!("Untrusted catalog download URL");
+        }
+        if !catalog::is_valid_sha256_hex(&item.sha256) {
+            bail!("Invalid catalog item checksum");
+        }
+        if catalog_item_in_library(&self.config.library, &item.id, &item.title) {
+            if let Ok(mut list) = self.catalog_downloads.lock() {
+                list.retain(|entry| entry.id != item.id);
+            }
+            return Ok(Some(format!(
+                "\"{}\" is already in your Library",
+                item.title
+            )));
+        }
+        {
+            let mut list = self
+                .catalog_downloads
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Download queue lock poisoned"))?;
+            if let Some(existing) = list.iter_mut().find(|entry| entry.id == item.id) {
+                if existing.state.is_active() {
+                    return Ok(Some(format!("Already downloading \"{}\"", item.title)));
+                }
+                existing.title = item.title.clone();
+                existing.state = CatalogDownloadState::Downloading {
+                    done: 0,
+                    total: item.size_bytes,
+                };
+            } else {
+                if list.iter().filter(|e| e.state.is_active()).count() >= 4 {
+                    bail!("Too many concurrent downloads (max 4). Wait for one to finish.");
+                }
+                list.push(CatalogDownloadEntry {
+                    id: item.id.clone(),
+                    title: item.title.clone(),
+                    state: CatalogDownloadState::Downloading {
+                        done: 0,
+                        total: item.size_bytes,
+                    },
+                });
+            }
+        }
+
+        let state = self.catalog_downloads.clone();
+        let endpoint = self.endpoint.clone();
+        let id_for_thread = item.id.clone();
+        let title_for_thread = item.title.clone();
+        let reply_title = item.title.clone();
+        thread::Builder::new()
+            .name("M7Wallpaper download".into())
+            .spawn(move || {
+                let set_state = |next: CatalogDownloadState| {
+                    if let Ok(mut list) = state.lock()
+                        && let Some(entry) = list.iter_mut().find(|e| e.id == id_for_thread)
+                    {
+                        entry.state = next;
+                    }
+                };
+                let mut last_report = Instant::now();
+                let mut last_bytes = 0u64;
+                let download_res =
+                    catalog::download_catalog_item_with_phase(&item, |phase| match phase {
+                        catalog::DownloadPhase::Progress { done, total } => {
+                            if done == 0
+                                || done >= total
+                                || done.saturating_sub(last_bytes) >= 64 * 1024
+                                || last_report.elapsed() >= Duration::from_millis(100)
+                            {
+                                last_bytes = done;
+                                last_report = Instant::now();
+                                set_state(CatalogDownloadState::Downloading { done, total });
+                            }
+                        }
+                        catalog::DownloadPhase::Verifying => {
+                            set_state(CatalogDownloadState::Verifying);
+                        }
+                    });
+                let path = match download_res {
+                    Ok(path) => path,
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        log_error(&format!("Catalog download failed ({}): {msg}", item.id));
+                        set_state(CatalogDownloadState::Failed { message: msg });
+                        return;
+                    }
+                };
+
+                set_state(CatalogDownloadState::Importing);
+                let import_res = (|| -> Result<Wallpaper> {
+                    let thumb_dir = config_dir()?.join("thumbnails");
+                    fs::create_dir_all(&thumb_dir)?;
+                    let _media = if item.kind == "video" {
+                        Some(video::MediaRuntime::start()?)
+                    } else {
+                        None
+                    };
+                    let mut wp = prepare_item(&path, &thumb_dir)?;
+                    let clean_title: String = item.title.trim().chars().take(100).collect();
+                    if !clean_title.is_empty() {
+                        wp.title = clean_title;
+                    }
+                    Ok(wp)
+                })();
+                endpoint.post(Request::CatalogImported {
+                    id: id_for_thread,
+                    title: title_for_thread,
+                    result: import_res,
+                });
+            })
+            .context("Start background download worker")?;
+
+        Ok(Some(format!(
+            "Downloading \"{}\" in background…",
+            reply_title
+        )))
+    }
+
+    fn finish_catalog_import(&mut self, id: String, title: String, result: Result<Wallpaper>) {
+        match result {
+            Ok(item) => {
+                if let Err(err) = self.save_import(vec![item], Vec::new()) {
+                    let msg = format!("{err:#}");
+                    log_error(&format!("Catalog import save failed ({id}): {msg}"));
+                    if let Ok(mut list) = self.catalog_downloads.lock()
+                        && let Some(entry) = list.iter_mut().find(|e| e.id == id)
+                    {
+                        entry.state = CatalogDownloadState::Failed { message: msg };
+                    }
+                } else {
+                    append_log(
+                        "daemon.log",
+                        "INFO",
+                        &format!("Downloaded & imported catalog wallpaper \"{title}\" ({id})"),
+                    );
+                    if let Ok(mut list) = self.catalog_downloads.lock() {
+                        list.retain(|entry| entry.id != id);
+                    }
+                }
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                log_error(&format!("Catalog import failed ({id}): {msg}"));
+                if let Ok(mut list) = self.catalog_downloads.lock()
+                    && let Some(entry) = list.iter_mut().find(|e| e.id == id)
+                {
+                    entry.state = CatalogDownloadState::Failed { message: msg };
+                }
+            }
+        }
     }
 
     fn seed_examples(&mut self, items: Vec<Wallpaper>, dir_present: bool) {

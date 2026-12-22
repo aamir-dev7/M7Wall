@@ -262,6 +262,19 @@ pub fn parse_firestore_catalog(json_body: &str, desktop_only: bool) -> Result<Ve
     Ok(items)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DownloadPhase {
+    Progress { done: u64, total: u64 },
+    Verifying,
+}
+
+pub fn load_cached_catalog_stale_ok() -> Option<Vec<CatalogItem>> {
+    let path = catalog_cache_path().ok()?;
+    let raw = fs::read_to_string(path).ok()?;
+    let cache: CatalogCache = serde_json::from_str(&raw).ok()?;
+    Some(cache.items)
+}
+
 pub fn load_cached_catalog() -> Option<Vec<CatalogItem>> {
     let path = catalog_cache_path().ok()?;
     let raw = fs::read_to_string(path).ok()?;
@@ -321,21 +334,30 @@ pub fn fetch_catalog(force_refresh: bool) -> Result<Vec<CatalogItem>> {
     Ok(items)
 }
 
+pub fn read_cached_thumbnail(id: &str) -> Option<Vec<u8>> {
+    if !is_valid_safe_id(id) {
+        return None;
+    }
+    let dir = catalog_thumbs_dir().ok()?;
+    let dest = dir.join(format!("{id}.img"));
+    let meta = fs::metadata(&dest).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_THUMB_BYTES as u64 {
+        let _ = fs::remove_file(&dest);
+        return None;
+    }
+    fs::read(&dest).ok().filter(|bytes| !bytes.is_empty())
+}
+
 pub fn fetch_thumbnail_cached(item: &CatalogItem) -> Option<Vec<u8>> {
     if item.thumb_url.is_empty() || !is_trusted_thumb_url(&item.thumb_url) {
         return None;
     }
+    if let Some(bytes) = read_cached_thumbnail(&item.id) {
+        return Some(bytes);
+    }
     let dir = catalog_thumbs_dir().ok()?;
     let _ = fs::create_dir_all(&dir);
     let dest = dir.join(format!("{}.img", item.id));
-    if let Ok(meta) = fs::metadata(&dest)
-        && meta.is_file()
-        && meta.len() > 0
-        && meta.len() <= MAX_THUMB_BYTES as u64
-        && let Ok(bytes) = fs::read(&dest)
-    {
-        return Some(bytes);
-    }
     let mut bytes = Vec::new();
     stream_https_get(
         &item.thumb_url,
@@ -355,6 +377,17 @@ pub fn download_catalog_item(
     item: &CatalogItem,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf> {
+    download_catalog_item_with_phase(item, |phase| {
+        if let DownloadPhase::Progress { done, total } = phase {
+            on_progress(done, total);
+        }
+    })
+}
+
+pub fn download_catalog_item_with_phase(
+    item: &CatalogItem,
+    mut on_phase: impl FnMut(DownloadPhase),
+) -> Result<PathBuf> {
     if !is_valid_safe_id(&item.id) {
         bail!("Invalid catalog item ID");
     }
@@ -371,11 +404,16 @@ pub fn download_catalog_item(
     fs::create_dir_all(&dir)?;
     let ext = safe_extension_for_item(item);
     let final_path = dir.join(format!("{}.{}", item.id, ext));
-    if final_path.is_file()
-        && updater::sha256_file_cng(&final_path).is_ok_and(|d| d.eq_ignore_ascii_case(&item.sha256))
-    {
-        on_progress(item.size_bytes, item.size_bytes);
-        return Ok(final_path);
+    if final_path.is_file() {
+        on_phase(DownloadPhase::Verifying);
+        if updater::sha256_file_cng(&final_path).is_ok_and(|d| d.eq_ignore_ascii_case(&item.sha256))
+        {
+            on_phase(DownloadPhase::Progress {
+                done: item.size_bytes,
+                total: item.size_bytes,
+            });
+            return Ok(final_path);
+        }
     }
 
     let part_path = dir.join(format!("{}.{}.part", item.id, ext));
@@ -391,13 +429,19 @@ pub fn download_catalog_item(
             &item.download_url,
             MAX_ASSET_BYTES,
             &mut file,
-            |done, total| on_progress(done, total.max(expected)),
+            |done, total| {
+                on_phase(DownloadPhase::Progress {
+                    done,
+                    total: total.max(expected),
+                });
+            },
         )?;
         file.flush()?;
         drop(file);
         if written == 0 {
             bail!("Downloaded file was empty");
         }
+        on_phase(DownloadPhase::Verifying);
         let actual_sha = updater::sha256_file_cng(&part_path)?;
         if !actual_sha.eq_ignore_ascii_case(&item.sha256) {
             bail!("SHA-256 verification failed for {}", item.title);
@@ -619,19 +663,16 @@ fn stream_https_get<W: Write>(
             bail!("File exceeds maximum allowed size");
         }
         let mut total = 0u64;
-        let mut buf = [0u8; 32 * 1024];
+        let mut buf = vec![0u8; 64 * 1024];
         loop {
-            let mut avail = 0u32;
-            unsafe {
-                WinHttpQueryDataAvailable(request.0, &mut avail)?;
-            }
-            if avail == 0 {
-                break;
-            }
-            let want = (avail as usize).min(buf.len());
             let mut read = 0u32;
             unsafe {
-                WinHttpReadData(request.0, buf.as_mut_ptr().cast(), want as u32, &mut read)?;
+                WinHttpReadData(
+                    request.0,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    &mut read,
+                )?;
             }
             if read == 0 {
                 break;

@@ -5,7 +5,8 @@ use eframe::egui::{
     Slider, Stroke, StrokeKind, TextEdit, Ui, Vec2, pos2, vec2,
 };
 use m7wall_shared::{
-    Command, Fps, Scaling, Wallpaper, catalog, config_dir, system_executable, validate_local_file,
+    CatalogDownloadState, Command, Fps, Scaling, Wallpaper, catalog, catalog_item_in_library,
+    config_dir, system_executable, validate_local_file,
 };
 
 use crate::{
@@ -118,13 +119,14 @@ impl Studio {
                 let gap = 10.0;
                 let card_width = (width - 2.0 * gap - 1.0) / 3.0;
                 let preview_height = card_width * 0.5625;
-                let height = preview_height + 92.0;
+                let height = preview_height + 96.0;
                 let items = self.catalog_items.clone();
                 let (allocated, _) = ui.allocate_exact_size(
                     vec2(width, items.len().div_ceil(3) as f32 * (height + gap)),
                     Sense::hover(),
                 );
                 let mut to_download = None;
+                let mut to_dismiss = None;
                 for (index, item) in items.iter().enumerate() {
                     let row = (index / 3) as f32;
                     let col = (index % 3) as f32;
@@ -183,48 +185,206 @@ impl Studio {
                         12.5,
                         TEXT,
                     );
-                    style::clipped_text(
-                        p,
-                        rect(
-                            card.left() + 8.0,
-                            preview.bottom() + 31.0,
-                            card_width - 16.0,
-                            18.0,
-                        ),
-                        &format!(
-                            "{} · {}",
-                            item.resolution,
-                            catalog::format_bytes(item.size_bytes)
-                        ),
-                        11.0,
-                        MUTED,
+
+                    let dl_state = self
+                        .snapshot
+                        .catalog_downloads
+                        .iter()
+                        .find(|entry| entry.id == item.id)
+                        .map(|entry| &entry.state);
+                    let is_starting = self.catalog_starting.contains(&item.id);
+                    let in_library = catalog_item_in_library(
+                        &self.snapshot.config.library,
+                        &item.id,
+                        &item.title,
                     );
 
-                    let in_library = self.snapshot.config.library.iter().any(|w| {
-                        w.title.eq_ignore_ascii_case(&item.title) || w.id.contains(&item.id)
-                    });
+                    let meta_rect = rect(
+                        card.left() + 8.0,
+                        preview.bottom() + 31.0,
+                        card_width - 16.0,
+                        18.0,
+                    );
+                    if let Some(CatalogDownloadState::Failed { message }) = dl_state {
+                        let short = if message.chars().count() > 34 {
+                            let prefix: String = message.chars().take(33).collect();
+                            format!("{prefix}…")
+                        } else {
+                            message.clone()
+                        };
+                        ui.interact(
+                            meta_rect,
+                            ui.scope_id().with(("cat-err", index)),
+                            Sense::hover(),
+                        )
+                        .on_hover_text(message);
+                        style::clipped_text(
+                            ui.painter(),
+                            meta_rect,
+                            &format!("Error: {short}"),
+                            10.5,
+                            Color32::from_rgb(248, 113, 113),
+                        );
+                    } else {
+                        style::clipped_text(
+                            ui.painter(),
+                            meta_rect,
+                            &format!(
+                                "{} · {}",
+                                item.resolution,
+                                catalog::format_bytes(item.size_bytes)
+                            ),
+                            11.0,
+                            MUTED,
+                        );
+                    }
+
                     let btn_rect = rect(
                         card.left() + 8.0,
                         preview.bottom() + 56.0,
                         card_width - 16.0,
-                        27.0,
+                        28.0,
                     );
-                    if let Some((done, total)) = self.catalog_downloads.get(&item.id) {
-                        let pct = if *total > 0 {
-                            ((*done as f32 / *total as f32) * 100.0).clamp(0.0, 100.0)
-                        } else {
-                            0.0
-                        };
-                        let _ = button(ui, btn_rect, &format!("{pct:.0}%"), None, Tone::Neutral);
-                    } else if in_library {
-                        let _ = button(ui, btn_rect, "In Library", None, Tone::Neutral);
+                    if in_library {
+                        let p = ui.painter();
+                        p.rect_filled(
+                            btn_rect,
+                            CornerRadius::same(7),
+                            Color32::from_rgba_unmultiplied(16, 185, 129, 36),
+                        );
+                        p.rect_stroke(
+                            btn_rect,
+                            CornerRadius::same(7),
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(52, 211, 153, 120)),
+                            StrokeKind::Inside,
+                        );
+                        text(
+                            p,
+                            btn_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "✓ Downloaded",
+                            12.0,
+                            Color32::from_rgb(110, 231, 183),
+                        );
+                    } else if let Some(state) = dl_state {
+                        match state {
+                            CatalogDownloadState::Downloading { done, total } => {
+                                let ratio = if *total > 0 {
+                                    (*done as f32 / *total as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let p = ui.painter();
+                                p.rect_filled(
+                                    btn_rect,
+                                    CornerRadius::same(7),
+                                    Color32::from_rgb(33, 27, 52),
+                                );
+                                if ratio > 0.0 {
+                                    let fill = Rect::from_min_size(
+                                        btn_rect.min,
+                                        vec2((btn_rect.width() * ratio).max(6.0), btn_rect.height()),
+                                    );
+                                    p.rect_filled(
+                                        fill,
+                                        CornerRadius::same(7),
+                                        Color32::from_rgb(109, 74, 212),
+                                    );
+                                }
+                                let label = format!("Downloading {:.0}%", ratio * 100.0);
+                                ui.interact(
+                                    btn_rect,
+                                    ui.scope_id().with(("cat-dl", index)),
+                                    Sense::hover(),
+                                )
+                                .on_hover_text(format!(
+                                    "{} / {} — continues in background even if you switch tabs or close Studio",
+                                    catalog::format_bytes(*done),
+                                    catalog::format_bytes(*total),
+                                ));
+                                text(p, btn_rect.center(), Align2::CENTER_CENTER, &label, 12.0, TEXT);
+                            }
+                            CatalogDownloadState::Verifying => {
+                                let p = ui.painter();
+                                p.rect_filled(
+                                    btn_rect,
+                                    CornerRadius::same(7),
+                                    Color32::from_rgb(80, 56, 156),
+                                );
+                                text(
+                                    p,
+                                    btn_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    "Verifying SHA-256…",
+                                    11.5,
+                                    TEXT,
+                                );
+                            }
+                            CatalogDownloadState::Importing => {
+                                let p = ui.painter();
+                                p.rect_filled(
+                                    btn_rect,
+                                    CornerRadius::same(7),
+                                    Color32::from_rgb(47, 89, 130),
+                                );
+                                text(
+                                    p,
+                                    btn_rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    "Adding to Library…",
+                                    11.5,
+                                    TEXT,
+                                );
+                            }
+                            CatalogDownloadState::Failed { .. } => {
+                                let dismiss_w = 28.0;
+                                let retry_rect = rect(
+                                    btn_rect.left(),
+                                    btn_rect.top(),
+                                    (btn_rect.width() - dismiss_w - 6.0).max(60.0),
+                                    btn_rect.height(),
+                                );
+                                let dismiss_rect = rect(
+                                    retry_rect.right() + 6.0,
+                                    btn_rect.top(),
+                                    dismiss_w,
+                                    btn_rect.height(),
+                                );
+                                if button(ui, retry_rect, "Retry", None, Tone::Primary).clicked() {
+                                    to_download = Some(item.clone());
+                                }
+                                if button(ui, dismiss_rect, "×", None, Tone::Neutral)
+                                    .on_hover_text("Dismiss error")
+                                    .clicked()
+                                {
+                                    to_dismiss = Some(item.id.clone());
+                                }
+                            }
+                        }
+                    } else if is_starting {
+                        let p = ui.painter();
+                        p.rect_filled(
+                            btn_rect,
+                            CornerRadius::same(7),
+                            Color32::from_rgb(56, 42, 98),
+                        );
+                        text(
+                            p,
+                            btn_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "Starting…",
+                            12.0,
+                            TEXT,
+                        );
                     } else if button(ui, btn_rect, "Download", None, Tone::Primary).clicked() {
                         to_download = Some(item.clone());
                     }
                 }
+                if let Some(id) = to_dismiss {
+                    self.command(Command::DismissCatalogError(id));
+                }
                 if let Some(item) = to_download {
-                    let ctx = ui.ctx().clone();
-                    self.trigger_catalog_download(item, &ctx);
+                    self.trigger_catalog_download(item);
                 }
             });
     }

@@ -967,12 +967,48 @@ pub struct Telemetry {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum CatalogDownloadState {
+    Downloading { done: u64, total: u64 },
+    Verifying,
+    Importing,
+    Failed { message: String },
+}
+
+impl CatalogDownloadState {
+    pub fn is_active(&self) -> bool {
+        !matches!(self, Self::Failed { .. })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CatalogDownloadEntry {
+    pub id: String,
+    pub title: String,
+    pub state: CatalogDownloadState,
+}
+
+pub fn catalog_item_in_library(library: &[Wallpaper], item_id: &str, item_title: &str) -> bool {
+    library.iter().any(|w| {
+        if w.id.contains(item_id) || w.title.eq_ignore_ascii_case(item_title) {
+            return true;
+        }
+        w.path
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case(item_id))
+    })
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Snapshot {
     pub config: Config,
     pub displays: Vec<Display>,
     pub telemetry: Telemetry,
     pub startup: bool,
+    #[serde(default)]
+    pub catalog_downloads: Vec<CatalogDownloadEntry>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -980,6 +1016,8 @@ pub enum Command {
     Status,
     Apply { id: String, display: String },
     Import(Vec<PathBuf>),
+    DownloadCatalog(catalog::CatalogItem),
+    DismissCatalogError(String),
     Rename { id: String, title: String },
     Favorite(String),
     Remove(String),
@@ -1202,6 +1240,34 @@ mod tests {
         assert_eq!(words.len(), 5);
         assert_eq!(words[0], 0x0723_0203);
         assert_eq!(words[1], 0x0001_0000);
+    }
+
+    #[test]
+    fn catalog_item_in_library_matches_id_title_and_file_stem() {
+        let library = vec![Wallpaper {
+            id: "wall-abc123".into(),
+            title: "sharingan-edit-snapyt-app".into(),
+            kind: Kind::Mp4,
+            path: Some(PathBuf::from(
+                r"C:\Users\Demo\AppData\Local\M7Wall\catalog-downloads\sharingan-edit-snapyt-app.mp4",
+            )),
+            favorite: false,
+            width: 1280,
+            height: 720,
+            fps: Some(30.0),
+            thumbnail: None,
+        }];
+        assert!(catalog_item_in_library(
+            &library,
+            "sharingan-edit-snapyt-app",
+            "Sharingan Edit SnapYT.App"
+        ));
+        assert!(catalog_item_in_library(
+            &library,
+            "other-id",
+            "SHARINGAN-EDIT-SNAPYT-APP"
+        ));
+        assert!(!catalog_item_in_library(&library, "nebula-4k", "Nebula 4K"));
     }
 
     #[test]

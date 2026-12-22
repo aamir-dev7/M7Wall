@@ -6,12 +6,16 @@ mod video_preview;
 mod views;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     os::windows::process::CommandExt,
     path::PathBuf,
     process::{Child, Command as Process, Stdio},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -20,8 +24,9 @@ use eframe::egui::{
     self, Align2, Color32, Context, Image, Rect, Ui, Vec2, ViewportCommand, pos2, vec2,
 };
 use m7wall_shared::{
-    Command, Config, Reply, Snapshot, Wallpaper, append_log, catalog, config_dir, diagnostics,
-    dpi_awareness, send, updater, validate_thumbnail_path,
+    CatalogDownloadState, Command, Config, Reply, Snapshot, Wallpaper, append_log, catalog,
+    catalog_item_in_library, config_dir, diagnostics, dpi_awareness, send, updater,
+    validate_thumbnail_path,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
@@ -606,22 +611,10 @@ enum UpdateEvent {
 }
 
 enum CatalogEvent {
+    Cached(Vec<catalog::CatalogItem>),
     Loaded(Result<Vec<catalog::CatalogItem>, String>),
     Thumb(String, Vec<u8>),
-    Progress {
-        id: String,
-        done: u64,
-        total: u64,
-    },
-    Downloaded {
-        id: String,
-        title: String,
-        path: PathBuf,
-    },
-    DownloadFailed {
-        id: String,
-        message: String,
-    },
+    LibraryThumb(String, Vec<u8>),
 }
 
 struct Studio {
@@ -642,9 +635,11 @@ struct Studio {
     catalog_loaded_once: bool,
     catalog_error: Option<String>,
     catalog_thumbs: HashMap<String, Arc<[u8]>>,
-    catalog_downloads: HashMap<String, (u64, u64)>,
+    catalog_starting: HashSet<String>,
+    library_thumb_loading: HashSet<String>,
     catalog_rx: mpsc::Receiver<CatalogEvent>,
     catalog_tx: mpsc::Sender<CatalogEvent>,
+    fast_poll: Arc<AtomicBool>,
     live: Option<live_preview::Preview>,
     requests: mpsc::Sender<Command>,
     replies: mpsc::Receiver<(bool, anyhow::Result<Reply>)>,
@@ -683,13 +678,33 @@ impl Studio {
         let config = Config::default();
         let (requests, input) = mpsc::channel();
         let (output, replies) = mpsc::channel();
+        let fast_poll = Arc::new(AtomicBool::new(false));
+        let conn_fast_poll = fast_poll.clone();
         let conn_ctx = ctx.clone();
-        thread::spawn(move || connection(input, output, conn_ctx));
+        thread::spawn(move || connection(input, output, conn_fast_poll, conn_ctx));
         let (update_cmds, update_rx) = mpsc::channel();
         let (update_tx, update_events) = mpsc::channel();
         let update_ctx = ctx.clone();
         thread::spawn(move || update_worker(update_rx, update_tx, update_ctx));
         let (catalog_tx, catalog_rx) = mpsc::channel();
+        // Warm cached Discover items & thumbnails off-thread so opening Discover feels instant.
+        let warm_tx = catalog_tx.clone();
+        let warm_ctx = ctx.clone();
+        thread::spawn(move || {
+            if let Some(items) = catalog::load_cached_catalog_stale_ok() {
+                let thumbs_to_send: Vec<(String, Vec<u8>)> = items
+                    .iter()
+                    .filter_map(|item| {
+                        catalog::read_cached_thumbnail(&item.id).map(|b| (item.id.clone(), b))
+                    })
+                    .collect();
+                let _ = warm_tx.send(CatalogEvent::Cached(items));
+                for (id, bytes) in thumbs_to_send {
+                    let _ = warm_tx.send(CatalogEvent::Thumb(id, bytes));
+                }
+                warm_ctx.request_repaint();
+            }
+        });
         Self {
             page: Page::Library,
             filter: Filter::All,
@@ -715,9 +730,11 @@ impl Studio {
             catalog_loaded_once: false,
             catalog_error: None,
             catalog_thumbs: HashMap::new(),
-            catalog_downloads: HashMap::new(),
+            catalog_starting: HashSet::new(),
+            library_thumb_loading: HashSet::new(),
             catalog_rx,
             catalog_tx,
+            fast_poll,
             live: render.map(live_preview::Preview::new),
             requests,
             replies,
@@ -743,50 +760,107 @@ impl Studio {
         self.catalog_error = None;
         let tx = self.catalog_tx.clone();
         let rep = ctx.clone();
+        let existing_thumbs: HashSet<String> = self.catalog_thumbs.keys().cloned().collect();
         thread::spawn(move || {
+            if !force && let Some(cached) = catalog::load_cached_catalog_stale_ok() {
+                for item in &cached {
+                    if !existing_thumbs.contains(&item.id)
+                        && let Some(bytes) = catalog::read_cached_thumbnail(&item.id)
+                    {
+                        let _ = tx.send(CatalogEvent::Thumb(item.id.clone(), bytes));
+                    }
+                }
+                let _ = tx.send(CatalogEvent::Cached(cached));
+                rep.request_repaint();
+            }
             let res = catalog::fetch_catalog(force).map_err(|e| e.to_string());
             let items_for_thumbs = res.as_ref().ok().cloned().unwrap_or_default();
             let _ = tx.send(CatalogEvent::Loaded(res));
             rep.request_repaint();
+
+            // Emit any disk-cached thumbnails immediately before parallel network fetches.
+            let mut missing = VecDeque::new();
             for item in items_for_thumbs {
-                if let Some(bytes) = catalog::fetch_thumbnail_cached(&item) {
+                if let Some(bytes) = catalog::read_cached_thumbnail(&item.id) {
                     let _ = tx.send(CatalogEvent::Thumb(item.id, bytes));
                     rep.request_repaint();
+                } else if !item.thumb_url.is_empty() {
+                    missing.push_back(item);
                 }
+            }
+            let worker_count = missing.len().min(4);
+            if worker_count == 0 {
+                return;
+            }
+            let queue = Arc::new(Mutex::new(missing));
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let q = queue.clone();
+                let t = tx.clone();
+                let r = rep.clone();
+                handles.push(thread::spawn(move || {
+                    loop {
+                        let next = q.lock().ok().and_then(|mut g| g.pop_front());
+                        let Some(item) = next else {
+                            break;
+                        };
+                        if let Some(bytes) = catalog::fetch_thumbnail_cached(&item) {
+                            let _ = t.send(CatalogEvent::Thumb(item.id, bytes));
+                            r.request_repaint();
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
             }
         });
     }
 
-    fn trigger_catalog_download(&mut self, item: catalog::CatalogItem, ctx: &Context) {
-        if self.catalog_downloads.contains_key(&item.id) {
+    fn trigger_catalog_download(&mut self, item: catalog::CatalogItem) {
+        if catalog_item_in_library(&self.snapshot.config.library, &item.id, &item.title) {
             return;
         }
-        self.catalog_downloads
-            .insert(item.id.clone(), (0, item.size_bytes));
+        if self
+            .snapshot
+            .catalog_downloads
+            .iter()
+            .any(|entry| entry.id == item.id && entry.state.is_active())
+            || self.catalog_starting.contains(&item.id)
+        {
+            return;
+        }
+        self.catalog_starting.insert(item.id.clone());
+        self.fast_poll.store(true, Ordering::Release);
+        self.command(Command::DownloadCatalog(item));
+    }
+
+    fn preload_library_thumbs(&mut self, ctx: &Context) {
+        let mut jobs = Vec::new();
+        for item in &self.snapshot.config.library {
+            if self.previews.contains_key(&item.id) || self.library_thumb_loading.contains(&item.id)
+            {
+                continue;
+            }
+            if let Some(path) = item.thumbnail.as_deref() {
+                self.library_thumb_loading.insert(item.id.clone());
+                jobs.push((item.id.clone(), path.to_path_buf()));
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
         let tx = self.catalog_tx.clone();
         let rep = ctx.clone();
         thread::spawn(move || {
-            let id = item.id.clone();
-            let title = item.title.clone();
-            match catalog::download_catalog_item(&item, |done, total| {
-                let _ = tx.send(CatalogEvent::Progress {
-                    id: id.clone(),
-                    done,
-                    total,
-                });
+            for (id, path) in jobs {
+                let bytes = validate_thumbnail_path(&path)
+                    .filter(|p| fs::metadata(p).is_ok_and(|meta| meta.len() <= 10 * 1024 * 1024))
+                    .and_then(|p| fs::read(p).ok())
+                    .unwrap_or_default();
+                let _ = tx.send(CatalogEvent::LibraryThumb(id, bytes));
                 rep.request_repaint();
-            }) {
-                Ok(path) => {
-                    let _ = tx.send(CatalogEvent::Downloaded { id, title, path });
-                }
-                Err(err) => {
-                    let _ = tx.send(CatalogEvent::DownloadFailed {
-                        id,
-                        message: err.to_string(),
-                    });
-                }
             }
-            rep.request_repaint();
         });
     }
 
@@ -926,7 +1000,34 @@ impl Studio {
                     self.connected = true;
                     self.connection_error = None;
                     let auto_update = reply.snapshot.config.auto_update;
+                    let any_active_download = reply
+                        .snapshot
+                        .catalog_downloads
+                        .iter()
+                        .any(|entry| entry.state.is_active());
+                    self.fast_poll.store(any_active_download, Ordering::Release);
+                    self.catalog_starting.retain(|id| {
+                        let in_lib =
+                            self.catalog_items
+                                .iter()
+                                .find(|c| &c.id == id)
+                                .is_some_and(|c| {
+                                    catalog_item_in_library(
+                                        &reply.snapshot.config.library,
+                                        &c.id,
+                                        &c.title,
+                                    )
+                                });
+                        let tracked = reply.snapshot.catalog_downloads.iter().any(|e| &e.id == id);
+                        !in_lib && !tracked
+                    });
+                    if let Some(err) = reply.error.as_deref()
+                        && err.to_lowercase().contains("download")
+                    {
+                        self.catalog_starting.clear();
+                    }
                     self.snapshot = reply.snapshot;
+                    self.preload_library_thumbs(ctx);
                     if !self.diag_sync_sent && self.snapshot.config.diagnostics_enabled {
                         self.diag_sync_sent = true;
                         diagnostics::spawn_background_sync(
@@ -1170,6 +1271,11 @@ impl eframe::App for Studio {
         }
         while let Ok(event) = self.catalog_rx.try_recv() {
             match event {
+                CatalogEvent::Cached(items) => {
+                    if self.catalog_items.is_empty() {
+                        self.catalog_items = items;
+                    }
+                }
                 CatalogEvent::Loaded(Ok(items)) => {
                     self.catalog_loading = false;
                     self.catalog_loaded_once = true;
@@ -1184,22 +1290,9 @@ impl eframe::App for Studio {
                 CatalogEvent::Thumb(id, bytes) => {
                     self.catalog_thumbs.insert(id, Arc::from(bytes));
                 }
-                CatalogEvent::Progress { id, done, total } => {
-                    self.catalog_downloads.insert(id, (done, total));
-                }
-                CatalogEvent::Downloaded { id, title, path } => {
-                    self.catalog_downloads.remove(&id);
-                    self.command(Command::Import(vec![path]));
-                    self.notice = Some((
-                        format!("Downloaded & added \"{title}\" to Library"),
-                        false,
-                        Instant::now(),
-                    ));
-                }
-                CatalogEvent::DownloadFailed { id, message } => {
-                    self.catalog_downloads.remove(&id);
-                    self.notice =
-                        Some((format!("Download failed: {message}"), true, Instant::now()));
+                CatalogEvent::LibraryThumb(id, bytes) => {
+                    self.library_thumb_loading.remove(&id);
+                    self.previews.insert(id, Arc::from(bytes));
                 }
             }
         }
@@ -1277,6 +1370,18 @@ impl eframe::App for Studio {
                 self.page = page;
             }
         }
+        let active_dl: Vec<_> = self
+            .snapshot
+            .catalog_downloads
+            .iter()
+            .filter(|e| e.state.is_active())
+            .collect();
+        let failed_dl_count = self
+            .snapshot
+            .catalog_downloads
+            .iter()
+            .filter(|e| matches!(e.state, CatalogDownloadState::Failed { .. }))
+            .count();
         let settings = rect(
             nav.left() + 9.0,
             nav.bottom() - 48.0,
@@ -1284,6 +1389,70 @@ impl eframe::App for Studio {
             38.0,
         );
         let discord = rect(nav.center().x - 19.0, settings.top() - 53.0, 38.0, 38.0);
+        if self.page != Page::Discover && (!active_dl.is_empty() || failed_dl_count > 0) {
+            let pill = rect(
+                nav.left() + 9.0,
+                discord.top() - 42.0,
+                nav.width() - 18.0,
+                30.0,
+            );
+            let (label, is_err) = if let Some(first) = active_dl.first() {
+                match &first.state {
+                    CatalogDownloadState::Downloading { done, total } => {
+                        let pct = if *total > 0 {
+                            ((*done as f32 / *total as f32) * 100.0).clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        };
+                        (
+                            if active_dl.len() > 1 {
+                                format!("Downloading {} · {pct:.0}%", active_dl.len())
+                            } else {
+                                format!("Downloading · {pct:.0}%")
+                            },
+                            false,
+                        )
+                    }
+                    CatalogDownloadState::Verifying => ("Verifying download…".into(), false),
+                    CatalogDownloadState::Importing => ("Adding to Library…".into(), false),
+                    CatalogDownloadState::Failed { .. } => ("Download failed".into(), true),
+                }
+            } else {
+                (
+                    format!(
+                        "{failed_dl_count} download{} failed",
+                        if failed_dl_count == 1 { "" } else { "s" }
+                    ),
+                    true,
+                )
+            };
+            let bg = if is_err {
+                Color32::from_rgba_unmultiplied(127, 29, 29, 175)
+            } else {
+                Color32::from_rgba_unmultiplied(91, 61, 181, 165)
+            };
+            let resp = nav_ui
+                .interact(
+                    pill,
+                    nav_ui.scope_id().with("bg-dl-pill"),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Open Discover to view download status");
+            nav_ui
+                .painter()
+                .rect_filled(pill, egui::CornerRadius::same(7), bg);
+            style::clipped_text(
+                nav_ui.painter(),
+                pill.shrink2(vec2(8.0, 4.0)),
+                &label,
+                11.0,
+                TEXT,
+            );
+            if resp.clicked() {
+                self.page = Page::Discover;
+            }
+        }
         let discord_response = nav_ui
             .interact(
                 discord,
@@ -1340,6 +1509,7 @@ impl eframe::App for Studio {
 fn connection(
     commands: mpsc::Receiver<Command>,
     replies: mpsc::Sender<(bool, anyhow::Result<Reply>)>,
+    fast_poll: Arc<AtomicBool>,
     ctx: Context,
 ) {
     let mut first = true;
@@ -1350,7 +1520,12 @@ fn connection(
         {
             Ok(command) => command,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                poll_at = Instant::now() + Duration::from_secs(2);
+                let interval = if fast_poll.load(Ordering::Acquire) {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_secs(2)
+                };
+                poll_at = Instant::now() + interval;
                 Command::Status
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
