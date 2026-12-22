@@ -1,8 +1,6 @@
 import { useMemo, useRef, useState } from 'react';
+import { upload } from '@vercel/blob/client';
 import {
-  Check,
-  Copy,
-  ExternalLink,
   Eye,
   EyeOff,
   Film,
@@ -11,11 +9,11 @@ import {
   Smartphone,
   Sparkles,
   Star,
-  Terminal,
   Trash2,
   UploadCloud,
   X,
 } from 'lucide-react';
+import { auth } from '../firebase';
 import {
   CATALOG_KINDS,
   CATALOG_PLATFORMS,
@@ -43,6 +41,7 @@ type FilterTab = 'everything' | 'windows' | 'linux' | 'android' | 'desktop' | 'a
 type KindChoice = 'auto' | CatalogKind;
 
 interface QueuedFile {
+  file: File;
   fileName: string;
   id: string;
   title: string;
@@ -51,14 +50,18 @@ interface QueuedFile {
   resolution: string;
   size_bytes: number;
   sha256: string;
+  thumbBlob: Blob | null;
+  progress: number | null;
 }
 
-const DEVICE_PILLS: { id: CatalogPlatform; label: string; short: string }[] = [
-  { id: 'windows', label: 'Windows', short: 'Win' },
-  { id: 'linux', label: 'Linux', short: 'Linux' },
-  { id: 'android', label: 'Android', short: 'Android' },
-  { id: 'desktop', label: 'Desktop', short: 'PC' },
-  { id: 'all', label: 'All Devices', short: 'All' },
+const VERCEL_BLOB_HOST_REGEX = /^https:\/\/[a-z0-9-]+\.public\.blob\.vercel-storage\.com\/.+$/;
+
+const DEVICE_PILLS: { id: CatalogPlatform; short: string }[] = [
+  { id: 'windows', short: 'Win' },
+  { id: 'linux', short: 'Linux' },
+  { id: 'android', short: 'Android' },
+  { id: 'desktop', short: 'PC' },
+  { id: 'all', short: 'All' },
 ];
 
 const KIND_PILLS: { id: KindChoice; label: string }[] = [
@@ -66,24 +69,6 @@ const KIND_PILLS: { id: KindChoice; label: string }[] = [
   { id: 'video', label: 'Video' },
   { id: 'shader', label: 'Shader' },
 ];
-
-const TAG_STORAGE_KEY = 'm7wall_catalog_tag';
-
-function getSavedTag(): string {
-  try {
-    return window.localStorage.getItem(TAG_STORAGE_KEY) || 'pack-02';
-  } catch {
-    return 'pack-02';
-  }
-}
-
-function saveTag(tag: string) {
-  try {
-    window.localStorage.setItem(TAG_STORAGE_KEY, tag);
-  } catch {
-    // ignore storage errors
-  }
-}
 
 function slugifyId(raw: string): string {
   return raw
@@ -105,6 +90,16 @@ function detectKindFromName(fileName: string): CatalogKind {
   return 'video';
 }
 
+function safeContentType(file: File, kind: CatalogKind): string {
+  if (file.type && file.type.length > 0) return file.type;
+  const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+  if (ext === 'mp4') return 'video/mp4';
+  if (ext === 'webm') return 'video/webm';
+  if (ext === 'mkv') return 'video/x-matroska';
+  if (kind === 'shader') return 'text/plain';
+  return 'application/octet-stream';
+}
+
 async function sha256FileHex(file: File): Promise<string> {
   const buf = await file.arrayBuffer();
   const hash = await crypto.subtle.digest('SHA-256', buf);
@@ -113,43 +108,67 @@ async function sha256FileHex(file: File): Promise<string> {
     .join('');
 }
 
-function detectVideoResolution(file: File): Promise<string> {
+function probeVideoMeta(file: File): Promise<{ resolution: string; thumbBlob: Blob | null }> {
   return new Promise((resolve) => {
     const url = URL.createObjectURL(file);
     const video = document.createElement('video');
     let settled = false;
-    const finish = (value: string) => {
+    const finish = (resolution: string, thumbBlob: Blob | null) => {
       if (settled) return;
       settled = true;
       URL.revokeObjectURL(url);
       video.removeAttribute('src');
       video.load();
-      resolve(value);
+      resolve({ resolution, thumbBlob });
     };
-    const timer = window.setTimeout(() => finish('unknown'), 3500);
+    const timer = window.setTimeout(() => finish('unknown', null), 5000);
     video.preload = 'metadata';
     video.muted = true;
+    video.playsInline = true;
     video.onloadedmetadata = () => {
-      window.clearTimeout(timer);
       const w = video.videoWidth;
       const h = video.videoHeight;
-      if (w > 0 && h > 0 && w <= 99999 && h <= 99999) {
-        finish(`${w}x${h}`);
+      const resolution =
+        w > 0 && h > 0 && w <= 99999 && h <= 99999 ? `${w}x${h}` : 'unknown';
+      const seekTo = Number.isFinite(video.duration) && video.duration > 1 ? Math.min(1, video.duration * 0.25) : 0;
+      if (seekTo > 0) {
+        video.currentTime = seekTo;
       } else {
-        finish('unknown');
+        window.clearTimeout(timer);
+        finish(resolution, null);
       }
+      video.onseeked = () => {
+        window.clearTimeout(timer);
+        try {
+          const maxW = 480;
+          const scale = w > 0 ? Math.min(1, maxW / w) : 1;
+          const cw = Math.max(1, Math.round(w * scale));
+          const ch = Math.max(1, Math.round(h * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = cw;
+          canvas.height = ch;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            finish(resolution, null);
+            return;
+          }
+          ctx.drawImage(video, 0, 0, cw, ch);
+          canvas.toBlob(
+            (blob) => finish(resolution, blob),
+            'image/jpeg',
+            0.78,
+          );
+        } catch {
+          finish(resolution, null);
+        }
+      };
     };
     video.onerror = () => {
       window.clearTimeout(timer);
-      finish('unknown');
+      finish('unknown', null);
     };
     video.src = url;
   });
-}
-
-async function detectResolution(file: File, kind: CatalogKind): Promise<string> {
-  if (kind === 'shader') return '3840x2160';
-  return detectVideoResolution(file);
 }
 
 function matchesFilter(item: CatalogDoc, filter: FilterTab): boolean {
@@ -176,18 +195,16 @@ export function CatalogView({
 }: Props) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Direct publish composer state
+  // Direct Vercel Blob drop & publish state
   const [targetPlatform, setTargetPlatform] = useState<CatalogPlatform>('windows');
   const [kindChoice, setKindChoice] = useState<KindChoice>('auto');
   const [optionalTitle, setOptionalTitle] = useState('');
-  const [releaseTag, setReleaseTag] = useState<string>(getSavedTag);
   const [queue, setQueue] = useState<QueuedFile[]>([]);
   const [dragging, setDragging] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [publishing, setPublishing] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
   const [composerSuccess, setComposerSuccess] = useState<string | null>(null);
-  const [copiedCli, setCopiedCli] = useState(false);
 
   // Grid filter + compact edit modal
   const [filterTab, setFilterTab] = useState<FilterTab>('everything');
@@ -219,9 +236,11 @@ export function CatalogView({
         }
         const detectedKind =
           kindChoice === 'auto' ? detectKindFromName(file.name) : kindChoice;
-        const [sha256, resolution] = await Promise.all([
+        const [sha256, meta] = await Promise.all([
           sha256FileHex(file),
-          detectResolution(file, detectedKind),
+          detectedKind === 'shader'
+            ? Promise.resolve({ resolution: '3840x2160', thumbBlob: null })
+            : probeVideoMeta(file),
         ]);
         const baseTitle = titleFromFileName(file.name);
         const title =
@@ -234,14 +253,17 @@ export function CatalogView({
           `wp-${sha256.slice(0, 8)}`;
 
         added.push({
+          file,
           fileName: file.name,
           id,
           title,
           kind: detectedKind,
           platform: targetPlatform,
-          resolution,
+          resolution: meta.resolution,
           size_bytes: file.size,
           sha256,
+          thumbBlob: meta.thumbBlob,
+          progress: null,
         });
       }
       setQueue((prev) => [...prev, ...added]);
@@ -270,59 +292,89 @@ export function CatalogView({
     }
   }
 
-  function buildUploadCli(): string {
-    const tag = releaseTag.trim() || 'pack-02';
-    const files = queue.map((q) => `"${q.fileName}"`).join(' ');
-    return `gh release create ${tag} --repo aamir-dev7/M7Wall-Wallpapers --title "${tag}" ${files}`;
-  }
-
   async function handlePublishQueue() {
-    const cleanTag = releaseTag.trim() || 'pack-02';
-    if (/[\s/\\?#]/.test(cleanTag)) {
-      setComposerError('Release tag cannot contain spaces or slashes.');
-      return;
-    }
     if (queue.length === 0) return;
-
-    saveTag(cleanTag);
-    const payloads: CatalogInput[] = [];
-    for (let i = 0; i < queue.length; i += 1) {
-      const q = queue[i];
-      const finalTitle =
-        queue.length === 1 && optionalTitle.trim()
-          ? optionalTitle.trim().slice(0, SCHEMA_LIMITS.MAX_CATALOG_TITLE)
-          : q.title;
-      const payload: CatalogInput = {
-        id: queue.length === 1 && optionalTitle.trim() ? slugifyId(finalTitle) || q.id : q.id,
-        title: finalTitle,
-        kind: q.kind,
-        platform: q.platform,
-        resolution: q.resolution || 'unknown',
-        size_bytes: Math.floor(q.size_bytes),
-        sha256: q.sha256.toLowerCase(),
-        download_url: `https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/${cleanTag}/${encodeURIComponent(q.fileName)}`,
-        thumb_url: '',
-        tags: [],
-        featured: false,
-        enabled: true,
-      };
-      const invalid = validateCatalogInput(payload);
-      if (invalid) {
-        setComposerError(`${q.fileName}: ${invalid}`);
-        return;
-      }
-      payloads.push(payload);
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      setComposerError('Please sign in again before publishing.');
+      return;
     }
 
     setComposerError(null);
     setComposerSuccess(null);
     setPublishing(true);
+
     try {
-      for (const payload of payloads) {
+      const idToken = await currentUser.getIdToken(true);
+      let doneCount = 0;
+
+      for (let i = 0; i < queue.length; i += 1) {
+        const q = queue[i];
+        const finalTitle =
+          queue.length === 1 && optionalTitle.trim()
+            ? optionalTitle.trim().slice(0, SCHEMA_LIMITS.MAX_CATALOG_TITLE)
+            : q.title;
+        const finalId =
+          queue.length === 1 && optionalTitle.trim()
+            ? slugifyId(finalTitle) || q.id
+            : q.id;
+        const safeName = q.fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+
+        const uploaded = await upload(`wallpapers/${finalId}/${safeName}`, q.file, {
+          access: 'public',
+          handleUploadUrl: '/api/upload',
+          contentType: safeContentType(q.file, q.kind),
+          headers: { Authorization: `Bearer ${idToken}` },
+          multipart: q.file.size > 16 * 1024 * 1024,
+          onUploadProgress: (evt) => {
+            const pct = Math.max(0, Math.min(100, Math.round(evt.percentage)));
+            setQueue((prev) =>
+              prev.map((entry, idx) => (idx === i ? { ...entry, progress: pct } : entry)),
+            );
+          },
+        });
+
+        let thumbUrl = '';
+        if (q.thumbBlob) {
+          try {
+            const thumbFile = new File([q.thumbBlob], `${finalId}.jpg`, { type: 'image/jpeg' });
+            const thumbUp = await upload(`thumbs/${finalId}.jpg`, thumbFile, {
+              access: 'public',
+              handleUploadUrl: '/api/upload',
+              contentType: 'image/jpeg',
+              headers: { Authorization: `Bearer ${idToken}` },
+            });
+            thumbUrl = thumbUp.url;
+          } catch {
+            // Thumbnail upload failure shouldn't block wallpaper publish
+            thumbUrl = '';
+          }
+        }
+
+        const payload: CatalogInput = {
+          id: finalId,
+          title: finalTitle,
+          kind: q.kind,
+          platform: q.platform,
+          resolution: q.resolution || 'unknown',
+          size_bytes: Math.floor(q.size_bytes),
+          sha256: q.sha256.toLowerCase(),
+          download_url: uploaded.url,
+          thumb_url: thumbUrl,
+          tags: [],
+          featured: false,
+          enabled: true,
+        };
+        const invalid = validateCatalogInput(payload);
+        if (invalid) {
+          throw new Error(`${q.fileName}: ${invalid}`);
+        }
         await onSave(payload, null);
+        doneCount += 1;
       }
+
       setComposerSuccess(
-        `Published ${payloads.length} wallpaper${payloads.length === 1 ? '' : 's'} to ${catalogPlatformLabel(targetPlatform)}.`,
+        `Uploaded & published ${doneCount} wallpaper${doneCount === 1 ? '' : 's'} — live in Discover now!`,
       );
       setQueue([]);
       setOptionalTitle('');
@@ -331,6 +383,29 @@ export function CatalogView({
     } finally {
       setPublishing(false);
     }
+  }
+
+  async function handleDeleteWithBlob(item: CatalogDoc) {
+    if (!window.confirm(`Delete "${item.title}" from catalog & cloud storage?`)) return;
+    const urls = [item.download_url, item.thumb_url].filter((u) =>
+      VERCEL_BLOB_HOST_REGEX.test(u),
+    );
+    if (urls.length > 0 && auth.currentUser) {
+      try {
+        const idToken = await auth.currentUser.getIdToken();
+        await fetch('/api/blob-delete', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({ urls }),
+        });
+      } catch {
+        // Proceed with Firestore doc removal even if blob cleanup fails
+      }
+    }
+    await onDelete(item.id);
   }
 
   function openEdit(item: CatalogDoc) {
@@ -408,33 +483,36 @@ export function CatalogView({
     { id: 'desktop', label: 'Desktop' },
   ];
 
+  const totalStorageMb = useMemo(
+    () =>
+      items
+        .filter((it) => VERCEL_BLOB_HOST_REGEX.test(it.download_url))
+        .reduce((sum, it) => sum + it.size_bytes, 0) /
+      (1024 * 1024),
+    [items],
+  );
+
   return (
     <div className="space-y-6">
-      {/* Premium Direct Drop & Publish Studio */}
-      <section className="relative overflow-hidden rounded-2xl border border-violet-500/20 bg-gradient-to-br from-[#141726] via-[#10131e] to-[#0c0e17] p-5 sm:p-6 shadow-[0_20px_60px_-24px_rgba(124,58,237,0.35)]">
+      {/* Direct Vercel Blob Upload Studio */}
+      <section className="relative overflow-hidden rounded-2xl border border-violet-500/25 bg-gradient-to-br from-[#141726] via-[#10131e] to-[#0c0e17] p-5 sm:p-6 shadow-[0_20px_60px_-24px_rgba(124,58,237,0.35)]">
         <div className="pointer-events-none absolute -top-24 -right-24 h-56 w-56 rounded-full bg-violet-600/15 blur-3xl" />
 
         <div className="relative flex flex-wrap items-start justify-between gap-3 mb-5">
           <div>
             <h2 className="text-lg font-semibold tracking-tight text-white">
-              Quick Publish
+              Direct Publish
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Drop files, pick device, hit publish — resolution &amp; SHA-256 auto-detected.
+              Drop files, pick device, hit publish — uploads directly to cloud storage (no GitHub needed).
             </p>
           </div>
-          <a
-            href="https://github.com/aamir-dev7/M7Wall-Wallpapers/releases"
-            target="_blank"
-            rel="noreferrer"
-            className="h-8 px-3 rounded-lg border border-slate-700/70 bg-slate-900/70 text-[11px] text-slate-300 hover:text-white hover:border-slate-500 inline-flex items-center gap-1.5"
-          >
-            Releases
-            <ExternalLink className="w-3 h-3" />
-          </a>
+          <span className="h-7 px-3 rounded-full border border-slate-700/80 bg-slate-900/80 text-[11px] font-mono text-slate-300 inline-flex items-center">
+            {totalStorageMb.toFixed(1)} MB / 1024 MB used
+          </span>
         </div>
 
-        {/* Minimal Direct Controls */}
+        {/* Minimal Controls */}
         <div className="relative grid grid-cols-1 lg:grid-cols-12 gap-3 mb-4">
           <div className="lg:col-span-5 flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-[#090b12]/90 border border-slate-800/80">
             {DEVICE_PILLS.map((pill) => {
@@ -444,7 +522,7 @@ export function CatalogView({
                   key={pill.id}
                   type="button"
                   onClick={() => selectPlatform(pill.id)}
-                  className={`flex-1 min-w-[60px] h-8 px-2.5 rounded-lg text-[11px] font-medium transition-all cursor-pointer inline-flex items-center justify-center gap-1 ${
+                  className={`flex-1 min-w-[58px] h-8 px-2.5 rounded-lg text-[11px] font-medium transition-all cursor-pointer inline-flex items-center justify-center gap-1 ${
                     active
                       ? 'bg-violet-600 text-white shadow-[0_0_16px_rgba(124,58,237,0.45)]'
                       : 'text-slate-400 hover:text-slate-100'
@@ -483,20 +561,13 @@ export function CatalogView({
             })}
           </div>
 
-          <div className="lg:col-span-4 flex items-center gap-2">
+          <div className="lg:col-span-4">
             <input
               value={optionalTitle}
               onChange={(e) => setOptionalTitle(e.target.value)}
               maxLength={SCHEMA_LIMITS.MAX_CATALOG_TITLE}
-              placeholder="Title (optional — blank = auto)"
-              className="flex-1 h-10 px-3.5 rounded-xl bg-[#090b12]/90 border border-slate-800/80 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-violet-500"
-            />
-            <input
-              value={releaseTag}
-              onChange={(e) => setReleaseTag(e.target.value)}
-              title="GitHub Release Tag"
-              placeholder="pack-02"
-              className="w-24 h-10 px-2.5 rounded-xl bg-[#090b12]/90 border border-slate-800/80 text-[11px] font-mono text-violet-200 text-center focus:outline-none focus:border-violet-500"
+              placeholder="Title (optional — blank = auto from filename)"
+              className="w-full h-10 px-3.5 rounded-xl bg-[#090b12]/90 border border-slate-800/80 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-violet-500"
             />
           </div>
         </div>
@@ -536,90 +607,88 @@ export function CatalogView({
           </div>
           <p className="text-sm font-medium text-slate-100">
             {processing
-              ? 'Detecting resolution & hashing...'
+              ? 'Detecting resolution, thumbnail & SHA-256...'
               : 'Drag & drop wallpapers here, or click to browse'}
           </p>
           <p className="text-[11px] text-slate-500 mt-1">
-            MP4 · WebM · MKV · WGSL · GLSL &nbsp;•&nbsp; Multiple files supported &nbsp;•&nbsp; Max 250 MB
+            MP4 · WebM · MKV · WGSL · GLSL &nbsp;•&nbsp; Multiple files supported &nbsp;•&nbsp; Auto thumbnail &amp; resolution
           </p>
         </div>
 
-        {/* Queued Files Preview */}
+        {/* Queued Files */}
         {queue.length > 0 && (
           <div className="relative mt-4 space-y-2.5">
-            <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+            <div className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
               {queue.map((q, idx) => (
                 <div
                   key={`${q.fileName}-${idx}`}
-                  className="flex items-center justify-between gap-3 rounded-xl border border-slate-800 bg-[#0b0d14]/90 px-3.5 py-2.5"
+                  className="rounded-xl border border-slate-800 bg-[#0b0d14]/90 px-3.5 py-2.5"
                 >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs font-medium text-slate-100 truncate">
-                        {queue.length === 1 && optionalTitle.trim()
-                          ? optionalTitle.trim()
-                          : q.title}
-                      </span>
-                      <span className="px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-500/30 text-[10px] font-medium text-violet-200 shrink-0">
-                        {catalogPlatformLabel(q.platform)}
-                      </span>
-                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono uppercase text-slate-300 shrink-0">
-                        {q.kind}
-                      </span>
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-medium text-slate-100 truncate">
+                          {queue.length === 1 && optionalTitle.trim()
+                            ? optionalTitle.trim()
+                            : q.title}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-500/30 text-[10px] font-medium text-violet-200 shrink-0">
+                          {catalogPlatformLabel(q.platform)}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-slate-800 text-[10px] font-mono uppercase text-slate-300 shrink-0">
+                          {q.kind}
+                        </span>
+                      </div>
+                      <p className="text-[11px] font-mono text-slate-500 truncate mt-0.5">
+                        {q.resolution} · {formatBytes(q.size_bytes)} · {q.fileName}
+                      </p>
                     </div>
-                    <p className="text-[11px] font-mono text-slate-500 truncate mt-0.5">
-                      {q.resolution} · {formatBytes(q.size_bytes)} · {q.fileName}
-                    </p>
+                    {q.progress !== null ? (
+                      <span className="text-[11px] font-mono text-violet-300 shrink-0">
+                        {q.progress}%
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={publishing}
+                        onClick={() => setQueue((prev) => prev.filter((_, i) => i !== idx))}
+                        className="h-7 w-7 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-950/40 inline-flex items-center justify-center shrink-0 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setQueue((prev) => prev.filter((_, i) => i !== idx))}
-                    className="h-7 w-7 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-950/40 inline-flex items-center justify-center shrink-0 cursor-pointer"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
+                  {q.progress !== null && (
+                    <div className="mt-2 h-1 w-full rounded-full bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-r from-violet-500 to-fuchsia-500 transition-all duration-150"
+                        style={{ width: `${q.progress}%` }}
+                      />
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => {
-                  void navigator.clipboard.writeText(buildUploadCli());
-                  setCopiedCli(true);
-                  setTimeout(() => setCopiedCli(false), 1800);
-                }}
-                className="h-9 px-3 rounded-xl border border-slate-700/80 bg-slate-900/70 text-[11px] text-slate-300 hover:text-white inline-flex items-center gap-1.5 cursor-pointer"
+                disabled={publishing}
+                onClick={() => setQueue([])}
+                className="h-9 px-3 rounded-xl text-xs text-slate-400 hover:text-slate-100 disabled:opacity-40 cursor-pointer"
               >
-                {copiedCli ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
-                ) : (
-                  <Terminal className="w-3.5 h-3.5 text-slate-400" />
-                )}
-                {copiedCli ? 'CLI copied!' : 'Copy GitHub upload CLI'}
-                {!copiedCli && <Copy className="w-3 h-3 opacity-60" />}
+                Clear
               </button>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setQueue([])}
-                  className="h-9 px-3 rounded-xl text-xs text-slate-400 hover:text-slate-100 cursor-pointer"
-                >
-                  Clear
-                </button>
-                <button
-                  type="button"
-                  disabled={publishing || processing}
-                  onClick={() => void handlePublishQueue()}
-                  className="h-9 px-5 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 hover:from-violet-500 hover:to-fuchsia-500 text-xs font-semibold text-white shadow-[0_6px_24px_-6px_rgba(124,58,237,0.7)] disabled:opacity-50 cursor-pointer"
-                >
-                  {publishing
-                    ? 'Publishing...'
-                    : `Publish ${queue.length > 1 ? `All (${queue.length})` : 'Now'}`}
-                </button>
-              </div>
+              <button
+                type="button"
+                disabled={publishing || processing}
+                onClick={() => void handlePublishQueue()}
+                className="h-9 px-5 rounded-xl bg-gradient-to-r from-violet-600 to-fuchsia-600 hover:from-violet-500 hover:to-fuchsia-500 text-xs font-semibold text-white shadow-[0_6px_24px_-6px_rgba(124,58,237,0.7)] disabled:opacity-50 cursor-pointer"
+              >
+                {publishing
+                  ? 'Uploading & Publishing...'
+                  : `Upload & Publish ${queue.length > 1 ? `All (${queue.length})` : 'Now'}`}
+              </button>
             </div>
           </div>
         )}
@@ -687,7 +756,7 @@ export function CatalogView({
         <div className="rounded-xl border border-slate-800/80 bg-[#10131e] p-10 text-center space-y-1">
           <p className="text-sm font-medium text-slate-200">Nothing published here yet</p>
           <p className="text-xs text-slate-500">
-            Drop a wallpaper in Quick Publish above to push it live.
+            Drop a wallpaper in Direct Publish above to push it live immediately.
           </p>
         </div>
       ) : (
@@ -777,11 +846,7 @@ export function CatalogView({
                     <button
                       type="button"
                       title="Delete"
-                      onClick={() => {
-                        if (window.confirm(`Delete "${item.title}" from catalog?`)) {
-                          void onDelete(item.id);
-                        }
-                      }}
+                      onClick={() => void handleDeleteWithBlob(item)}
                       className="h-7 w-7 rounded-md border border-slate-700 text-rose-400 hover:bg-rose-950/50 hover:border-rose-800 inline-flex items-center justify-center cursor-pointer"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -851,15 +916,6 @@ export function CatalogView({
                 ))}
               </select>
             </div>
-
-            <input
-              type="url"
-              maxLength={SCHEMA_LIMITS.MAX_CATALOG_URL}
-              value={editForm.thumb_url}
-              onChange={(e) => setEditForm({ ...editForm, thumb_url: e.target.value })}
-              placeholder="Thumbnail URL (optional)"
-              className="w-full h-9 px-3 text-xs font-mono bg-[#0b0d14] border border-slate-800 rounded-lg text-slate-100 focus:outline-none focus:border-violet-500"
-            />
 
             {editError && (
               <p className="text-xs text-rose-400 font-mono break-words">{editError}</p>

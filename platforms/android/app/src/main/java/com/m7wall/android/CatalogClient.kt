@@ -53,14 +53,23 @@ object CatalogClient {
 
     fun isValidSha256(sha: String): Boolean = SHA_REGEX.matches(sha)
 
+    private fun isVercelBlobHost(host: String): Boolean {
+        val lower = host.lowercase()
+        val suffix = ".public.blob.vercel-storage.com"
+        if (!lower.endsWith(suffix)) return false
+        val sub = lower.removeSuffix(suffix)
+        return sub.isNotEmpty() && sub.all { it.isLetterOrDigit() || it == '-' }
+    }
+
     fun isValidDownloadUrl(url: String): Boolean {
-        if (!url.startsWith(DOWNLOAD_PREFIX)) return false
         if (url.contains("..") || url.any { it.isWhitespace() }) return false
         val parsed = runCatching { URL(url) }.getOrNull() ?: return false
-        return parsed.protocol.equals("https", ignoreCase = true) &&
-            parsed.userInfo == null &&
-            (parsed.port == -1 || parsed.port == 443) &&
-            parsed.host.equals("github.com", ignoreCase = true)
+        if (!parsed.protocol.equals("https", ignoreCase = true) ||
+            parsed.userInfo != null ||
+            (parsed.port != -1 && parsed.port != 443)
+        ) return false
+        if (isVercelBlobHost(parsed.host) && parsed.path.length > 1) return true
+        return url.startsWith(DOWNLOAD_PREFIX) && parsed.host.equals("github.com", ignoreCase = true)
     }
 
     fun isValidThumbUrl(url: String): Boolean {
@@ -70,6 +79,7 @@ object CatalogClient {
         if (!parsed.protocol.equals("https", ignoreCase = true)) return false
         if (parsed.userInfo != null) return false
         if (parsed.port != -1 && parsed.port != 443) return false
+        if (isVercelBlobHost(parsed.host) && parsed.path.length > 1) return true
         if (!ALLOWED_HOSTS.any { parsed.host.equals(it, ignoreCase = true) }) return false
         return parsed.path.startsWith(REPO_PATH_PREFIX)
     }
@@ -79,7 +89,7 @@ object CatalogClient {
         return parsed.protocol.equals("https", ignoreCase = true) &&
             parsed.userInfo == null &&
             (parsed.port == -1 || parsed.port == 443) &&
-            ALLOWED_HOSTS.any { parsed.host.equals(it, ignoreCase = true) }
+            (isVercelBlobHost(parsed.host) || ALLOWED_HOSTS.any { parsed.host.equals(it, ignoreCase = true) })
     }
 
     fun safeExtension(item: CatalogItem): String {

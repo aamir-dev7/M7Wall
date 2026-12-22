@@ -103,9 +103,9 @@ export const RELEASE_URL_REGEX =
 export const CATALOG_RESOLUTION_REGEX = /^(unknown|[0-9]{1,5}x[0-9]{1,5})$/;
 export const SHA256_HEX_REGEX = /^[a-f0-9]{64}$/;
 export const CATALOG_DOWNLOAD_URL_REGEX =
-  /^https:\/\/github\.com\/aamir-dev7\/M7Wall-Wallpapers\/releases\/download\/.+$/;
+  /^(https:\/\/github\.com\/aamir-dev7\/M7Wall-Wallpapers\/releases\/download\/.+|https:\/\/[a-z0-9-]+\.public\.blob\.vercel-storage\.com\/.+)$/;
 export const CATALOG_THUMB_URL_REGEX =
-  /^(|https:\/\/github\.com\/aamir-dev7\/M7Wall-Wallpapers\/releases\/download\/.+|https:\/\/raw\.githubusercontent\.com\/aamir-dev7\/M7Wall-Wallpapers\/.+)$/;
+  /^(|https:\/\/github\.com\/aamir-dev7\/M7Wall-Wallpapers\/releases\/download\/.+|https:\/\/raw\.githubusercontent\.com\/aamir-dev7\/M7Wall-Wallpapers\/.+|https:\/\/[a-z0-9-]+\.public\.blob\.vercel-storage\.com\/.+)$/;
 export const CATALOG_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 
 export interface HeartbeatDoc {
@@ -330,11 +330,11 @@ export function validateCatalogInput(input: CatalogInput): string | null {
   }
   const dl = input.download_url.trim();
   if (dl.length > SCHEMA_LIMITS.MAX_CATALOG_URL || !CATALOG_DOWNLOAD_URL_REGEX.test(dl)) {
-    return 'Download URL must point to https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/...';
+    return 'Download URL must point to M7Wall-Wallpapers Releases or Vercel Blob storage.';
   }
   const thumb = input.thumb_url.trim();
   if (thumb.length > SCHEMA_LIMITS.MAX_CATALOG_URL || !CATALOG_THUMB_URL_REGEX.test(thumb)) {
-    return 'Thumbnail URL must be empty or from github.com / raw.githubusercontent.com M7Wall-Wallpapers.';
+    return 'Thumbnail URL must be empty, M7Wall-Wallpapers, or Vercel Blob storage.';
   }
   if (input.tags.length > SCHEMA_LIMITS.MAX_CATALOG_TAGS) {
     return `Maximum ${SCHEMA_LIMITS.MAX_CATALOG_TAGS} tags allowed.`;

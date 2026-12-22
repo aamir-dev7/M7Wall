@@ -160,9 +160,9 @@ service cloud.firestore {
         && data.size_bytes is int && data.size_bytes >= 1 && data.size_bytes <= 262144000
         && isSha256Hex(data.sha256)
         && data.download_url is string && data.download_url.size() <= 300
-        && data.download_url.matches('^https://github\\.com/aamir-dev7/M7Wall-Wallpapers/releases/download/.+$')
+        && data.download_url.matches('^(https://github\\.com/aamir-dev7/M7Wall-Wallpapers/releases/download/.+|https://[a-z0-9-]+\\.public\\.blob\\.vercel-storage\\.com/.+)$')
         && data.thumb_url is string && data.thumb_url.size() <= 300
-        && data.thumb_url.matches('^(|https://github\\.com/aamir-dev7/M7Wall-Wallpapers/releases/download/.+|https://raw\\.githubusercontent\\.com/aamir-dev7/M7Wall-Wallpapers/.+)$')
+        && data.thumb_url.matches('^(|https://github\\.com/aamir-dev7/M7Wall-Wallpapers/releases/download/.+|https://raw\\.githubusercontent\\.com/aamir-dev7/M7Wall-Wallpapers/.+|https://[a-z0-9-]+\\.public\\.blob\\.vercel-storage\\.com/.+)$')
         && data.tags is list && data.tags.size() <= 8
         && data.featured is bool
         && data.enabled is bool

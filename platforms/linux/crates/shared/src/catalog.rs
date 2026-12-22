@@ -79,17 +79,25 @@ fn split_https_host_path(url: &str) -> Option<(&str, &str)> {
     Some((authority, path))
 }
 
-pub fn is_valid_download_url(url: &str) -> bool {
-    if !url.starts_with(DOWNLOAD_PREFIX)
-        || url.contains("..")
-        || url.bytes().any(|b| b.is_ascii_whitespace())
-    {
-        return false;
-    }
-    let Some((host, _)) = split_https_host_path(url) else {
+fn is_vercel_blob_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    let Some(sub) = lower.strip_suffix(".public.blob.vercel-storage.com") else {
         return false;
     };
-    host.eq_ignore_ascii_case("github.com")
+    !sub.is_empty() && sub.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+pub fn is_valid_download_url(url: &str) -> bool {
+    if url.contains("..") || url.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    let Some((host, path)) = split_https_host_path(url) else {
+        return false;
+    };
+    if is_vercel_blob_host(host) && path.len() > 1 {
+        return true;
+    }
+    url.starts_with(DOWNLOAD_PREFIX) && host.eq_ignore_ascii_case("github.com")
 }
 
 pub fn is_valid_thumb_url(url: &str) -> bool {
@@ -102,6 +110,9 @@ pub fn is_valid_thumb_url(url: &str) -> bool {
     let Some((host, path)) = split_https_host_path(url) else {
         return false;
     };
+    if is_vercel_blob_host(host) && path.len() > 1 {
+        return true;
+    }
     ALLOWED_HOSTS.iter().any(|h| host.eq_ignore_ascii_case(h)) && path.starts_with(REPO_PATH_PREFIX)
 }
 
@@ -109,7 +120,7 @@ fn is_trusted_redirect_host(url: &str) -> bool {
     let Some((host, _)) = split_https_host_path(url) else {
         return false;
     };
-    ALLOWED_HOSTS.iter().any(|h| host.eq_ignore_ascii_case(h))
+    is_vercel_blob_host(host) || ALLOWED_HOSTS.iter().any(|h| host.eq_ignore_ascii_case(h))
 }
 
 fn safe_extension(item: &CatalogItem) -> &'static str {

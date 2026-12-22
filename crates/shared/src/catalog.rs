@@ -96,12 +96,36 @@ pub fn is_valid_sha256_hex(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn is_vercel_blob_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    let Some(sub) = lower.strip_suffix(".public.blob.vercel-storage.com") else {
+        return false;
+    };
+    !sub.is_empty() && sub.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 pub fn is_trusted_download_url(url: &str) -> bool {
+    if let Ok((host, port, path)) = split_https_url(url)
+        && port == 443
+        && is_vercel_blob_host(&host)
+        && path.len() > 1
+        && !url.contains("..")
+    {
+        return true;
+    }
     url.starts_with(CATALOG_DOWNLOAD_PREFIX) && host_allowed(url, &ASSET_TRUSTED_HOSTS)
 }
 
 pub fn is_trusted_thumb_url(url: &str) -> bool {
     if url.is_empty() {
+        return true;
+    }
+    if let Ok((host, port, path)) = split_https_url(url)
+        && port == 443
+        && is_vercel_blob_host(&host)
+        && path.len() > 1
+        && !url.contains("..")
+    {
         return true;
     }
     (url.starts_with(CATALOG_DOWNLOAD_PREFIX) || url.starts_with(CATALOG_RAW_PREFIX))
@@ -112,7 +136,8 @@ fn host_allowed(url: &str, allowed: &[&str]) -> bool {
     let Ok((host, port, _)) = split_https_url(url) else {
         return false;
     };
-    port == 443 && allowed.iter().any(|h| host.eq_ignore_ascii_case(h))
+    port == 443
+        && (is_vercel_blob_host(&host) || allowed.iter().any(|h| host.eq_ignore_ascii_case(h)))
 }
 
 fn now_secs() -> u64 {
