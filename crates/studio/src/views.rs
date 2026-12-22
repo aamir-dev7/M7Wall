@@ -134,8 +134,9 @@ impl Studio {
                         allocated.min + vec2(col * (card_width + gap), row * (height + gap)),
                         vec2(card_width, height),
                     );
+                    let mut card_ui = child(ui, card, &item.id);
                     let preview = Rect::from_min_size(card.min, vec2(card_width, preview_height));
-                    let p = ui.painter();
+                    let p = card_ui.painter();
                     style::panel(p, card, 8);
                     p.rect_filled(
                         preview,
@@ -154,10 +155,10 @@ impl Studio {
                         )
                         .corner_radius(CornerRadius::same(7))
                         .fit_to_exact_size(preview.size())
-                        .paint_at(ui, preview);
+                        .paint_at(&card_ui, preview);
                     } else {
                         icon(
-                            ui,
+                            &card_ui,
                             Rect::from_center_size(preview.center(), Vec2::splat(26.0)),
                             if item.kind == "shader" {
                                 "shaders"
@@ -167,12 +168,12 @@ impl Studio {
                         );
                     }
                     let tag_w = tag(
-                        ui,
+                        &mut card_ui,
                         pos2(card.left() + 8.0, preview.bottom() + 7.0),
                         &item.kind.to_uppercase(),
                         9.5,
                     );
-                    let p = ui.painter();
+                    let p = card_ui.painter();
                     style::clipped_text(
                         p,
                         rect(
@@ -212,14 +213,15 @@ impl Studio {
                         } else {
                             message.clone()
                         };
-                        ui.interact(
-                            meta_rect,
-                            ui.scope_id().with(("cat-err", index)),
-                            Sense::hover(),
-                        )
-                        .on_hover_text(message);
+                        card_ui
+                            .interact(
+                                meta_rect,
+                                card_ui.scope_id().with("cat-err"),
+                                Sense::hover(),
+                            )
+                            .on_hover_text(message);
                         style::clipped_text(
-                            ui.painter(),
+                            card_ui.painter(),
                             meta_rect,
                             &format!("Error: {short}"),
                             10.5,
@@ -227,7 +229,7 @@ impl Studio {
                         );
                     } else {
                         style::clipped_text(
-                            ui.painter(),
+                            card_ui.painter(),
                             meta_rect,
                             &format!(
                                 "{} · {}",
@@ -246,7 +248,7 @@ impl Studio {
                         28.0,
                     );
                     if in_library {
-                        let p = ui.painter();
+                        let p = card_ui.painter();
                         p.rect_filled(
                             btn_rect,
                             CornerRadius::same(7),
@@ -274,7 +276,7 @@ impl Studio {
                                 } else {
                                     0.0
                                 };
-                                let p = ui.painter();
+                                let p = card_ui.painter();
                                 p.rect_filled(
                                     btn_rect,
                                     CornerRadius::same(7),
@@ -292,20 +294,21 @@ impl Studio {
                                     );
                                 }
                                 let label = format!("Downloading {:.0}%", ratio * 100.0);
-                                ui.interact(
-                                    btn_rect,
-                                    ui.scope_id().with(("cat-dl", index)),
-                                    Sense::hover(),
-                                )
-                                .on_hover_text(format!(
-                                    "{} / {} — continues in background even if you switch tabs or close Studio",
-                                    catalog::format_bytes(*done),
-                                    catalog::format_bytes(*total),
-                                ));
+                                card_ui
+                                    .interact(
+                                        btn_rect,
+                                        card_ui.scope_id().with("cat-dl"),
+                                        Sense::hover(),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{} / {} — continues in background even if you switch tabs or close Studio",
+                                        catalog::format_bytes(*done),
+                                        catalog::format_bytes(*total),
+                                    ));
                                 text(p, btn_rect.center(), Align2::CENTER_CENTER, &label, 12.0, TEXT);
                             }
                             CatalogDownloadState::Verifying => {
-                                let p = ui.painter();
+                                let p = card_ui.painter();
                                 p.rect_filled(
                                     btn_rect,
                                     CornerRadius::same(7),
@@ -321,7 +324,7 @@ impl Studio {
                                 );
                             }
                             CatalogDownloadState::Importing => {
-                                let p = ui.painter();
+                                let p = card_ui.painter();
                                 p.rect_filled(
                                     btn_rect,
                                     CornerRadius::same(7),
@@ -350,10 +353,12 @@ impl Studio {
                                     dismiss_w,
                                     btn_rect.height(),
                                 );
-                                if button(ui, retry_rect, "Retry", None, Tone::Primary).clicked() {
+                                if button(&mut card_ui, retry_rect, "Retry", None, Tone::Primary)
+                                    .clicked()
+                                {
                                     to_download = Some(item.clone());
                                 }
-                                if button(ui, dismiss_rect, "×", None, Tone::Neutral)
+                                if button(&mut card_ui, dismiss_rect, "×", None, Tone::Neutral)
                                     .on_hover_text("Dismiss error")
                                     .clicked()
                                 {
@@ -362,7 +367,7 @@ impl Studio {
                             }
                         }
                     } else if is_starting {
-                        let p = ui.painter();
+                        let p = card_ui.painter();
                         p.rect_filled(
                             btn_rect,
                             CornerRadius::same(7),
@@ -376,7 +381,9 @@ impl Studio {
                             12.0,
                             TEXT,
                         );
-                    } else if button(ui, btn_rect, "Download", None, Tone::Primary).clicked() {
+                    } else if button(&mut card_ui, btn_rect, "Download", None, Tone::Primary)
+                        .clicked()
+                    {
                         to_download = Some(item.clone());
                     }
                 }

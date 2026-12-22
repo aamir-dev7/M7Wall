@@ -830,6 +830,14 @@ impl Studio {
         {
             return;
         }
+        if !self.connected {
+            self.notice = Some((
+                "Waiting for the wallpaper daemon".into(),
+                true,
+                Instant::now(),
+            ));
+            return;
+        }
         self.catalog_starting.insert(item.id.clone());
         self.fast_poll.store(true, Ordering::Release);
         self.command(Command::DownloadCatalog(item));
