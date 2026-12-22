@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    cell::Cell,
+    cell::{Cell, RefCell},
     fs,
     num::NonZeroIsize,
     path::Path,
@@ -12,8 +12,8 @@ use anyhow::{Context, Result, bail};
 use m7wall_shared::{
     Config, Kind, Scaling, Wallpaper,
     shaders::{
-        MAX_SHADER_BYTES, VERTEX, VERTEX_HLSL, compile_hlsl, find_precompiled_spirv, read_hlsl,
-        uniforms, validate_wgsl_source,
+        ARENA_BUFFER_BYTES, MAX_SHADER_BYTES, VERTEX, VERTEX_HLSL, compile_hlsl,
+        find_precompiled_spirv, read_hlsl, uniforms, uses_arena_buffer, validate_wgsl_source,
     },
     validate_local_file,
 };
@@ -33,17 +33,25 @@ use windows::Win32::{
     },
 };
 
-use crate::{governor, shell::Bounds};
+use crate::{arena, governor, shell::Bounds};
 
 const OCCLUSION_POLL_INTERVAL: Duration = Duration::from_millis(300);
 
 enum Code {
-    Wgsl(String),
-    SpirV(Vec<u32>),
-    Hlsl(String),
+    Wgsl { source: String, uses_arena: bool },
+    SpirV { words: Vec<u32>, uses_arena: bool },
+    Hlsl { source: String, uses_arena: bool },
 }
 
 impl Code {
+    fn uses_arena(&self) -> bool {
+        match self {
+            Self::Wgsl { uses_arena, .. }
+            | Self::SpirV { uses_arena, .. }
+            | Self::Hlsl { uses_arena, .. } => *uses_arena,
+        }
+    }
+
     fn read(item: &Wallpaper, allow_passthrough: bool) -> Result<Self> {
         let path = item
             .path
@@ -53,18 +61,20 @@ impl Code {
         if item.kind == Kind::Wgsl {
             let source = fs::read_to_string(&path).context("Shader file must be valid UTF-8")?;
             validate_wgsl_source(&source)?;
-            return Ok(Self::Wgsl(source));
+            let uses_arena = uses_arena_buffer(&source);
+            return Ok(Self::Wgsl { source, uses_arena });
         }
         let source = read_hlsl(&path)?;
+        let uses_arena = uses_arena_buffer(&source);
         if let Some(words) = find_precompiled_spirv(&path) {
-            return Ok(Self::SpirV(words));
+            return Ok(Self::SpirV { words, uses_arena });
         }
         match compile_hlsl(&path) {
-            Ok(words) => Ok(Self::SpirV(words)),
+            Ok(words) => Ok(Self::SpirV { words, uses_arena }),
             Err(_) if allow_passthrough => {
                 // Universal Windows fallback: compile HLSL in-process via built-in d3dcompiler_47.dll
                 // when no SPIR-V-capable dxc.exe is present on the user's machine.
-                Ok(Self::Hlsl(source))
+                Ok(Self::Hlsl { source, uses_arena })
             }
             Err(dxc_err) => Err(dxc_err),
         }
@@ -144,6 +154,7 @@ impl Gpu {
 pub struct Shader {
     pipeline: RenderPipeline,
     uniforms: Buffer,
+    arena_buffer: Option<Buffer>,
     group: BindGroup,
 }
 
@@ -154,10 +165,11 @@ impl Shader {
             .features()
             .contains(Features::PASSTHROUGH_SHADERS);
         let code = Code::read(item, allow_passthrough)?;
+        let wants_arena = code.uses_arena();
         let d = &gpu.device;
         let errors = d.push_error_scope(ErrorFilter::Validation);
         let (vertex, fragment) = match &code {
-            Code::Wgsl(wgsl) => (
+            Code::Wgsl { source: wgsl, .. } => (
                 d.create_shader_module(ShaderModuleDescriptor {
                     label: Some("Fullscreen triangle"),
                     source: ShaderSource::Wgsl(VERTEX.into()),
@@ -167,7 +179,7 @@ impl Shader {
                     source: ShaderSource::Wgsl(Cow::Borrowed(wgsl)),
                 }),
             ),
-            Code::SpirV(words) => (
+            Code::SpirV { words, .. } => (
                 d.create_shader_module(ShaderModuleDescriptor {
                     label: Some("Fullscreen triangle"),
                     source: ShaderSource::Wgsl(VERTEX.into()),
@@ -177,9 +189,9 @@ impl Shader {
                     source: ShaderSource::SpirV(Cow::Borrowed(words)),
                 }),
             ),
-            Code::Hlsl(hlsl) => {
+            Code::Hlsl { source: hlsl, .. } => {
                 // SAFETY: Both HLSL shaders have been validated (no null bytes / #include) and
-                // match the fixed M7Uniforms cbuffer (b0) and SV_VertexID/TEXCOORD0 signature.
+                // match the fixed M7Uniforms cbuffer (b0), optional M7Arena (b1), and SV_VertexID/TEXCOORD0 signature.
                 unsafe {
                     (
                         d.create_shader_module_passthrough(ShaderModuleDescriptorPassthrough {
@@ -210,26 +222,54 @@ impl Shader {
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let layout = d.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: None,
-            entries: &[BindGroupLayoutEntry {
-                binding: 0,
+        let arena_buffer = wants_arena.then(|| {
+            d.create_buffer(&BufferDescriptor {
+                label: Some("Wallpaper arena state"),
+                size: ARENA_BUFFER_BYTES as u64,
+                usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let mut layout_entries = vec![BindGroupLayoutEntry {
+            binding: 0,
+            visibility: ShaderStages::FRAGMENT,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: BufferSize::new(80),
+            },
+            count: None,
+        }];
+        if wants_arena {
+            layout_entries.push(BindGroupLayoutEntry {
+                binding: 1,
                 visibility: ShaderStages::FRAGMENT,
                 ty: BindingType::Buffer {
                     ty: BufferBindingType::Uniform,
                     has_dynamic_offset: false,
-                    min_binding_size: BufferSize::new(80),
+                    min_binding_size: BufferSize::new(ARENA_BUFFER_BYTES as u64),
                 },
                 count: None,
-            }],
+            });
+        }
+        let layout = d.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: None,
+            entries: &layout_entries,
         });
+        let mut group_entries = vec![BindGroupEntry {
+            binding: 0,
+            resource: uniforms.as_entire_binding(),
+        }];
+        if let Some(buf) = &arena_buffer {
+            group_entries.push(BindGroupEntry {
+                binding: 1,
+                resource: buf.as_entire_binding(),
+            });
+        }
         let group = d.create_bind_group(&BindGroupDescriptor {
             label: None,
             layout: &layout,
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: uniforms.as_entire_binding(),
-            }],
+            entries: &group_entries,
         });
         let pipeline_layout = d.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: None,
@@ -263,13 +303,24 @@ impl Shader {
         Ok(Self {
             pipeline,
             uniforms,
+            arena_buffer,
             group,
         })
     }
 
-    fn draw(&self, gpu: &Gpu, target: &Texture, data: [f32; 20], encoder: &mut CommandEncoder) {
+    fn draw(
+        &self,
+        gpu: &Gpu,
+        target: &Texture,
+        data: [f32; 20],
+        arena_data: Option<&arena::ArenaUniforms>,
+        encoder: &mut CommandEncoder,
+    ) {
         gpu.queue
             .write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&data));
+        if let (Some(buf), Some(state)) = (&self.arena_buffer, arena_data) {
+            gpu.queue.write_buffer(buf, 0, bytemuck::bytes_of(state));
+        }
         let view = target.create_view(&TextureViewDescriptor::default());
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -300,6 +351,7 @@ pub struct DesktopShader {
     origin: [i32; 2],
     window_size: [u32; 2],
     occlusion: Cell<(Instant, bool)>,
+    arena: Option<RefCell<(arena::Arena, Instant)>>,
 }
 
 fn client_dimensions(hwnd: HWND, fallback: Bounds) -> (u32, u32) {
@@ -408,6 +460,10 @@ impl DesktopShader {
         surface_config.present_mode = PresentMode::Fifo;
         surface.configure(&gpu.device, &surface_config);
         let shader = Shader::new(&gpu, item, surface_config.format)?;
+        let arena = shader
+            .arena_buffer
+            .is_some()
+            .then(|| RefCell::new((arena::Arena::new(), Instant::now())));
         let desktop = Self {
             hwnd: hwnd_raw,
             surface,
@@ -419,6 +475,7 @@ impl DesktopShader {
             origin: [bounds.x, bounds.y],
             window_size: [bounds.width.max(1), bounds.height.max(1)],
             occlusion: Cell::new((Instant::now() - OCCLUSION_POLL_INTERVAL, false)),
+            arena,
         };
         // Present frame 0 before ShowWindow so newly attached surfaces never flash blank.
         desktop.draw_inner(&Config::default(), [0.0; 4], false)?;
@@ -460,6 +517,13 @@ impl DesktopShader {
         };
         let (w, h) = (self.surface_config.width, self.surface_config.height);
         let mouse = cursor_uniform(self.origin, self.window_size);
+        let arena_data = self.arena.as_ref().map(|cell| {
+            let mut guard = cell.borrow_mut();
+            let now = Instant::now();
+            let dt = now.saturating_duration_since(guard.1).as_secs_f32();
+            guard.1 = now;
+            guard.0.step(dt, w as f32 / h.max(1) as f32, mouse)
+        });
         let data = uniforms(
             [w, h],
             self.started.elapsed().as_secs_f32() * config.shader_speed,
@@ -470,8 +534,13 @@ impl DesktopShader {
             self.source_aspect,
         );
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        self.shader
-            .draw(&self.gpu, &frame.texture, data, &mut encoder);
+        self.shader.draw(
+            &self.gpu,
+            &frame.texture,
+            data,
+            arena_data.as_ref(),
+            &mut encoder,
+        );
         self.gpu.queue.submit([encoder.finish()]);
         self.gpu.queue.present(frame);
         Ok(())
@@ -526,18 +595,23 @@ pub fn thumbnail(item: &Wallpaper, path: &Path) -> Result<()> {
         mapped_at_creation: false,
     });
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    let demo_arena = shader
+        .arena_buffer
+        .is_some()
+        .then(arena::Arena::demo_uniforms);
     shader.draw(
         &gpu,
         &texture,
         uniforms(
             [W, H],
-            0.65,
+            2.4,
             [255; 3],
-            [0.0; 4],
-            [0.0; 4],
+            [0.35, 0.25, 0.2, 0.3],
+            [0.62, 0.56, 1.0, 1.0],
             Scaling::Fill,
             16.0 / 9.0,
         ),
+        demo_arena.as_ref(),
         &mut encoder,
     );
     encoder.copy_texture_to_buffer(

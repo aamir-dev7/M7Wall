@@ -1192,6 +1192,13 @@ mod tests {
         assert!(shaders::validate_hlsl_source("  #include \"C:/secret.txt\"").is_err());
         assert!(shaders::validate_hlsl_source("float4 x;\0").is_err());
         assert!(shaders::validate_hlsl_source("   ").is_err());
+        assert_eq!(shaders::ARENA_BUFFER_BYTES, 1040);
+        assert!(!shaders::uses_arena_buffer(
+            "cbuffer M7Uniforms : register(b0) { float4 v; };"
+        ));
+        assert!(shaders::uses_arena_buffer(
+            "cbuffer M7Arena : register(b1) { float4 hero; };"
+        ));
     }
 
     #[test]

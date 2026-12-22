@@ -10,7 +10,15 @@ use anyhow::{Context, Result, bail};
 use crate::Scaling;
 
 pub const MAX_SHADER_BYTES: u64 = 512 * 1024;
+/// Byte size of the optional `M7Arena` (`register(b1)`) constant buffer (65 float4s).
+pub const ARENA_BUFFER_BYTES: usize = 65 * 16;
 const SPIRV_MAGIC: u32 = 0x0723_0203;
+
+/// Returns `true` when an HLSL/WGSL shader opts into the daemon's interactive
+/// `M7Arena` (`register(b1)`) state buffer.
+pub fn uses_arena_buffer(source: &str) -> bool {
+    source.contains("M7Arena") || source.contains("register(b1)")
+}
 
 pub const VERTEX: &str = r"
 struct Varyings {

@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod arena;
 mod audio;
 mod governor;
 mod proxy;
@@ -210,7 +211,33 @@ fn run() -> Result<()> {
                 }
             }
         })?;
-    let needs_seed = !config.seeded_examples || config_missing;
+    let bundled_examples_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("shaders").join("examples")));
+    let has_ronin = config.library.iter().any(|item| {
+        item.path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("ronin_storm.hlsl"))
+    });
+    let has_stale_examples = bundled_examples_dir.as_deref().is_some_and(|dir| {
+        let dir_lc = dir.to_string_lossy().to_ascii_lowercase();
+        config.library.iter().any(|item| {
+            item.path.as_deref().is_some_and(|p| {
+                let p_lc = p.to_string_lossy().to_ascii_lowercase();
+                p_lc.starts_with(&dir_lc)
+                    && [
+                        "anime_multiverse.hlsl",
+                        "nebula_drift.hlsl",
+                        "synthwave_grid.hlsl",
+                    ]
+                    .iter()
+                    .any(|old| p_lc.ends_with(old))
+            })
+        })
+    });
+    let needs_seed = !config.seeded_examples || config_missing || !has_ronin || has_stale_examples;
     let existing_paths: HashSet<String> = config
         .library
         .iter()
@@ -1320,6 +1347,45 @@ impl Daemon {
             return;
         }
         let mut config = self.config.clone();
+        // Prune retired bundled shaders only from our own app examples directory
+        // (never touch user-imported shaders located elsewhere).
+        if let Some(examples_dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("shaders").join("examples")))
+        {
+            let dir_lc = examples_dir.to_string_lossy().to_ascii_lowercase();
+            let retired = [
+                "anime_multiverse.hlsl",
+                "nebula_drift.hlsl",
+                "synthwave_grid.hlsl",
+            ];
+            let mut removed_thumbs = Vec::new();
+            config.library.retain(|item| {
+                let Some(path) = item.path.as_deref() else {
+                    return true;
+                };
+                let p_lc = path.to_string_lossy().to_ascii_lowercase();
+                let is_retired =
+                    p_lc.starts_with(&dir_lc) && retired.iter().any(|old| p_lc.ends_with(old));
+                if is_retired {
+                    if let Some(thumb) = &item.thumbnail {
+                        removed_thumbs.push(thumb.clone());
+                    }
+                    if config.current == item.id {
+                        config.current.clear();
+                    }
+                    config.assignments.retain(|_, v| v != &item.id);
+                    false
+                } else {
+                    true
+                }
+            });
+            for thumb in removed_thumbs {
+                if let Some(safe) = validate_thumbnail_path(&thumb) {
+                    let _ = fs::remove_file(safe);
+                }
+            }
+        }
         let mut accepted = Vec::new();
         for item in items {
             if library_contains_path(&config.library, item.path.as_deref()) {
@@ -1338,6 +1404,7 @@ impl Daemon {
             return;
         }
         self.config = config;
+        self.refresh();
     }
 }
 
@@ -1420,11 +1487,7 @@ fn import_files(paths: Vec<PathBuf>) -> Result<(Vec<Wallpaper>, Vec<String>)> {
 }
 
 fn seed_example_items(existing_paths: &HashSet<String>) -> Option<(Vec<Wallpaper>, bool)> {
-    const EXAMPLES: [&str; 3] = [
-        "anime_multiverse.hlsl",
-        "nebula_drift.hlsl",
-        "synthwave_grid.hlsl",
-    ];
+    const EXAMPLES: [&str; 1] = ["ronin_storm.hlsl"];
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let examples_dir = exe_dir.join("shaders").join("examples");
     if !examples_dir.is_dir() {
