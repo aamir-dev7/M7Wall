@@ -379,11 +379,11 @@ fn surface_render_size(
     let h = height.clamp(1, max_dim);
     // Vulkan and OpenGL swapchains render 1:1 into the window without stretching,
     // so only cap when DXGI_SCALING_STRETCH (DX12) handles upscale cleanly, and
-    // keep 1080p native on non-4K monitors to prevent half/corner-clipped output.
+    // keep 1080p native on discrete GPUs while capping lite/iGPUs to 720p.
     if backend != Backend::Dx12 || (!lite && w <= 1920 && h <= 1080) {
         return (w, h);
     }
-    let (max_w, max_h) = if lite { (1920, 1080) } else { (2560, 1440) };
+    let (max_w, max_h) = if lite { (1280, 720) } else { (2560, 1440) };
     let max_w = max_w.min(max_dim);
     let max_h = max_h.min(max_dim);
     if w <= max_w && h <= max_h {

@@ -591,6 +591,7 @@ struct Daemon {
     was_held: bool,
     endpoint: Endpoint,
     catalog_downloads: Arc<Mutex<Vec<CatalogDownloadEntry>>>,
+    shared_gpu: Option<Arc<shader::Gpu>>,
 }
 
 impl Daemon {
@@ -625,6 +626,7 @@ impl Daemon {
             was_held: false,
             endpoint,
             catalog_downloads: Arc::new(Mutex::new(Vec::new())),
+            shared_gpu: None,
         }
     }
 
@@ -659,7 +661,12 @@ impl Daemon {
         if self.engine.is_none()
             && (changed || layout_changed || self.retry.is_none_or(|at| Instant::now() >= at))
         {
-            match Engine::new(&self.config, &self.display_list, self.hwnd) {
+            match Engine::new(
+                &self.config,
+                &self.display_list,
+                self.hwnd,
+                &mut self.shared_gpu,
+            ) {
                 Ok(mut engine) => {
                     self.queue_proxy_jobs(engine.take_proxy_jobs());
                     self.engine = Some(engine);
@@ -669,6 +676,11 @@ impl Daemon {
                 }
                 Err(error) => {
                     let detail = format!("{error:#}");
+                    if detail.to_ascii_lowercase().contains("lost")
+                        || detail.to_ascii_lowercase().contains("device")
+                    {
+                        self.shared_gpu = None;
+                    }
                     if self.error.as_ref() != Some(&detail) {
                         log_error(&detail);
                     }
@@ -746,7 +758,12 @@ impl Daemon {
             return;
         }
 
-        match Engine::new(&self.config, &self.display_list, self.hwnd) {
+        match Engine::new(
+            &self.config,
+            &self.display_list,
+            self.hwnd,
+            &mut self.shared_gpu,
+        ) {
             Ok(mut engine) => {
                 self.queue_proxy_jobs(engine.take_proxy_jobs());
                 self.engine = Some(engine);
@@ -1123,7 +1140,8 @@ impl Daemon {
         };
         let mut replacement_jobs = Vec::new();
         let replacement = if rebuild && !config.paused && config.has_selection(&self.display_list) {
-            let mut engine = Engine::new(&config, &self.display_list, self.hwnd)?;
+            let mut engine =
+                Engine::new(&config, &self.display_list, self.hwnd, &mut self.shared_gpu)?;
             replacement_jobs = engine.take_proxy_jobs();
             Some(engine)
         } else {
@@ -1642,7 +1660,12 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(config: &Config, displays: &[Display], host: HWND) -> Result<Self> {
+    fn new(
+        config: &Config,
+        displays: &[Display],
+        host: HWND,
+        shared_gpu: &mut Option<Arc<shader::Gpu>>,
+    ) -> Result<Self> {
         let slot = shell::ensure_desktop_slot()?;
         let slot_desc = match slot {
             shell::DesktopSlot::WorkerW(_) => "WorkerW",
@@ -1666,22 +1689,13 @@ impl Engine {
         let lite = video::dedicated_vram_mb().is_some_and(|mb| mb < 2048);
         let mut layers = Vec::new();
         let mut proxy_jobs = Vec::new();
-        let mut shared_gpu: Option<Arc<shader::Gpu>> = None;
         if config.scaling == Scaling::Span {
             let bounds = shell::span(displays).context("No connected display")?;
             let item = config
                 .wallpaper(&config.current)
                 .context("No wallpaper selected")?;
-            let (layer, job) = Self::layer(
-                host,
-                slot,
-                bounds,
-                config,
-                item,
-                true,
-                lite,
-                &mut shared_gpu,
-            )?;
+            let (layer, job) =
+                Self::layer(host, slot, bounds, config, item, true, lite, shared_gpu)?;
             layers.push(layer);
             proxy_jobs.extend(job);
         } else {
@@ -1697,7 +1711,7 @@ impl Engine {
                         item,
                         audio,
                         lite,
-                        &mut shared_gpu,
+                        shared_gpu,
                     )?;
                     layers.push(layer);
                     proxy_jobs.extend(job);
