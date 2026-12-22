@@ -94,7 +94,27 @@ object VideoOptimizer {
     }
 
     // Transcodes oversized/high-fps videos to a clean H.264 silent MP4 proxy capped at targetW x targetH @ targetFps.
+    // Retries once with 16-pixel macroblock alignment for older Qualcomm Android 9 OMX encoders.
     fun optimizeToMp4(
+        srcFile: File,
+        outFile: File,
+        targetW: Int,
+        targetH: Int,
+        targetFps: Int,
+        rotationDegrees: Int,
+    ): Boolean {
+        if (optimizeToMp4Once(srcFile, outFile, targetW, targetH, targetFps, rotationDegrees)) {
+            return true
+        }
+        val alignedW = (targetW / 16) * 16
+        val alignedH = (targetH / 16) * 16
+        if (alignedW >= 128 && alignedH >= 128 && (alignedW != targetW || alignedH != targetH)) {
+            return optimizeToMp4Once(srcFile, outFile, alignedW, alignedH, targetFps.coerceAtMost(30), rotationDegrees)
+        }
+        return false
+    }
+
+    private fun optimizeToMp4Once(
         srcFile: File,
         outFile: File,
         targetW: Int,

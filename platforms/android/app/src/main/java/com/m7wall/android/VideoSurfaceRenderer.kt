@@ -11,6 +11,7 @@ import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import java.io.File
+import java.io.FileInputStream
 
 // MediaPlayer -> SurfaceTexture (OES) zero-copy video wallpaper renderer.
 class VideoSurfaceRenderer(private val context: Context) {
@@ -41,6 +42,12 @@ class VideoSurfaceRenderer(private val context: Context) {
     private var paused = false
 
     var lastError: String? = null
+        private set
+
+    var lastErrorWhat: Int = 0
+        private set
+
+    var lastErrorExtra: Int = 0
         private set
 
     fun init() {
@@ -125,6 +132,8 @@ class VideoSurfaceRenderer(private val context: Context) {
         stopPlayer()
         activeSource = source
         lastError = null
+        lastErrorWhat = 0
+        lastErrorExtra = 0
         prepared = false
         seekingToStart = false
         lastFrameNanos = System.nanoTime()
@@ -133,15 +142,20 @@ class VideoSurfaceRenderer(private val context: Context) {
         Log.d(tag, "prepare source=$source rotation=$videoRotationDegrees")
         try {
             val mp = MediaPlayer().apply {
-                setSurface(targetSurface)
+                // Set data source BEFORE attaching Surface (required order for older
+                // Android 9 / SDK 28 Qualcomm NuPlayer/OMX decoders to avoid -22 EINVAL).
                 if (source.startsWith("content://") || source.startsWith("file://")) {
                     setDataSource(context, Uri.parse(source))
                 } else {
                     val file = File(source)
                     if (!file.isFile) throw IllegalStateException("Video file unavailable")
-                    setDataSource(file.absolutePath)
+                    FileInputStream(file).use { fis ->
+                        setDataSource(fis.fd)
+                    }
                 }
-                // Live wallpapers are strictly silent.
+                setSurface(targetSurface)
+                // Live wallpapers are strictly silent (avoid deselectTrack/trackInfo which
+                // triggers MEDIA_ERROR_UNKNOWN 1/-22 on older Qualcomm Android 9 builds).
                 setVolume(0f, 0f)
                 // Completion -> seekTo(0) -> OnSeekComplete -> start() avoids decoder stalls on loops.
                 setOnSeekCompleteListener { player ->
@@ -179,7 +193,9 @@ class VideoSurfaceRenderer(private val context: Context) {
                     if (mediaPlayer !== player) return@setOnErrorListener true
                     Log.e(tag, "MediaPlayer error what=$what extra=$extra")
                     prepared = false
-                    lastError = "Video decoder error ($what/$extra)"
+                    lastErrorWhat = what
+                    lastErrorExtra = extra
+                    lastError = formatDecoderError(what, extra)
                     true
                 }
                 setOnPreparedListener { player ->
@@ -191,15 +207,7 @@ class VideoSurfaceRenderer(private val context: Context) {
                         this@VideoSurfaceRenderer.videoWidth = player.videoWidth
                         this@VideoSurfaceRenderer.videoHeight = player.videoHeight
                     }
-                    // Keep wallpapers silent and avoid holding audio tracks on media-capable players.
                     runCatching { player.setVolume(0f, 0f) }
-                    runCatching {
-                        player.trackInfo.forEachIndexed { index, info ->
-                            if (info.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) {
-                                runCatching { player.deselectTrack(index) }
-                            }
-                        }
-                    }
                     if (!paused) {
                         runCatching {
                             player.start()
@@ -345,6 +353,18 @@ class VideoSurfaceRenderer(private val context: Context) {
     }
 
     companion object {
+        internal fun formatDecoderError(what: Int, extra: Int): String = when {
+            what == MediaPlayer.MEDIA_ERROR_SERVER_DIED ->
+                "Media server restarted ($what/$extra) — try a 720p H.264 clip"
+            extra == -22 ->
+                "Unsupported video codec or resolution ($what/$extra) — re-encode to 720p H.264"
+            extra == MediaPlayer.MEDIA_ERROR_UNSUPPORTED ->
+                "Unsupported video format ($what/$extra)"
+            extra == MediaPlayer.MEDIA_ERROR_MALFORMED ->
+                "Corrupted or unreadable video stream ($what/$extra)"
+            else -> "Video decoder error ($what/$extra)"
+        }
+
         private const val VIDEO_VERT = """#version 300 es
 precision highp float;
 uniform mat4 uTexMatrix;

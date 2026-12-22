@@ -106,4 +106,11 @@ class WallpaperStoreTest {
         assertTrue(WallpaperStore.shouldOptimizeVideo(1280, 720, 1280, isLowEnd = true, fps = 60f))
         assertFalse(WallpaperStore.shouldOptimizeVideo(1280, 720, 1280, isLowEnd = true, fps = 30f))
     }
+
+    @Test
+    fun formatsAndroid9QualcommDecoderErrorsClearly() {
+        assertTrue(VideoSurfaceRenderer.formatDecoderError(100, 1).contains("100/1"))
+        assertTrue(VideoSurfaceRenderer.formatDecoderError(1, -22).contains("720p H.264"))
+        assertTrue(VideoSurfaceRenderer.formatDecoderError(1, -1004).contains("Video decoder error"))
+    }
 }

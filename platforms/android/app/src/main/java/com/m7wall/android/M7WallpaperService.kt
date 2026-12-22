@@ -350,15 +350,18 @@ class M7WallpaperService : WallpaperService() {
                             }
                             videoRetryAt = System.nanoTime() + 1_500_000_000L
                         }
-                        if (vidErr != null && System.nanoTime() >= videoRetryAt) {
-                            // A decoder can fail on screen-off/on or codec pressure;
-                            // rebuild the pipeline and keep retrying (capped backoff)
-                            // so the wallpaper never stays stopped.
+                        if (vidErr != null && videoRetryCount < 3 && System.nanoTime() >= videoRetryAt) {
+                            // Rebuild the pipeline up to 3 times with backoff so transient
+                            // media server restarts recover without hammering OMX/mediaserver
+                            // endlessly on incompatible codecs (e.g. Android 9 1/-22 EINVAL).
                             videoRetryCount++
-                            val backoff = minOf(60_000_000_000L, 2_000_000_000L * videoRetryCount)
+                            val backoff = minOf(15_000_000_000L, 2_500_000_000L * videoRetryCount)
                             videoRetryAt = System.nanoTime() + backoff
+                            lastVideoError = null
                             source?.let { videoRenderer.recover(it, active.rotationDegrees) }
-                        } else if (vidErr == null && videoRenderer.isStalled(frameStart, 4_500_000_000L)) {
+                        } else if (vidErr == null && videoRetryCount < 3 &&
+                            videoRenderer.isStalled(frameStart, 4_500_000_000L)
+                        ) {
                             // Watchdog: decoder stopped delivering frames silently — recover automatically.
                             videoRetryCount++
                             videoRenderer.resetFrameWatchdog(frameStart)
