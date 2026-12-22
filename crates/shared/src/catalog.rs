@@ -15,15 +15,7 @@ use crate::{config_dir, updater};
 const FIRESTORE_HOST: &str = "firestore.googleapis.com";
 const DEFAULT_FIREBASE_PROJECT_ID: &str = "gen-lang-client-0098076593";
 const DEFAULT_FIREBASE_DATABASE_ID: &str = "ai-studio-m7wall-c805aa1d-496c-4277-bc4b-68d054047366";
-const CATALOG_DOWNLOAD_PREFIX: &str =
-    "https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/";
-const CATALOG_RAW_PREFIX: &str = "https://raw.githubusercontent.com/aamir-dev7/M7Wall-Wallpapers/";
-const ASSET_TRUSTED_HOSTS: [&str; 4] = [
-    "github.com",
-    "raw.githubusercontent.com",
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com",
-];
+const ASSET_TRUSTED_HOSTS: [&str; 0] = [];
 
 const MAX_CATALOG_JSON_BYTES: usize = 512 * 1024;
 const MAX_THUMB_BYTES: usize = 5 * 1024 * 1024;
@@ -105,39 +97,27 @@ fn is_vercel_blob_host(host: &str) -> bool {
 }
 
 pub fn is_trusted_download_url(url: &str) -> bool {
-    if let Ok((host, port, path)) = split_https_url(url)
-        && port == 443
-        && is_vercel_blob_host(&host)
-        && path.len() > 1
-        && !url.contains("..")
-    {
-        return true;
-    }
-    url.starts_with(CATALOG_DOWNLOAD_PREFIX) && host_allowed(url, &ASSET_TRUSTED_HOSTS)
+    let Ok((host, port, path)) = split_https_url(url) else {
+        return false;
+    };
+    port == 443 && is_vercel_blob_host(&host) && path.len() > 1 && !url.contains("..")
 }
 
 pub fn is_trusted_thumb_url(url: &str) -> bool {
     if url.is_empty() {
         return true;
     }
-    if let Ok((host, port, path)) = split_https_url(url)
-        && port == 443
-        && is_vercel_blob_host(&host)
-        && path.len() > 1
-        && !url.contains("..")
-    {
-        return true;
-    }
-    (url.starts_with(CATALOG_DOWNLOAD_PREFIX) || url.starts_with(CATALOG_RAW_PREFIX))
-        && host_allowed(url, &ASSET_TRUSTED_HOSTS)
+    let Ok((host, port, path)) = split_https_url(url) else {
+        return false;
+    };
+    port == 443 && is_vercel_blob_host(&host) && path.len() > 1 && !url.contains("..")
 }
 
-fn host_allowed(url: &str, allowed: &[&str]) -> bool {
+fn host_allowed(url: &str, _allowed: &[&str]) -> bool {
     let Ok((host, port, _)) = split_https_url(url) else {
         return false;
     };
-    port == 443
-        && (is_vercel_blob_host(&host) || allowed.iter().any(|h| host.eq_ignore_ascii_case(h)))
+    port == 443 && is_vercel_blob_host(&host)
 }
 
 fn now_secs() -> u64 {
@@ -755,17 +735,18 @@ mod tests {
     #[test]
     fn validates_catalog_urls_and_rejects_untrusted() {
         assert!(is_trusted_download_url(
+            "https://nlmlzrhabu8e3fid.public.blob.vercel-storage.com/wallpapers/demo/clip.mp4"
+        ));
+        assert!(!is_trusted_download_url(
+            "http://nlmlzrhabu8e3fid.public.blob.vercel-storage.com/wallpapers/demo/clip.mp4"
+        ));
+        assert!(!is_trusted_download_url(
             "https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/pack-01/clip.mp4"
         ));
-        assert!(!is_trusted_download_url(
-            "http://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/pack-01/clip.mp4"
-        ));
-        assert!(!is_trusted_download_url(
-            "https://evil.example/M7Wall-Wallpapers/releases/download/pack-01/clip.mp4"
-        ));
+        assert!(!is_trusted_download_url("https://evil.example/clip.mp4"));
         assert!(is_trusted_thumb_url(""));
         assert!(is_trusted_thumb_url(
-            "https://raw.githubusercontent.com/aamir-dev7/M7Wall-Wallpapers/main/thumbs/a.jpg"
+            "https://nlmlzrhabu8e3fid.public.blob.vercel-storage.com/thumbs/a.jpg"
         ));
         assert!(!is_trusted_thumb_url("https://evil.example/thumb.jpg"));
     }
@@ -784,7 +765,7 @@ mod tests {
                         "resolution": { "stringValue": "1920x1080" },
                         "size_bytes": { "integerValue": "2048" },
                         "sha256": { "stringValue": digest },
-                        "download_url": { "stringValue": "https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/pack-01/cobalt.wgsl" },
+                        "download_url": { "stringValue": "https://nlmlzrhabu8e3fid.public.blob.vercel-storage.com/wallpapers/cobalt/cobalt.wgsl" },
                         "thumb_url": { "stringValue": "" },
                         "featured": { "booleanValue": true },
                         "enabled": { "booleanValue": true }
@@ -798,7 +779,7 @@ mod tests {
                         "platform": { "stringValue": "mobile" },
                         "size_bytes": { "integerValue": "2048" },
                         "sha256": { "stringValue": digest },
-                        "download_url": { "stringValue": "https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/pack-01/m.mp4" },
+                        "download_url": { "stringValue": "https://nlmlzrhabu8e3fid.public.blob.vercel-storage.com/wallpapers/m/m.mp4" },
                         "enabled": { "booleanValue": true }
                     }
                 }

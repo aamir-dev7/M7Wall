@@ -15,15 +15,6 @@ use crate::{APP_VERSION, config_dir};
 const FIRESTORE_HOST: &str = "firestore.googleapis.com";
 const PROJECT_ID: &str = "gen-lang-client-0098076593";
 const DATABASE_ID: &str = "ai-studio-m7wall-c805aa1d-496c-4277-bc4b-68d054047366";
-pub const DOWNLOAD_PREFIX: &str =
-    "https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/";
-const REPO_PATH_PREFIX: &str = "/aamir-dev7/M7Wall-Wallpapers/";
-const ALLOWED_HOSTS: [&str; 4] = [
-    "github.com",
-    "raw.githubusercontent.com",
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com",
-];
 const CACHE_TTL_SECS: u64 = 15 * 60;
 const MAX_QUERY_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_THUMB_BYTES: u64 = 4 * 1024 * 1024;
@@ -94,10 +85,7 @@ pub fn is_valid_download_url(url: &str) -> bool {
     let Some((host, path)) = split_https_host_path(url) else {
         return false;
     };
-    if is_vercel_blob_host(host) && path.len() > 1 {
-        return true;
-    }
-    url.starts_with(DOWNLOAD_PREFIX) && host.eq_ignore_ascii_case("github.com")
+    is_vercel_blob_host(host) && path.len() > 1
 }
 
 pub fn is_valid_thumb_url(url: &str) -> bool {
@@ -110,17 +98,14 @@ pub fn is_valid_thumb_url(url: &str) -> bool {
     let Some((host, path)) = split_https_host_path(url) else {
         return false;
     };
-    if is_vercel_blob_host(host) && path.len() > 1 {
-        return true;
-    }
-    ALLOWED_HOSTS.iter().any(|h| host.eq_ignore_ascii_case(h)) && path.starts_with(REPO_PATH_PREFIX)
+    is_vercel_blob_host(host) && path.len() > 1
 }
 
 fn is_trusted_redirect_host(url: &str) -> bool {
     let Some((host, _)) = split_https_host_path(url) else {
         return false;
     };
-    is_vercel_blob_host(host) || ALLOWED_HOSTS.iter().any(|h| host.eq_ignore_ascii_case(h))
+    is_vercel_blob_host(host)
 }
 
 fn safe_extension(item: &CatalogItem) -> &'static str {
@@ -491,17 +476,18 @@ mod tests {
     #[test]
     fn validates_catalog_urls_and_rejects_untrusted() {
         assert!(is_valid_download_url(
+            "https://nlmlzrhabu8e3fid.public.blob.vercel-storage.com/wallpapers/a/a.wgsl"
+        ));
+        assert!(!is_valid_download_url(
+            "http://nlmlzrhabu8e3fid.public.blob.vercel-storage.com/wallpapers/a/a.wgsl"
+        ));
+        assert!(!is_valid_download_url(
             "https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/pack-01/a.wgsl"
         ));
-        assert!(!is_valid_download_url(
-            "http://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/pack-01/a.wgsl"
-        ));
-        assert!(!is_valid_download_url(
-            "https://evil.example.com/aamir-dev7/M7Wall-Wallpapers/releases/download/pack-01/a.wgsl"
-        ));
+        assert!(!is_valid_download_url("https://evil.example.com/a.wgsl"));
         assert!(is_valid_thumb_url(""));
         assert!(is_valid_thumb_url(
-            "https://raw.githubusercontent.com/aamir-dev7/M7Wall-Wallpapers/main/t.jpg"
+            "https://nlmlzrhabu8e3fid.public.blob.vercel-storage.com/thumbs/t.jpg"
         ));
         assert!(!is_valid_thumb_url("https://evil.example.com/t.jpg"));
     }
@@ -518,10 +504,10 @@ mod tests {
                     "title": {{"stringValue": "Aurora"}},
                     "kind": {{"stringValue": "shader"}},
                     "platform": {{"stringValue": "desktop"}},
-                    "resolution": {{"stringValue": "4K"}},
+                    "resolution": {{"stringValue": "3840x2160"}},
                     "size_bytes": {{"integerValue": "1024"}},
                     "sha256": {{"stringValue": "{sha}"}},
-                    "download_url": {{"stringValue": "https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/pack-01/aurora.wgsl"}},
+                    "download_url": {{"stringValue": "https://nlmlzrhabu8e3fid.public.blob.vercel-storage.com/wallpapers/aurora/aurora.wgsl"}},
                     "thumb_url": {{"stringValue": ""}},
                     "featured": {{"booleanValue": true}},
                     "enabled": {{"booleanValue": true}}
@@ -537,7 +523,7 @@ mod tests {
                     "platform": {{"stringValue": "mobile"}},
                     "size_bytes": {{"integerValue": "2048"}},
                     "sha256": {{"stringValue": "{sha}"}},
-                    "download_url": {{"stringValue": "https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/pack-01/p.mp4"}},
+                    "download_url": {{"stringValue": "https://nlmlzrhabu8e3fid.public.blob.vercel-storage.com/wallpapers/p/p.mp4"}},
                     "enabled": {{"booleanValue": true}}
                   }}
                 }}

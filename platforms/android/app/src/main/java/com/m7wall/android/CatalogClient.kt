@@ -68,8 +68,7 @@ object CatalogClient {
             parsed.userInfo != null ||
             (parsed.port != -1 && parsed.port != 443)
         ) return false
-        if (isVercelBlobHost(parsed.host) && parsed.path.length > 1) return true
-        return url.startsWith(DOWNLOAD_PREFIX) && parsed.host.equals("github.com", ignoreCase = true)
+        return isVercelBlobHost(parsed.host) && parsed.path.length > 1
     }
 
     fun isValidThumbUrl(url: String): Boolean {
@@ -79,9 +78,7 @@ object CatalogClient {
         if (!parsed.protocol.equals("https", ignoreCase = true)) return false
         if (parsed.userInfo != null) return false
         if (parsed.port != -1 && parsed.port != 443) return false
-        if (isVercelBlobHost(parsed.host) && parsed.path.length > 1) return true
-        if (!ALLOWED_HOSTS.any { parsed.host.equals(it, ignoreCase = true) }) return false
-        return parsed.path.startsWith(REPO_PATH_PREFIX)
+        return isVercelBlobHost(parsed.host) && parsed.path.length > 1
     }
 
     private fun isTrustedRedirectHost(url: String): Boolean {
@@ -89,7 +86,7 @@ object CatalogClient {
         return parsed.protocol.equals("https", ignoreCase = true) &&
             parsed.userInfo == null &&
             (parsed.port == -1 || parsed.port == 443) &&
-            (isVercelBlobHost(parsed.host) || ALLOWED_HOSTS.any { parsed.host.equals(it, ignoreCase = true) })
+            isVercelBlobHost(parsed.host)
     }
 
     fun safeExtension(item: CatalogItem): String {

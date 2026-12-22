@@ -10,16 +10,16 @@ class CatalogClientTest {
     @Test
     fun validatesUrlsAndRejectsUntrusted() {
         val okDownload =
-            "https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/pack-01/neon.mp4"
+            "https://nlmlzrhabu8e3fid.public.blob.vercel-storage.com/wallpapers/neon/neon.mp4"
         assertTrue(CatalogClient.isValidDownloadUrl(okDownload))
-        assertFalse(CatalogClient.isValidDownloadUrl("http://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/pack-01/neon.mp4"))
-        assertFalse(CatalogClient.isValidDownloadUrl("https://evil.example.com/aamir-dev7/M7Wall-Wallpapers/releases/download/pack-01/neon.mp4"))
-        assertFalse(CatalogClient.isValidDownloadUrl("https://github.com/other/repo/releases/download/pack-01/neon.mp4"))
-        assertFalse(CatalogClient.isValidDownloadUrl("https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/pack-01/../neon.mp4"))
+        assertFalse(CatalogClient.isValidDownloadUrl("http://nlmlzrhabu8e3fid.public.blob.vercel-storage.com/wallpapers/neon/neon.mp4"))
+        assertFalse(CatalogClient.isValidDownloadUrl("https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/pack-01/neon.mp4"))
+        assertFalse(CatalogClient.isValidDownloadUrl("https://evil.example.com/neon.mp4"))
+        assertFalse(CatalogClient.isValidDownloadUrl("https://nlmlzrhabu8e3fid.public.blob.vercel-storage.com/wallpapers/../neon.mp4"))
 
         assertTrue(CatalogClient.isValidThumbUrl(""))
-        assertTrue(CatalogClient.isValidThumbUrl("https://raw.githubusercontent.com/aamir-dev7/M7Wall-Wallpapers/main/thumb.jpg"))
-        assertFalse(CatalogClient.isValidThumbUrl("https://evil.example.com/aamir-dev7/M7Wall-Wallpapers/thumb.jpg"))
+        assertTrue(CatalogClient.isValidThumbUrl("https://nlmlzrhabu8e3fid.public.blob.vercel-storage.com/thumbs/neon.jpg"))
+        assertFalse(CatalogClient.isValidThumbUrl("https://evil.example.com/thumb.jpg"))
     }
 
     @Test
@@ -37,7 +37,7 @@ class CatalogClientTest {
                     "resolution": {"stringValue": "1080x1920"},
                     "size_bytes": {"integerValue": "2048"},
                     "sha256": {"stringValue": "$sha"},
-                    "download_url": {"stringValue": "https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/pack-01/neon.mp4"},
+                    "download_url": {"stringValue": "https://nlmlzrhabu8e3fid.public.blob.vercel-storage.com/wallpapers/neon/neon.mp4"},
                     "thumb_url": {"stringValue": ""},
                     "featured": {"booleanValue": true},
                     "enabled": {"booleanValue": true}
@@ -51,10 +51,10 @@ class CatalogClientTest {
                     "title": {"stringValue": "Desktop Only"},
                     "kind": {"stringValue": "shader"},
                     "platform": {"stringValue": "desktop"},
-                    "resolution": {"stringValue": "4K"},
+                    "resolution": {"stringValue": "3840x2160"},
                     "size_bytes": {"integerValue": "1024"},
                     "sha256": {"stringValue": "$sha"},
-                    "download_url": {"stringValue": "https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/pack-01/d.wgsl"},
+                    "download_url": {"stringValue": "https://nlmlzrhabu8e3fid.public.blob.vercel-storage.com/wallpapers/d/d.wgsl"},
                     "enabled": {"booleanValue": true}
                   }
                 }
@@ -68,7 +68,7 @@ class CatalogClientTest {
                     "platform": {"stringValue": "all"},
                     "size_bytes": {"integerValue": "1024"},
                     "sha256": {"stringValue": "$sha"},
-                    "download_url": {"stringValue": "https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/pack-01/h.mp4"},
+                    "download_url": {"stringValue": "https://nlmlzrhabu8e3fid.public.blob.vercel-storage.com/wallpapers/h/h.mp4"},
                     "enabled": {"booleanValue": false}
                   }
                 }
