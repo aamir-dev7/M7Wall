@@ -214,12 +214,19 @@ fn run() -> Result<()> {
     let bundled_examples_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("shaders").join("examples")));
-    let has_ronin = config.library.iter().any(|item| {
-        item.path
-            .as_deref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("ronin_storm.hlsl"))
+    let bundled_names = [
+        "ronin_storm.hlsl",
+        "void_singularity.hlsl",
+        "koi_eclipse.hlsl",
+    ];
+    let has_all_bundled = bundled_names.iter().all(|target| {
+        config.library.iter().any(|item| {
+            item.path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(target))
+        })
     });
     let has_stale_examples = bundled_examples_dir.as_deref().is_some_and(|dir| {
         let dir_lc = dir.to_string_lossy().to_ascii_lowercase();
@@ -237,7 +244,8 @@ fn run() -> Result<()> {
             })
         })
     });
-    let needs_seed = !config.seeded_examples || config_missing || !has_ronin || has_stale_examples;
+    let needs_seed =
+        !config.seeded_examples || config_missing || !has_all_bundled || has_stale_examples;
     let existing_paths: HashSet<String> = config
         .library
         .iter()
@@ -1487,7 +1495,11 @@ fn import_files(paths: Vec<PathBuf>) -> Result<(Vec<Wallpaper>, Vec<String>)> {
 }
 
 fn seed_example_items(existing_paths: &HashSet<String>) -> Option<(Vec<Wallpaper>, bool)> {
-    const EXAMPLES: [&str; 1] = ["ronin_storm.hlsl"];
+    const EXAMPLES: [&str; 3] = [
+        "ronin_storm.hlsl",
+        "void_singularity.hlsl",
+        "koi_eclipse.hlsl",
+    ];
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let examples_dir = exe_dir.join("shaders").join("examples");
     if !examples_dir.is_dir() {

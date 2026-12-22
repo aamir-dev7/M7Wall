@@ -151,7 +151,7 @@ foreach ($name in @("LICENSE", "THIRD-PARTY-NOTICES.txt")) {
     $baseFiles[$name] = (Resolve-Path -LiteralPath (Join-Path $root $name)).Path
 }
 
-$exampleShaders = @("ronin_storm")
+$exampleShaders = @("ronin_storm", "void_singularity", "koi_eclipse")
 foreach ($name in $exampleShaders) {
     $baseFiles["shaders\examples\$name.hlsl"] = (Resolve-Path -LiteralPath (Join-Path $root "assets\shaders\$name.hlsl")).Path
 }

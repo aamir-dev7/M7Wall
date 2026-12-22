@@ -501,7 +501,7 @@ impl Arena {
         } else if self.idle_time > 3.2
             && self.slash_cooldown <= 0.0
             && let Some((_, ex, ey, dist)) = nearest_threat
-            && dist < 0.175
+            && dist < 0.245
         {
             self.execute_slash((ey - self.hero_y).atan2(ex - self.hero_x), 2.0, false);
             self.slash_cooldown = 0.42;
@@ -583,9 +583,9 @@ impl Arena {
                     enemy.dir_x = dx / dist;
                     enemy.dir_y = dy / dist;
                     let keep_out = if enemy.state == EnemyState::Brute {
-                        0.095
+                        0.215
                     } else {
-                        0.075
+                        0.18
                     };
                     if dist > keep_out {
                         let speed_boost = 1.0 + self.frenzy * 0.42;
@@ -593,10 +593,42 @@ impl Arena {
                         enemy.y += enemy.dir_y * enemy.speed * speed_boost * world_dt;
                     } else {
                         // Gentle circling/telegraph pulse near the samurai.
-                        enemy.x += -enemy.dir_y * enemy.speed * 0.35 * world_dt;
-                        enemy.y += enemy.dir_x * enemy.speed * 0.35 * world_dt;
-                        enemy.flash = enemy.flash.max((self.sim_time * 10.0).sin() * 0.5 + 0.5);
+                        enemy.x += -enemy.dir_y * enemy.speed * 0.45 * world_dt;
+                        enemy.y += enemy.dir_x * enemy.speed * 0.45 * world_dt;
+                        enemy.flash = enemy.flash.max((self.sim_time * 8.0).sin() * 0.5 + 0.5);
                     }
+                }
+            }
+        }
+
+        // Keep alive enemies cleanly separated so 360° waves never clump into a blob.
+        for i in 0..MAX_ENEMIES {
+            if !matches!(
+                self.enemies[i].state,
+                EnemyState::Runner | EnemyState::Brute
+            ) {
+                continue;
+            }
+            for j in (i + 1)..MAX_ENEMIES {
+                if !matches!(
+                    self.enemies[j].state,
+                    EnemyState::Runner | EnemyState::Brute
+                ) {
+                    continue;
+                }
+                let dx = self.enemies[i].x - self.enemies[j].x;
+                let dy = self.enemies[i].y - self.enemies[j].y;
+                let d2 = dx * dx + dy * dy;
+                let min_d = 0.165;
+                if d2 < min_d * min_d {
+                    let d = d2.sqrt().max(1e-4);
+                    let push = (min_d - d) * 0.5 * (world_dt * 12.0).min(1.0);
+                    let nx = dx / d;
+                    let ny = dy / d;
+                    self.enemies[i].x += nx * push;
+                    self.enemies[i].y += ny * push;
+                    self.enemies[j].x -= nx * push;
+                    self.enemies[j].y -= ny * push;
                 }
             }
         }
