@@ -41,10 +41,14 @@ use windows::{
     core::{BOOL, PWSTR},
 };
 
-/// Never step below 5 FPS at a 30 FPS base.
-const FLOOR: f32 = 1.0 / 6.0;
+/// Never step below half framerate so UHD/HD wallpapers never collapse into a slideshow.
+const FLOOR: f32 = 0.5;
 /// Throttle Win32/DWM/power polling to avoid CPU spikes in tight message loops.
 const HOLD_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Ignore transient GPU/frame spikes right after exiting a fullscreen game.
+const RESUME_GRACE: Duration = Duration::from_secs(4);
+/// Consecutive stressed intervals required before stepping FPS down.
+const STRESSED_STREAK_TO_DROP: u8 = 2;
 
 pub struct Governor {
     /// Multiplier applied to the configured FPS; 1.0 is the full rate.
@@ -52,6 +56,8 @@ pub struct Governor {
     #[allow(clippy::option_option)]
     last_adjust: Option<Instant>,
     last_hold_check: Option<Instant>,
+    resume_grace_until: Option<Instant>,
+    stressed_streak: u8,
     /// True while a fullscreen app is holding the wallpaper.
     pub fullscreen: bool,
     /// True while battery state is holding the wallpaper.
@@ -70,6 +76,8 @@ impl Governor {
             scale: 1.0,
             last_adjust: Some(Instant::now()),
             last_hold_check: None,
+            resume_grace_until: None,
+            stressed_streak: 0,
             fullscreen: false,
             battery: false,
         }
@@ -80,25 +88,55 @@ impl Governor {
         self.scale
     }
 
-    // Adjust FPS scale based on GPU load and frame time.
+    /// Reset FPS throttling and arm a short grace window after exiting a
+    /// fullscreen game or battery saver hold so teardown spikes never cause lag.
+    pub fn on_resume(&mut self, now: Instant) {
+        self.scale = 1.0;
+        self.stressed_streak = 0;
+        self.last_adjust = Some(now);
+        self.resume_grace_until = Some(now + RESUME_GRACE);
+    }
+
+    // Adjust FPS scale based on 3D render GPU load and frame time.
     pub fn feed(&mut self, gpu_busy: Option<f64>, frame_cost: Duration, frame_period: Duration) {
-        let Some(last) = self.last_adjust else {
-            self.last_adjust = Some(Instant::now());
-            return;
-        };
-        if last.elapsed() < Duration::from_secs(2) {
+        let now = Instant::now();
+        self.feed_at(now, gpu_busy, frame_cost, frame_period);
+    }
+
+    fn feed_at(
+        &mut self,
+        now: Instant,
+        gpu_busy: Option<f64>,
+        frame_cost: Duration,
+        frame_period: Duration,
+    ) {
+        if self.resume_grace_until.is_some_and(|until| now < until) {
+            self.stressed_streak = 0;
             return;
         }
-        // `gpu_busy` is this daemon's own GPU engine utilization; anything above
-        // 45% for a background wallpaper is excessive.
-        let stressed = gpu_busy.is_some_and(|gpu| gpu > 45.0) || frame_cost > frame_period * 2;
-        let idle = gpu_busy.is_none_or(|gpu| gpu < 20.0) && frame_cost < frame_period;
-        if stressed && self.scale > FLOOR {
-            self.scale = (self.scale / 2.0).max(FLOOR);
-            self.last_adjust = Some(Instant::now());
-        } else if idle && self.scale < 1.0 && last.elapsed() >= Duration::from_secs(5) {
-            self.scale = (self.scale * 2.0).min(1.0);
-            self.last_adjust = Some(Instant::now());
+        let Some(last) = self.last_adjust else {
+            self.last_adjust = Some(now);
+            return;
+        };
+        if now.duration_since(last) < Duration::from_secs(2) {
+            return;
+        }
+        // `gpu_busy` is strictly 3D/render utilization for this daemon (VideoDecode excluded).
+        let stressed = gpu_busy.is_some_and(|gpu| gpu > 55.0) || frame_cost > frame_period * 2;
+        let idle = gpu_busy.is_none_or(|gpu| gpu < 25.0) && frame_cost < frame_period;
+        if stressed {
+            self.stressed_streak = self.stressed_streak.saturating_add(1);
+            if self.stressed_streak >= STRESSED_STREAK_TO_DROP && self.scale > FLOOR {
+                self.scale = (self.scale / 2.0).max(FLOOR);
+                self.stressed_streak = 0;
+                self.last_adjust = Some(now);
+            }
+        } else {
+            self.stressed_streak = 0;
+            if idle && self.scale < 1.0 && now.duration_since(last) >= Duration::from_secs(4) {
+                self.scale = (self.scale * 2.0).min(1.0);
+                self.last_adjust = Some(now);
+            }
         }
     }
 
@@ -411,5 +449,61 @@ fn battery_saver_on() -> bool {
         // Only hold when Windows Battery/Energy Saver is actually active (SystemStatusFlag bit 0),
         // not merely whenever a laptop is unplugged from AC power.
         status.BatteryFlag != 255 && (status.SystemStatusFlag & 1) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_resets_scale_and_ignores_transient_spikes() {
+        let mut gov = Governor::new();
+        let t0 = Instant::now();
+        gov.last_adjust = Some(t0);
+        gov.scale = FLOOR;
+        gov.on_resume(t0);
+        assert_eq!(gov.scale(), 1.0);
+
+        // Inside 4s grace window: heavy spike must NOT throttle FPS.
+        gov.feed_at(
+            t0 + Duration::from_secs(2),
+            Some(95.0),
+            Duration::from_millis(80),
+            Duration::from_millis(16),
+        );
+        assert_eq!(gov.scale(), 1.0);
+
+        // After grace window: requires 2 consecutive stressed windows to step down.
+        let t1 = t0 + Duration::from_secs(5);
+        gov.feed_at(
+            t1,
+            Some(80.0),
+            Duration::from_millis(50),
+            Duration::from_millis(16),
+        );
+        assert_eq!(gov.scale(), 1.0);
+        gov.feed_at(
+            t1 + Duration::from_secs(1),
+            Some(80.0),
+            Duration::from_millis(50),
+            Duration::from_millis(16),
+        );
+        assert_eq!(gov.scale(), 0.5);
+
+        // Floor prevents collapsing below 0.5x FPS.
+        gov.feed_at(
+            t1 + Duration::from_secs(4),
+            Some(99.0),
+            Duration::from_millis(90),
+            Duration::from_millis(16),
+        );
+        gov.feed_at(
+            t1 + Duration::from_secs(5),
+            Some(99.0),
+            Duration::from_millis(90),
+            Duration::from_millis(16),
+        );
+        assert_eq!(gov.scale(), 0.5);
     }
 }

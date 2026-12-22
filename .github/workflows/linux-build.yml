@@ -19,7 +19,9 @@ permissions:
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    # Build on Ubuntu 22.04 (glibc 2.35) so .deb and AppImage run across
+    # Ubuntu 22.04/24.04, Debian 12+, Linux Mint 21+, Pop!_OS, Fedora, and Arch.
+    runs-on: ubuntu-22.04
     defaults:
       run:
         working-directory: platforms/linux
@@ -89,3 +91,26 @@ jobs:
           files: platforms/linux/dist/*
           generate_release_notes: true
           prerelease: true
+          body: |
+            ## M7Wallpaper Linux ${{ github.ref_name }}
+
+            Built on **Ubuntu 22.04 (glibc 2.35)** for broad compatibility across Ubuntu 22.04/24.04, Debian 12+, Linux Mint 21+, Pop!_OS, Fedora, and Arch.
+
+            ### Install (Ubuntu / Debian / Mint / Pop!_OS)
+            ```bash
+            sudo apt install ./m7wall_*_amd64.deb
+            ```
+
+            ### Run AppImage (All Distros)
+            ```bash
+            chmod +x M7Wallpaper-*-x86_64.AppImage
+            ./M7Wallpaper-*-x86_64.AppImage
+            ```
+            If your distro lacks `libfuse2`:
+            ```bash
+            ./M7Wallpaper-*-x86_64.AppImage --appimage-extract-and-run
+            ```
+
+            **Notes**:
+            - For video wallpapers, install `ffmpeg`: `sudo apt install ffmpeg`.
+            - GNOME Wayland does not expose `wlr-layer-shell`; use **GNOME on X11**, KDE Plasma, Hyprland, or Sway for desktop-layer wallpapers.

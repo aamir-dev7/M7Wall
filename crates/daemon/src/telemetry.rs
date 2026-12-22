@@ -22,6 +22,7 @@ pub struct Sampler {
     counters: Option<Counters>,
     counters_attempted: bool,
     values: Telemetry,
+    render_gpu: Option<f64>,
 }
 
 impl Sampler {
@@ -32,14 +33,25 @@ impl Sampler {
             counters: None,
             counters_attempted: false,
             values: Telemetry::default(),
+            render_gpu: None,
         }
+    }
+
+    /// 3D/render GPU utilization only (excludes VideoDecode/VideoEncode/Copy
+    /// so dedicated hardware UHD video decoding never throttles the FPS governor).
+    pub fn render_gpu(&self) -> Option<f64> {
+        self.render_gpu
+    }
+
+    pub fn cached(&self) -> &Telemetry {
+        &self.values
     }
 
     pub fn update(&mut self) -> &Telemetry {
         let now = Instant::now();
         if self
             .last_sample
-            .is_some_and(|sample| now.duration_since(sample) < Duration::from_millis(2000))
+            .is_some_and(|sample| now.duration_since(sample) < Duration::from_millis(2500))
         {
             return &self.values;
         }
@@ -83,12 +95,27 @@ impl Sampler {
             self.counters = Counters::new();
         }
         if let Some(counters) = &self.counters {
-            let (gpu, vram) = counters.sample();
+            let (gpu, render_gpu, vram) = counters.sample();
             self.values.gpu = gpu;
+            self.render_gpu = render_gpu;
             self.values.vram_mb = vram;
         }
         &self.values
     }
+}
+
+/// Returns true only for 3D/compute/legacy render GPU engines, ignoring
+/// dedicated fixed-function VideoDecode, VideoEncode, VideoProcessing, Copy,
+/// and Security engines that legitimately spike during UHD video playback.
+fn is_render_gpu_engine(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if let Some((_, eng)) = lower.rsplit_once("engtype_") {
+        return !matches!(
+            eng,
+            "videodecode" | "videoencode" | "videoprocessing" | "copy" | "security" | "vr"
+        );
+    }
+    true
 }
 
 struct Counters {
@@ -129,21 +156,33 @@ impl Counters {
         }
     }
 
-    fn sample(&self) -> (Option<f64>, Option<f64>) {
+    fn sample(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
         // SAFETY: self owns both PDH handles.
         if unsafe { PdhCollectQueryData(self.query) } != 0 {
-            return (None, None);
+            return (None, None, None);
         }
-        let gpu = self
-            .values(self.gpu)
-            .map(|v| v.into_iter().fold(0.0, f64::max));
+        let engine_samples = self.named_values(self.gpu);
+        let gpu = engine_samples
+            .as_ref()
+            .map(|items| items.iter().map(|(_, v)| *v).fold(0.0, f64::max));
+        let render_gpu = engine_samples.as_ref().and_then(|items| {
+            let mut found = false;
+            let mut peak = 0.0f64;
+            for (name, val) in items {
+                if is_render_gpu_engine(name) {
+                    found = true;
+                    peak = peak.max(*val);
+                }
+            }
+            found.then_some(peak)
+        });
         let memory = self
-            .values(self.vram)
-            .map(|v| v.iter().sum::<f64>() / 1048576.0);
-        (gpu, memory)
+            .named_values(self.vram)
+            .map(|v| v.iter().map(|(_, val)| *val).sum::<f64>() / 1048576.0);
+        (gpu, render_gpu, memory)
     }
 
-    fn values(&self, counter: PDH_HCOUNTER) -> Option<Vec<f64>> {
+    fn named_values(&self, counter: PDH_HCOUNTER) -> Option<Vec<(String, f64)>> {
         let (mut bytes, mut count) = (0, 0);
         // SAFETY: The aligned buffer holds PDH's strings until they are copied.
         unsafe {
@@ -168,20 +207,27 @@ impl Counters {
             Some(
                 items
                     .iter()
-                    .filter(|item| {
+                    .filter_map(|item| {
                         if item.FmtValue.CStatus > 1 || item.szName.is_null() {
-                            return false;
+                            return None;
                         }
                         let mut ptr = item.szName.0;
                         for &expected in &self.prefix_utf16 {
                             if *ptr != expected {
-                                return false;
+                                return None;
                             }
                             ptr = ptr.add(1);
                         }
-                        true
+                        let mut len = 0usize;
+                        while *item.szName.0.add(len) != 0 {
+                            len += 1;
+                        }
+                        let name = String::from_utf16_lossy(std::slice::from_raw_parts(
+                            item.szName.0,
+                            len,
+                        ));
+                        Some((name, item.FmtValue.Anonymous.doubleValue.max(0.0)))
                     })
-                    .map(|item| item.FmtValue.Anonymous.doubleValue.max(0.0))
                     .collect(),
             )
         }
@@ -192,5 +238,38 @@ impl Drop for Counters {
     fn drop(&mut self) {
         // SAFETY: Closing the query closes its counters.
         let _ = unsafe { PdhCloseQuery(self.query) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_render_gpu_engine;
+
+    #[test]
+    fn excludes_fixed_function_video_engines_from_render_load() {
+        assert!(is_render_gpu_engine(
+            "pid_1234_luid_0x0_phys_0_eng_0_engtype_3D"
+        ));
+        assert!(is_render_gpu_engine(
+            "pid_1234_luid_0x0_phys_0_eng_1_engtype_Compute"
+        ));
+        assert!(is_render_gpu_engine(
+            "pid_1234_luid_0x0_phys_0_eng_2_engtype_LegacyOverlay"
+        ));
+        assert!(!is_render_gpu_engine(
+            "pid_1234_luid_0x0_phys_0_eng_3_engtype_VideoDecode"
+        ));
+        assert!(!is_render_gpu_engine(
+            "pid_1234_luid_0x0_phys_0_eng_4_engtype_VideoEncode"
+        ));
+        assert!(!is_render_gpu_engine(
+            "pid_1234_luid_0x0_phys_0_eng_5_engtype_VideoProcessing"
+        ));
+        assert!(!is_render_gpu_engine(
+            "pid_1234_luid_0x0_phys_0_eng_6_engtype_Copy"
+        ));
+        assert!(!is_render_gpu_engine(
+            "pid_1234_luid_0x0_phys_0_eng_7_engtype_Security"
+        ));
     }
 }

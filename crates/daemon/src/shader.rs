@@ -404,7 +404,7 @@ impl DesktopShader {
         if caps.alpha_modes.contains(&CompositeAlphaMode::Opaque) {
             surface_config.alpha_mode = CompositeAlphaMode::Opaque;
         }
-        surface_config.desired_maximum_frame_latency = 1;
+        surface_config.desired_maximum_frame_latency = 2;
         surface_config.present_mode = PresentMode::Fifo;
         surface.configure(&gpu.device, &surface_config);
         let shader = Shader::new(&gpu, item, surface_config.format)?;

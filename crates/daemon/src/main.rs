@@ -16,7 +16,7 @@ use std::{
     process::{Command as Process, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -36,11 +36,8 @@ use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
 };
 use windows::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, GetCurrentThread,
-    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-    PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, ReleaseMutex, SetPriorityClass,
-    SetProcessInformation, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
-    THREAD_MODE_BACKGROUND_END,
+    BELOW_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, GetCurrentThread, ReleaseMutex,
+    SetPriorityClass, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END,
 };
 use windows::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, WPARAM},
@@ -145,26 +142,11 @@ fn run() -> Result<()> {
     let _media = video::MediaRuntime::start()
         .map_err(|error| log_error(&format!("Video startup: {error:#}")))
         .ok();
-    // Run the whole daemon below normal priority so wallpaper decode and
-    // rendering always yield to whatever the user is actually doing.
+    // Run the daemon below normal priority so games, desktop apps, and recording
+    // software always take CPU priority, while avoiding EcoQoS clock throttling
+    // that starves UHD/4K video decoding on efficiency cores.
     // SAFETY: Lowers this process's own scheduling priority.
     let _ = unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) };
-    // EcoQoS: tell Windows this is background work so it schedules the daemon
-    // on efficiency cores and keeps thermal headroom for the foreground.
-    let throttling = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-    };
-    // SAFETY: Opts this process in to Windows' background QoS level.
-    let _ = unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            &throttling as *const PROCESS_POWER_THROTTLING_STATE as *const core::ffi::c_void,
-            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-        )
-    };
     let config_missing = config_path().map(|path| !path.exists()).unwrap_or(false);
     let config = Config::load()?;
     // Re-write the logon task when it already exists so upgraded installs
@@ -187,6 +169,8 @@ fn run() -> Result<()> {
     let seed_endpoint = endpoint.clone();
     thread::spawn(move || pipe_loop(listener, endpoint));
     let (proxy_tx, proxy_rx) = mpsc::channel();
+    let proxy_paused = Arc::new(AtomicBool::new(false));
+    let worker_paused = proxy_paused.clone();
     thread::Builder::new()
         .name("M7Wallpaper proxy".into())
         .spawn(move || {
@@ -204,6 +188,11 @@ fn run() -> Result<()> {
                     }
                 }
                 for job in batch {
+                    // Defer background transcoding while a fullscreen game or app is running
+                    // so we never compete with games or recording software for NVENC/QuickSync.
+                    while worker_paused.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_secs(2));
+                    }
                     // SAFETY: This worker changes only its own scheduling priority.
                     let background = unsafe {
                         SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).is_ok()
@@ -229,7 +218,7 @@ fn run() -> Result<()> {
                 .map(|path| path.to_string_lossy().to_ascii_lowercase())
         })
         .collect();
-    let mut daemon = Daemon::new(config, hwnd, proxy_tx);
+    let mut daemon = Daemon::new(config, hwnd, proxy_tx, proxy_paused);
     daemon.update_hotkey();
     daemon.refresh();
     thread::spawn(move || startup_endpoint.post(Request::Startup(startup_enabled())));
@@ -551,12 +540,19 @@ struct Daemon {
     hotkey_registered: bool,
     startup: bool,
     proxy_tx: mpsc::Sender<proxy::Job>,
+    proxy_paused: Arc<AtomicBool>,
     proxy_pending: HashSet<PathBuf>,
     proxy_failed: HashMap<PathBuf, Instant>,
+    was_held: bool,
 }
 
 impl Daemon {
-    fn new(config: Config, hwnd: HWND, proxy_tx: mpsc::Sender<proxy::Job>) -> Self {
+    fn new(
+        config: Config,
+        hwnd: HWND,
+        proxy_tx: mpsc::Sender<proxy::Job>,
+        proxy_paused: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             config,
             display_list: Vec::new(),
@@ -575,8 +571,10 @@ impl Daemon {
             hotkey_registered: false,
             startup: false,
             proxy_tx,
+            proxy_paused,
             proxy_pending: HashSet::new(),
             proxy_failed: HashMap::new(),
+            was_held: false,
         }
     }
 
@@ -740,11 +738,14 @@ impl Daemon {
             return;
         };
         // Hold the last frame while a fullscreen app owns the screen or the
-        // battery policy says so — media engines park, GPU work drops to zero.
+        // battery policy says so — media engines and background proxy encoding
+        // park so GPU/encoder headroom stays 100% free for games and recorders.
         let hold = self
             .governor
             .should_hold(self.config.pause_fullscreen, self.config.pause_battery);
+        self.proxy_paused.store(hold, Ordering::Release);
         if hold {
+            self.was_held = true;
             engine.hold_until(now + Duration::from_millis(500));
             if let Some(audio) = &self.audio {
                 audio.set_paused(true);
@@ -755,6 +756,11 @@ impl Daemon {
                 }
             }
             return;
+        }
+        if self.was_held {
+            self.was_held = false;
+            self.governor.on_resume(now);
+            engine.wake_now(now);
         }
         if let Some(audio) = &self.audio {
             audio.set_paused(false);
@@ -774,9 +780,12 @@ impl Daemon {
         let started = Instant::now();
         let draw_result = engine.draw(now, &self.config, audio, self.governor.scale());
         let frame_period = engine.frame_period(&self.config, self.governor.scale());
-        let gpu = self.sampler.update().gpu;
+        let _ = self.sampler.update();
+        let render_gpu = self.sampler.render_gpu();
         match draw_result {
-            Ok(true) => self.governor.feed(gpu, started.elapsed(), frame_period),
+            Ok(true) => self
+                .governor
+                .feed(render_gpu, started.elapsed(), frame_period),
             Ok(false) => {}
             Err(error) => {
                 let detail = format!("{error:#}");
@@ -820,7 +829,11 @@ impl Daemon {
     }
 
     fn reply(&mut self, result: Result<Option<String>>) -> Reply {
-        let mut telemetry = self.sampler.update().clone();
+        let mut telemetry = if self.was_held {
+            self.sampler.cached().clone()
+        } else {
+            self.sampler.update().clone()
+        };
         telemetry.status = if !self.config.has_selection(&self.display_list) {
             "No wallpaper selected"
         } else if self.governor.fullscreen {
@@ -1499,6 +1512,7 @@ impl Engine {
                 plan_w,
                 plan_h,
                 item.fps,
+                lite,
             );
             let (playback_path, proxy_job) = plan.map_or_else(
                 || (source.clone(), None),
@@ -1554,6 +1568,13 @@ impl Engine {
     fn hold_until(&mut self, at: Instant) {
         for layer in &mut self.layers {
             layer.next_frame = at.max(layer.next_frame);
+        }
+    }
+
+    /// Wake all layers immediately after leaving a fullscreen game or battery hold.
+    fn wake_now(&mut self, now: Instant) {
+        for layer in &mut self.layers {
+            layer.next_frame = now;
         }
     }
 

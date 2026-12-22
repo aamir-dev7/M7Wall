@@ -81,10 +81,10 @@ jobs:
             Verify checksum: `Get-FileHash M7Wallpaper-Setup.exe` should match `SHA256SUMS.txt`.
 
             ### What's New in ${{ github.ref_name }}
-            - **Discover Catalog Tab**: Browse verified online wallpaper packs directly inside Studio (backed by GitHub Releases + Firestore metadata) with zero background daemon overhead
-            - **Strict SHA-256 & URL Verification**: Downloads are pinned to the official wallpaper catalog host, verified via Windows CNG SHA-256 before import, and never replace an active wallpaper on failure
-            - **Lazy Fetching & Local Cache**: Catalog metadata and thumbnails are only loaded when you open **Discover**, with a 15-minute local cache and progress tracking
-            - **Everything from v0.1.5**: Win 11 24H2+ `Progman`/`WorkerW` Z-order stability, DX12-first GPU startup safety, separate crash report queues, privacy-safe bug reports, and auto-update support
+            - **Smooth UHD / 4K Playback**: Fixed GPU telemetry so dedicated hardware `VideoDecode`/`VideoEncode`/`Copy` engines no longer falsely trigger FPS throttling during 4K video playback
+            - **60 FPS UHD Proxy & Triple-Buffered Swapchain**: Preserves up to `60 FPS` on standard GPUs (`30 FPS` on `< 2 GB VRAM`), upgrades DXGI flip swapchain to `BufferCount: 3` with frame latency `2`, and removes EcoQoS clock throttling while keeping `BELOW_NORMAL_PRIORITY_CLASS`
+            - **No Lag After Quitting Fullscreen Games**: Governor resets immediately to `1.0x` FPS with a 4s post-game grace window, raises the minimum floor to `0.5x`, clears stale video occlusion/timestamp state on unhold, and wakes layers immediately
+            - **Recording-Software Friendly (OBS / ShadowPlay / ReLive)**: Background video proxy transcoding now pauses automatically while a fullscreen app/game is running so hardware encoders and decoders stay uncontested
 
             Requires Windows 10 (1809+) or Windows 11 x64. Unsigned releases may trigger generic heuristic notices in some AV scanners while building reputation.
         run: |

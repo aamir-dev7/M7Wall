@@ -50,16 +50,20 @@ pub(crate) fn plan(
     target_width: u32,
     target_height: u32,
     fps: Option<f32>,
+    lite: bool,
 ) -> Option<Plan> {
     let (cache, width, height) = m7wall_shared::playback_cache::proxy_path(
         source,
         [source_width, source_height],
         [target_width, target_height],
     )?;
+    // Preserve up to 60 FPS on normal GPUs so 4K60 wallpapers stay silky smooth
+    // instead of being silently downgraded to 30 FPS.
+    let max_fps = if lite { 30.0 } else { 60.0 };
     let fps = fps
         .filter(|rate| rate.is_finite())
         .unwrap_or(30.0)
-        .clamp(1.0, 30.0);
+        .clamp(1.0, max_fps);
     let job = Job {
         wallpaper_id: wallpaper_id.to_owned(),
         source: source.to_owned(),
@@ -277,8 +281,8 @@ fn encode(job: &Job, output: &Path) -> Result<()> {
         let pixels = u64::from(job.width) * u64::from(job.height);
         let bitrate = if pixels <= 1280 * 720 && job.fps < 50.0 {
             4_000_000
-        } else if job.fps >= 50.0 || pixels > 1920 * 1080 {
-            8_000_000
+        } else if pixels > 1920 * 1080 || job.fps >= 50.0 {
+            10_000_000
         } else {
             6_000_000
         };
@@ -323,6 +327,22 @@ fn encode(job: &Job, output: &Path) -> Result<()> {
         let _ = session.Shutdown();
         let _ = source.Shutdown();
         transcode_result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_60fps_on_standard_gpu_and_caps_lite_to_30fps() {
+        let exe = std::env::current_exe().expect("current exe");
+        let full = plan("w1", &exe, 3840, 2160, 1920, 1080, Some(60.0), false)
+            .expect("should plan downscale");
+        let lite = plan("w1", &exe, 3840, 2160, 1920, 1080, Some(60.0), true)
+            .expect("should plan lite downscale");
+        assert_eq!(full.job.expect("job").fps, 60.0);
+        assert_eq!(lite.job.expect("job").fps, 30.0);
     }
 }
 

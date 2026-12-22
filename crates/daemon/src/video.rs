@@ -237,7 +237,8 @@ impl Source {
                 create_d3d11_device()?
             };
             if let Ok(dxgi1) = device.cast::<IDXGIDevice1>() {
-                let _ = dxgi1.SetMaximumFrameLatency(1);
+                // Allow 2 pipelined frames so 4K60 presentation never stalls DWM or recorders.
+                let _ = dxgi1.SetMaximumFrameLatency(2);
             }
             let lock: ID3D11Multithread = device.cast()?;
             let _ = lock.SetMultithreadProtected(true);
@@ -503,7 +504,7 @@ pub struct DesktopVideo {
     occluded_paused: bool,
     occlusion_check: (Instant, bool),
     occluded_logged: bool,
-    rtvs: [Option<(usize, ID3D11RenderTargetView)>; 2],
+    rtvs: [Option<(usize, ID3D11RenderTargetView)>; 3],
 }
 
 impl DesktopVideo {
@@ -538,7 +539,7 @@ impl DesktopVideo {
                         Quality: 0,
                     },
                     BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: 2,
+                    BufferCount: 3,
                     Scaling: DXGI_SCALING_STRETCH,
                     SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                     AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -563,7 +564,7 @@ impl DesktopVideo {
             occluded_paused: false,
             occlusion_check: (Instant::now() - OCCLUSION_POLL_INTERVAL, false),
             occluded_logged: false,
-            rtvs: [None, None],
+            rtvs: [None, None, None],
         };
         video.present_frame(first_ts, config.scaling, true)?;
         Ok(video)
@@ -580,8 +581,14 @@ impl DesktopVideo {
             if paused {
                 let _ = self.source.engine.Pause();
                 self.occluded_paused = false;
-            } else if !self.occluded_paused {
-                let _ = self.source.engine.Play();
+            } else {
+                // Force immediate occlusion re-check and fresh frame presentation on unhold
+                // (e.g., right after quitting a fullscreen game).
+                self.occlusion_check = (Instant::now() - OCCLUSION_POLL_INTERVAL, false);
+                self.last_timestamp = None;
+                if !self.occluded_paused {
+                    let _ = self.source.engine.Play();
+                }
             }
         }
     }
@@ -615,10 +622,10 @@ impl DesktopVideo {
                 .CreateRenderTargetView(texture, None, Some(&mut view))?;
         }
         let view = view.context("Missing video render target")?;
-        if self.rtvs[0].is_none() {
-            self.rtvs[0] = Some((key, view.clone()));
+        if let Some(empty) = self.rtvs.iter_mut().find(|slot| slot.is_none()) {
+            *empty = Some((key, view.clone()));
         } else {
-            self.rtvs[1] = Some((key, view.clone()));
+            self.rtvs[0] = Some((key, view.clone()));
         }
         Ok(view)
     }

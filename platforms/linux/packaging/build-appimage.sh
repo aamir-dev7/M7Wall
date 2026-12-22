@@ -39,6 +39,7 @@ cat > "$APPDIR/AppRun" <<'EOF'
 #!/usr/bin/env sh
 HERE="$(dirname "$(readlink -f "$0")")"
 export PATH="$HERE/usr/bin:$PATH"
+export XDG_DATA_DIRS="$HERE/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 if [ "${1:-}" = "--daemon" ]; then
   shift
   exec "$HERE/usr/bin/m7wall-linux-daemon" "$@"
