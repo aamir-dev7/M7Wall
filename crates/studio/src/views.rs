@@ -115,10 +115,10 @@ impl Studio {
                     return;
                 }
 
-                let gap = 9.0;
+                let gap = 10.0;
                 let card_width = (width - 2.0 * gap - 1.0) / 3.0;
-                let preview_height = card_width * 0.625;
-                let height = preview_height + 68.0;
+                let preview_height = card_width * 0.5625;
+                let height = preview_height + 92.0;
                 let items = self.catalog_items.clone();
                 let (allocated, _) = ui.allocate_exact_size(
                     vec2(width, items.len().div_ceil(3) as f32 * (height + gap)),
@@ -141,11 +141,17 @@ impl Studio {
                         Color32::from_rgb(28, 22, 47),
                     );
                     if let Some(bytes) = self.catalog_thumbs.get(&item.id) {
+                        let ext = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                            "jpg"
+                        } else {
+                            "png"
+                        };
                         egui::Image::from_bytes(
-                            format!("bytes://m7-cat-{}.img", item.id),
+                            format!("bytes://m7-cat-{}.{ext}", item.id),
                             bytes.clone(),
                         )
                         .corner_radius(CornerRadius::same(7))
+                        .fit_to_exact_size(preview.size())
                         .paint_at(ui, preview);
                     } else {
                         icon(
@@ -162,7 +168,7 @@ impl Studio {
                         ui,
                         pos2(card.left() + 8.0, preview.bottom() + 7.0),
                         &item.kind.to_uppercase(),
-                        10.0,
+                        9.5,
                     );
                     let p = ui.painter();
                     style::clipped_text(
@@ -170,17 +176,21 @@ impl Studio {
                         rect(
                             card.left() + 8.0 + tag_w,
                             preview.bottom() + 6.0,
-                            (card_width - 16.0 - tag_w).max(40.0),
+                            (card_width - 16.0 - tag_w).max(36.0),
                             22.0,
                         ),
                         &item.title,
-                        13.0,
+                        12.5,
                         TEXT,
                     );
-                    text(
+                    style::clipped_text(
                         p,
-                        pos2(card.left() + 8.0, preview.bottom() + 44.0),
-                        Align2::LEFT_CENTER,
+                        rect(
+                            card.left() + 8.0,
+                            preview.bottom() + 31.0,
+                            card_width - 16.0,
+                            18.0,
+                        ),
                         &format!(
                             "{} · {}",
                             item.resolution,
@@ -193,7 +203,12 @@ impl Studio {
                     let in_library = self.snapshot.config.library.iter().any(|w| {
                         w.title.eq_ignore_ascii_case(&item.title) || w.id.contains(&item.id)
                     });
-                    let btn_rect = rect(card.right() - 96.0, preview.bottom() + 34.0, 88.0, 26.0);
+                    let btn_rect = rect(
+                        card.left() + 8.0,
+                        preview.bottom() + 56.0,
+                        card_width - 16.0,
+                        27.0,
+                    );
                     if let Some((done, total)) = self.catalog_downloads.get(&item.id) {
                         let pct = if *total > 0 {
                             ((*done as f32 / *total as f32) * 100.0).clamp(0.0, 100.0)

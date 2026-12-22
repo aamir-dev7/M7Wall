@@ -81,8 +81,9 @@ jobs:
             Verify checksum: `Get-FileHash M7Wallpaper-Setup.exe` should match `SHA256SUMS.txt`.
 
             ### What's New in ${{ github.ref_name }}
-            - **Direct Cloud Catalog Support**: Discover now downloads verified wallpapers hosted directly on Vercel Blob (`*.public.blob.vercel-storage.com`) in addition to GitHub Releases (`M7Wall-Wallpapers`), with strict HTTPS and SHA-256 verification
-            - **Everything from v0.1.7**: Smooth UHD/4K60 playback (`VideoDecode` excluded from FPS governor), triple-buffered DXGI swapchain (`BufferCount: 3`), instant post-fullscreen-game resume (`4s` grace window), EcoQoS throttling removed, and OBS/recorder-friendly proxy pausing
+            - **Discover Vercel Blob Download Fix**: Fixed `stream_https_get` so downloads and previews from `*.public.blob.vercel-storage.com` succeed instead of reporting `Blocked untrusted download host`
+            - **Discover JPEG Thumbnails & Clean Card Layout**: Enabled JPEG decoding in Studio, sniffed JPG/PNG format for cached thumbnails, and stacked Discover card title, metadata, and full-width Download button cleanly with zero overlap
+            - **Everything from v0.1.7 / v0.1.8**: Smooth UHD/4K60 playback (`VideoDecode` excluded from FPS governor), triple-buffered DXGI swapchain (`BufferCount: 3`), instant post-fullscreen-game resume, and OBS/recorder-friendly proxy pausing
 
             Requires Windows 10 (1809+) or Windows 11 x64. Unsigned releases may trigger generic heuristic notices in some AV scanners while building reputation.
         run: |

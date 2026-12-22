@@ -15,7 +15,7 @@ bytemuck = "1"
 pollster.workspace = true
 tempfile = "3"
 egui_extras = { version = "0.38", default-features = false, features = ["svg", "image"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 rfd = { version = "0.17", default-features = false }
 window-vibrancy = "0.8"
 raw-window-handle.workspace = true

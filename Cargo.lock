@@ -1779,6 +1779,8 @@ dependencies = [
  "num-traits",
  "png 0.18.1",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2078,7 +2080,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "m7wall-daemon"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2100,7 +2102,7 @@ dependencies = [
 
 [[package]]
 name = "m7wall-shared"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "ico",
@@ -2114,7 +2116,7 @@ dependencies = [
 
 [[package]]
 name = "m7wall-studio"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "anyhow",
  "bytemuck",

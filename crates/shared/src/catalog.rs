@@ -15,8 +15,6 @@ use crate::{config_dir, updater};
 const FIRESTORE_HOST: &str = "firestore.googleapis.com";
 const DEFAULT_FIREBASE_PROJECT_ID: &str = "gen-lang-client-0098076593";
 const DEFAULT_FIREBASE_DATABASE_ID: &str = "ai-studio-m7wall-c805aa1d-496c-4277-bc4b-68d054047366";
-const ASSET_TRUSTED_HOSTS: [&str; 0] = [];
-
 const MAX_CATALOG_JSON_BYTES: usize = 512 * 1024;
 const MAX_THUMB_BYTES: usize = 5 * 1024 * 1024;
 const MAX_ASSET_BYTES: u64 = 250 * 1024 * 1024;
@@ -113,11 +111,8 @@ pub fn is_trusted_thumb_url(url: &str) -> bool {
     port == 443 && is_vercel_blob_host(&host) && path.len() > 1 && !url.contains("..")
 }
 
-fn host_allowed(url: &str, _allowed: &[&str]) -> bool {
-    let Ok((host, port, _)) = split_https_url(url) else {
-        return false;
-    };
-    port == 443 && is_vercel_blob_host(&host)
+fn is_stream_host_allowed(host: &str, port: u16) -> bool {
+    port == 443 && is_vercel_blob_host(host)
 }
 
 fn now_secs() -> u64 {
@@ -344,7 +339,6 @@ pub fn fetch_thumbnail_cached(item: &CatalogItem) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     stream_https_get(
         &item.thumb_url,
-        &ASSET_TRUSTED_HOSTS,
         MAX_THUMB_BYTES as u64,
         &mut bytes,
         |_, _| {},
@@ -395,7 +389,6 @@ pub fn download_catalog_item(
         let expected = item.size_bytes;
         let written = stream_https_get(
             &item.download_url,
-            &ASSET_TRUSTED_HOSTS,
             MAX_ASSET_BYTES,
             &mut file,
             |done, total| on_progress(done, total.max(expected)),
@@ -555,7 +548,6 @@ fn post_json_https(url: &str, body: &str, max_bytes: usize) -> Result<String> {
 
 fn stream_https_get<W: Write>(
     url: &str,
-    allowed_hosts: &[&str],
     max_bytes: u64,
     writer: &mut W,
     mut on_progress: impl FnMut(u64, u64),
@@ -577,7 +569,7 @@ fn stream_https_get<W: Write>(
     let mut current_url = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
         let (host, port, path) = split_https_url(&current_url)?;
-        if port != 443 || !allowed_hosts.iter().any(|h| host.eq_ignore_ascii_case(h)) {
+        if !is_stream_host_allowed(&host, port) {
             bail!("Blocked untrusted download host: {host}");
         }
         let host_w = wide_null(&host);
@@ -749,6 +741,15 @@ mod tests {
             "https://nlmlzrhabu8e3fid.public.blob.vercel-storage.com/thumbs/a.jpg"
         ));
         assert!(!is_trusted_thumb_url("https://evil.example/thumb.jpg"));
+        assert!(is_stream_host_allowed(
+            "nlmlzrhabu8e3fid.public.blob.vercel-storage.com",
+            443
+        ));
+        assert!(!is_stream_host_allowed(
+            "nlmlzrhabu8e3fid.public.blob.vercel-storage.com",
+            80
+        ));
+        assert!(!is_stream_host_allowed("evil.example", 443));
     }
 
     #[test]
