@@ -869,11 +869,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arena_uniforms_matches_hlsl_b1_byte_size() {
-        assert_eq!(
-            std::mem::size_of::<ArenaUniforms>(),
-            m7wall_shared::shaders::ARENA_BUFFER_BYTES
-        );
+    fn arena_uniforms_matches_wgsl_b1_byte_size() {
+        const EXPECTED_BYTES: usize = (5 + MAX_ENEMIES * 2 + MAX_SLASHES * 2 + MAX_SPARKS) * 16;
+        assert_eq!(std::mem::size_of::<ArenaUniforms>(), EXPECTED_BYTES);
     }
 
     #[test]
