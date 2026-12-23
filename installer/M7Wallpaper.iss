@@ -1,5 +1,5 @@
 #define AppName "M7Wallpaper"
-#define AppVersion "0.1.15"
+#define AppVersion "0.1.16"
 #define AppPublisher "Minato Dev7"
 
 [Setup]

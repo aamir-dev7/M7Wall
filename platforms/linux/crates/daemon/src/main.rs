@@ -81,7 +81,10 @@ fn main() {
         let msg = format!("{err:#}");
         append_log("daemon.log", "ERROR", &msg);
         diagnostics::record_pending_crash("ERROR", &msg);
-        eprintln!("m7wall-linux-daemon: {msg}");
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("m7wall-linux-daemon: {msg}\n"),
+        );
         std::process::exit(1);
     }
 }

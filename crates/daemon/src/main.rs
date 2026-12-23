@@ -62,8 +62,10 @@ fn main() {
     }));
     dpi_awareness();
     if let Err(error) = run() {
-        eprintln!("{error:#}");
-        log_error(&format!("{error:#}"));
+        let detail = format!("{error:#}");
+        log_error(&detail);
+        m7wall_shared::diagnostics::record_pending_crash("daemon", "ERROR", &detail);
+        let _ = writeln!(std::io::stderr(), "{detail}");
         std::process::exit(1);
     }
 }
@@ -80,7 +82,8 @@ fn run() -> Result<()> {
             return Ok(());
         }
         Some("--status") => {
-            println!(
+            let _ = writeln!(
+                std::io::stdout(),
                 "{}",
                 serde_json::to_string_pretty(&send(&Command::Status)?)?
             );
@@ -90,7 +93,11 @@ fn run() -> Result<()> {
             let path = args.next().context("A JSON command file is required")?;
             let validated = validate_local_file(Path::new(&path), Some(2 * 1024 * 1024))?;
             let cmd = serde_json::from_slice(&fs::read(validated)?)?;
-            println!("{}", serde_json::to_string_pretty(&send(&cmd)?)?);
+            let _ = writeln!(
+                std::io::stdout(),
+                "{}",
+                serde_json::to_string_pretty(&send(&cmd)?)?
+            );
             return Ok(());
         }
         Some("--exit") => {

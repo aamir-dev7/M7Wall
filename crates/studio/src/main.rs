@@ -8,6 +8,7 @@ mod views;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
+    io::{self, Write},
     os::windows::process::CommandExt,
     path::PathBuf,
     process::{Child, Command as Process, Stdio},
@@ -57,12 +58,12 @@ fn main() {
     install_panic_hook();
     if let Err(error) = launch() {
         let message = error.to_string();
-        eprintln!("{message}");
         append_log("studio.log", "ERROR", &format!("launch failed: {message}"));
         if let Ok(dir) = config_dir() {
             let _ = fs::create_dir_all(&dir);
             let _ = fs::write(dir.join("studio-error.log"), &message);
         }
+        let _ = writeln!(io::stderr(), "{message}");
         show_fatal_error(&format!(
             "M7Wallpaper Studio could not start.\n\n{message}\n\nCheck %APPDATA%\\M7Wall\\logs\\studio.log for details."
         ));
@@ -70,8 +71,7 @@ fn main() {
 }
 
 fn install_panic_hook() {
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
+    std::panic::set_hook(Box::new(|info| {
         let message = format!("panic: {info}");
         append_log("studio.log", "PANIC", &message);
         diagnostics::record_pending_crash("studio", "PANIC", &message);
@@ -79,7 +79,7 @@ fn install_panic_hook() {
             let _ = fs::create_dir_all(&dir);
             let _ = fs::write(dir.join("studio-error.log"), &message);
         }
-        default_hook(info);
+        let _ = writeln!(io::stderr(), "{message}");
     }));
 }
 
