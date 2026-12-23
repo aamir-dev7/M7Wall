@@ -23,7 +23,7 @@ class WallpaperStoreTest {
             ),
         )
         val clean = WallpaperStore.sanitizeConfig(dirty)
-        assertEquals("anime_multiverse", clean.currentId)
+        assertEquals("ronin_storm", clean.currentId)
         assertEquals(3.0f, clean.shaderSpeed, 0.001f)
         assertEquals(4, clean.library.size)
         val saved = clean.library.first { it.id == "saved_1" }

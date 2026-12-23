@@ -11,27 +11,17 @@ import java.net.URL
 import java.security.MessageDigest
 import javax.net.ssl.HttpsURLConnection
 
-// Zero-cost Discover catalog client backed by Firestore metadata and GitHub Releases assets.
+// Zero-cost Discover catalog client backed by Firestore metadata and Vercel Blob assets.
 // Only invoked lazily from MainActivity when the user opens the Discover tab.
 object CatalogClient {
 
     private const val FIRESTORE_HOST = "firestore.googleapis.com"
     private const val PROJECT_ID = "gen-lang-client-0098076593"
     private const val DATABASE_ID = "ai-studio-m7wall-c805aa1d-496c-4277-bc4b-68d054047366"
-    const val DOWNLOAD_PREFIX =
-        "https://github.com/aamir-dev7/M7Wall-Wallpapers/releases/download/"
-    private const val REPO_PATH_PREFIX = "/aamir-dev7/M7Wall-Wallpapers/"
     private const val CACHE_TTL_MS = 15L * 60L * 1000L
     private const val MAX_QUERY_BYTES = 2 * 1024 * 1024
     private const val MAX_THUMB_BYTES = 4 * 1024 * 1024
     private const val MAX_ITEM_BYTES = 262_144_000L // 250 MiB, matches firestore.rules
-
-    private val ALLOWED_HOSTS = setOf(
-        "github.com",
-        "raw.githubusercontent.com",
-        "objects.githubusercontent.com",
-        "release-assets.githubusercontent.com",
-    )
 
     private val ID_REGEX = Regex("^[a-zA-Z0-9_-]{3,48}$")
     private val SHA_REGEX = Regex("^[a-fA-F0-9]{64}$")

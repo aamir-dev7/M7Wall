@@ -1,3 +1,4 @@
+mod arena;
 mod audio;
 mod display;
 mod media;
@@ -171,6 +172,8 @@ fn run() -> Result<()> {
 
     // Background low-priority proxy transcoder for 4K / high-bitrate videos.
     let (proxy_tx, proxy_rx) = mpsc::channel::<ProxyJob>();
+    let proxy_paused = Arc::new(AtomicBool::new(false));
+    let worker_paused = proxy_paused.clone();
     let proxy_pending = Arc::new(Mutex::new(HashSet::<String>::new()));
     let proxy_failed = Arc::new(Mutex::new(HashMap::<String, Instant>::new()));
     let pending_worker = proxy_pending.clone();
@@ -179,6 +182,9 @@ fn run() -> Result<()> {
         .name("m7wall-proxy".into())
         .spawn(move || {
             while let Ok(job) = proxy_rx.recv() {
+                while worker_paused.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_secs(2));
+                }
                 let res = build_proxy(&job.id, &job.source, job.target_w, job.target_h);
                 if let Err(err) = res {
                     let msg = format!("Proxy build failed for {}: {err:#}", job.id);
@@ -241,6 +247,8 @@ fn run() -> Result<()> {
 
     let mut decoders: HashMap<String, (PathBuf, u32, VideoDecoder)> = HashMap::new();
     let mut governor = FrameGovernor::new();
+    let mut arena = arena::Arena::new();
+    let mut last_arena_tick = Instant::now();
     let start_instant = Instant::now();
     let mut last_power_check = Instant::now() - Duration::from_secs(10);
     let mut on_battery = false;
@@ -347,6 +355,7 @@ fn run() -> Result<()> {
         let effective_pause = cfg.paused
             || (cfg.pause_battery && on_battery)
             || (cfg.pause_fullscreen && fullscreen_paused);
+        proxy_paused.store(effective_pause, Ordering::Release);
         audio.set_enabled(cfg.audio_reactive && !effective_pause);
 
         let base_fps = cfg.fps.cap_hz();
@@ -402,8 +411,13 @@ fn run() -> Result<()> {
                         let video_key = format!("{}@{}", wp.id, renderer.display_id);
                         active_video_ids.push(video_key.clone());
                         if needs_proxy(source_path, wp.width, wp.height) {
-                            let target_w = renderer.width.clamp(640, 1920);
-                            let target_h = renderer.height.clamp(360, 1080);
+                            let (cap_w, cap_h) = if gpu_ctx.lite {
+                                (1280, 720)
+                            } else {
+                                (1920, 1080)
+                            };
+                            let target_w = renderer.width.clamp(640, cap_w);
+                            let target_h = renderer.height.clamp(360, cap_h);
                             maybe_queue_proxy(
                                 &wp.id,
                                 source_path,
@@ -418,8 +432,16 @@ fn run() -> Result<()> {
                         let (decode_w, decode_h) = fit_decode_dimensions(
                             wp.width,
                             wp.height,
-                            renderer.width,
-                            renderer.height,
+                            if gpu_ctx.lite {
+                                renderer.width.min(1280)
+                            } else {
+                                renderer.width
+                            },
+                            if gpu_ctx.lite {
+                                renderer.height.min(720)
+                            } else {
+                                renderer.height
+                            },
                         );
                         let video_fps = governor.effective_fps(cfg.fps.video_cap_hz());
                         let needs_spawn = decoders
@@ -475,7 +497,20 @@ fn run() -> Result<()> {
                     ),
                     mouse: [pointer.u, pointer.v, pointer.pressed, pointer.inside],
                 };
-                if let Err(err) = renderer.render(gpu_ctx, &uniforms) {
+                let arena_uniforms =
+                    if wp.kind == Kind::Builtin && wp.shader_id.as_deref() == Some("ronin_storm") {
+                        let dt = last_arena_tick.elapsed().as_secs_f32();
+                        last_arena_tick = Instant::now();
+                        let aspect = renderer.width as f32 / renderer.height.max(1) as f32;
+                        Some(arena.step(
+                            dt,
+                            aspect,
+                            [pointer.u, 1.0 - pointer.v, pointer.pressed, pointer.inside],
+                        ))
+                    } else {
+                        None
+                    };
+                if let Err(err) = renderer.render(gpu_ctx, &uniforms, arena_uniforms.as_ref()) {
                     append_log("daemon.log", "WARN", &format!("Render frame error: {err}"));
                 }
             }
@@ -722,7 +757,7 @@ fn apply_command(state: &mut DaemonState, cmd: Command, audio: &AudioLevels) -> 
                     .assignments
                     .retain(|_, assigned| assigned != &id);
                 if state.config.current == id {
-                    state.config.current = "anime_multiverse".to_owned();
+                    state.config.current = "ronin_storm".to_owned();
                 }
                 state.message = Some("Wallpaper removed".to_owned());
             }

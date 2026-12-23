@@ -269,7 +269,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             library: builtin_wallpapers(),
-            current: "anime_multiverse".to_owned(),
+            current: "ronin_storm".to_owned(),
             assignments: BTreeMap::new(),
             paused: false,
             muted: true,
@@ -291,9 +291,9 @@ impl Default for Config {
 
 pub fn builtin_wallpapers() -> Vec<Wallpaper> {
     [
-        ("anime_multiverse", "Anime Multiverse"),
-        ("nebula_drift", "Nebula Drift"),
-        ("synthwave_grid", "Synthwave Grid"),
+        ("ronin_storm", "Ronin Storm"),
+        ("void_singularity", "Void Singularity"),
+        ("koi_eclipse", "Koi Eclipse"),
     ]
     .into_iter()
     .map(|(id, title)| Wallpaper {
@@ -350,6 +350,14 @@ impl Config {
         }
         let before = self.library.len();
         self.library.retain_mut(|item| {
+            if item.kind == Kind::Builtin
+                && matches!(
+                    item.id.as_str(),
+                    "anime_multiverse" | "nebula_drift" | "synthwave_grid"
+                )
+            {
+                return false;
+            }
             if !validate_safe_id(&item.id) {
                 return false;
             }
@@ -395,7 +403,7 @@ impl Config {
             && (!validate_safe_id(&self.current)
                 || !self.library.iter().any(|item| item.id == self.current))
         {
-            self.current = "anime_multiverse".to_owned();
+            self.current = "ronin_storm".to_owned();
             changed = true;
         }
         changed
@@ -867,7 +875,7 @@ mod tests {
         assert_eq!(cfg.volume, 100);
         assert_eq!(cfg.audio_gain, 1.0);
         assert_eq!(cfg.shader_speed, 3.0);
-        assert_eq!(cfg.current, "anime_multiverse");
+        assert_eq!(cfg.current, "ronin_storm");
         assert_eq!(cfg.library.len(), 3);
     }
 

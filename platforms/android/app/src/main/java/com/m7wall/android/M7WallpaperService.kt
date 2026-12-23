@@ -215,13 +215,15 @@ class M7WallpaperService : WallpaperService() {
                 return false
             }
             val fallbackFrag = runCatching {
-                context.assets.open("shaders/anime_multiverse.frag").bufferedReader().use { it.readText() }
+                context.assets.open("shaders/ronin_storm.frag").bufferedReader().use { it.readText() }
             }.getOrNull()
 
             val shaderRenderer = GlShaderRenderer(vertSrc).apply {
                 initVao()
                 if (fallbackFrag != null) compileFragment(fallbackFrag)
             }
+            val arena = RoninArena()
+            var lastArenaNanos = System.nanoTime()
             val videoRenderer = VideoSurfaceRenderer(context).apply { init() }
 
             var config = store.load()
@@ -379,7 +381,7 @@ class M7WallpaperService : WallpaperService() {
                             swapped = true
                             liveFrameReadyForConfirm = true
                         } else if (!anyFrameEverDrawn) {
-                            // Never flash anime_multiverse for a user-selected video.
+                            // Never flash a built-in shader for a user-selected video.
                             // Show clean dark canvas until the first decoded frame arrives.
                             android.opengl.GLES30.glViewport(0, 0, surfaceW.coerceAtLeast(1), surfaceH.coerceAtLeast(1))
                             android.opengl.GLES30.glClearColor(0.043f, 0.051f, 0.078f, 1f)
@@ -391,6 +393,14 @@ class M7WallpaperService : WallpaperService() {
                             swapped = false
                         }
                     } else {
+                        val arenaUniforms = if (active.id == "ronin_storm") {
+                            val dt = ((frameStart - lastArenaNanos) / 1_000_000_000.0).toFloat()
+                            lastArenaNanos = frameStart
+                            val aspect = surfaceW.coerceAtLeast(1).toFloat() / surfaceH.coerceAtLeast(1).toFloat()
+                            arena.step(dt, aspect, touchX, touchY, touchPressed, touchInside)
+                        } else {
+                            null
+                        }
                         shaderRenderer.draw(
                             surfaceW,
                             surfaceH,
@@ -403,6 +413,7 @@ class M7WallpaperService : WallpaperService() {
                             touchY,
                             touchPressed,
                             touchInside,
+                            arenaUniforms,
                         )
                         anyFrameEverDrawn = true
                         swapped = true

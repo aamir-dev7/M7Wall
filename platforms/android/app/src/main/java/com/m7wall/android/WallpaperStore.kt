@@ -59,7 +59,7 @@ class WallpaperStore(private val context: Context) {
         val current = if (kept.any { it.id == config.currentId }) {
             config.currentId
         } else {
-            kept.firstOrNull { it.kind != WallpaperKind.BUILTIN }?.id ?: "anime_multiverse"
+            kept.firstOrNull { it.kind != WallpaperKind.BUILTIN }?.id ?: "ronin_storm"
         }
         return config.copy(library = kept, currentId = current)
     }
@@ -384,10 +384,17 @@ class WallpaperStore(private val context: Context) {
             return text.trim().ifEmpty { "unspecified error" }.take(400)
         }
 
+        private val LEGACY_BUILTIN_IDS = setOf(
+            "anime_multiverse",
+            "nebula_drift",
+            "synthwave_grid",
+        )
+
         fun sanitizeConfig(config: AppConfig): AppConfig {
             val builtins = builtinWallpapers()
             val cleaned = config.library.filter { item ->
-                isValidSafeId(item.id) &&
+                !(item.kind == WallpaperKind.BUILTIN && item.id in LEGACY_BUILTIN_IDS) &&
+                    isValidSafeId(item.id) &&
                     item.title.trim().isNotEmpty() &&
                     (item.kind == WallpaperKind.BUILTIN ||
                         !item.localPath.isNullOrBlank() ||
@@ -466,7 +473,7 @@ class WallpaperStore(private val context: Context) {
                 }
                 sanitizeConfig(
                     AppConfig(
-                        currentId = root.optString("currentId", "anime_multiverse"),
+                        currentId = root.optString("currentId", "ronin_storm"),
                         fpsMode = runCatching {
                             FpsMode.valueOf(root.optString("fpsMode", "AUTO"))
                         }.getOrDefault(FpsMode.AUTO),

@@ -804,9 +804,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun shaderGradient(id: String): IntArray = when (id) {
-        "anime_multiverse" -> intArrayOf(0xFF101630.toInt(), 0xFF38BDF8.toInt())
-        "nebula_drift" -> intArrayOf(0xFF1A0C3A.toInt(), 0xFFD946EF.toInt())
-        "synthwave_grid" -> intArrayOf(0xFF521662.toInt(), 0xFFFB923C.toInt())
+        "ronin_storm" -> intArrayOf(0xFF141824.toInt(), 0xFFDC3038.toInt())
+        "void_singularity" -> intArrayOf(0xFF0A0C16.toInt(), 0xFFF5A852.toInt())
+        "koi_eclipse" -> intArrayOf(0xFF0A2022.toInt(), 0xFFEB5C34.toInt())
         else -> intArrayOf(0xFF1E293B.toInt(), 0xFF6366F1.toInt())
     }
 
@@ -932,7 +932,7 @@ class MainActivity : AppCompatActivity() {
                     "Delete" -> {
                         store.deleteItemFiles(item)
                         val remaining = config.library.filterNot { it.id == item.id }
-                        val nextId = if (config.currentId == item.id) "anime_multiverse" else config.currentId
+                        val nextId = if (config.currentId == item.id) "ronin_storm" else config.currentId
                         config = config.copy(library = remaining, currentId = nextId)
                         store.save(config)
                         renderLibrary()

@@ -67,11 +67,13 @@ object ShaderPreview {
                 Log.w(TAG, "Shader preview compile failed: ${renderer.lastError}")
                 return false
             }
+            val demoArena = if (fragSource.contains("uHero")) RoninArena.demoUniforms() else null
             renderer.draw(
                 width, height, 3.0f,
                 floatArrayOf(1f, 1f, 1f),
                 floatArrayOf(0.55f, 0.45f, 0.4f, 0.6f),
-                1f, 1f, 0.5f, 0.5f, 0f, 0f
+                1f, 1f, 0.5f, 0.5f, 0f, 0f,
+                demoArena,
             )
             GLES30.glFinish()
             val raw = IntBuffer.allocate(width * height)

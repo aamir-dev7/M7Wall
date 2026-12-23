@@ -5,9 +5,11 @@ use bytemuck::{Pod, Zeroable};
 use m7wall_linux_shared::{Kind, Scaling, Wallpaper, append_log};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
-pub const SHADER_ANIME: &str = include_str!("../../../shaders/anime_multiverse.wgsl");
-pub const SHADER_NEBULA: &str = include_str!("../../../shaders/nebula_drift.wgsl");
-pub const SHADER_SYNTHWAVE: &str = include_str!("../../../shaders/synthwave_grid.wgsl");
+use crate::arena::ArenaUniforms;
+
+pub const SHADER_RONIN: &str = include_str!("../../../shaders/ronin_storm.wgsl");
+pub const SHADER_VOID: &str = include_str!("../../../shaders/void_singularity.wgsl");
+pub const SHADER_KOI: &str = include_str!("../../../shaders/koi_eclipse.wgsl");
 
 const FULLSCREEN_VERTEX_WGSL: &str = r#"
 struct VertexOut {
@@ -112,6 +114,7 @@ pub struct GpuContext {
     pub queue: wgpu::Queue,
     pub vendor: String,
     pub backend: String,
+    pub lite: bool,
 }
 
 impl GpuContext {
@@ -137,6 +140,15 @@ impl GpuContext {
         let info = adapter.get_info();
         let vendor = info.name.clone();
         let backend = format!("{:?}", info.backend);
+        let lite = !matches!(info.device_type, wgpu::DeviceType::DiscreteGpu);
+        append_log(
+            "daemon.log",
+            "INFO",
+            &format!(
+                "Selected GPU adapter='{vendor}' backend={backend} type={:?} lite={lite}",
+                info.device_type
+            ),
+        );
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("m7wall-device"),
@@ -164,6 +176,7 @@ impl GpuContext {
             queue,
             vendor,
             backend,
+            lite,
         })
     }
 }
@@ -175,8 +188,11 @@ pub struct SurfaceRenderer {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     uniform_buf: wgpu::Buffer,
+    arena_buf: wgpu::Buffer,
     shader_bgl: wgpu::BindGroupLayout,
     shader_bg: wgpu::BindGroup,
+    ronin_bgl: wgpu::BindGroupLayout,
+    ronin_bg: wgpu::BindGroup,
     video_bgl: wgpu::BindGroupLayout,
     video_bg: wgpu::BindGroup,
     video_tex: wgpu::Texture,
@@ -188,6 +204,7 @@ pub struct SurfaceRenderer {
     video_pipeline: wgpu::RenderPipeline,
     active_key: String,
     is_video: bool,
+    is_ronin: bool,
     pub last_shader_error: Option<String>,
 }
 
@@ -248,6 +265,12 @@ impl SurfaceRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let arena_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("m7wall-arena-uniforms"),
+            size: std::mem::size_of::<ArenaUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let shader_bgl = gpu
             .device
@@ -271,6 +294,48 @@ impl SurfaceRenderer {
                 binding: 0,
                 resource: uniform_buf.as_entire_binding(),
             }],
+        });
+
+        let ronin_bgl = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("m7wall-ronin-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let ronin_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("m7wall-ronin-bg"),
+            layout: &ronin_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: arena_buf.as_entire_binding(),
+                },
+            ],
         });
 
         let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
@@ -339,9 +404,9 @@ impl SurfaceRenderer {
         let shader_pipeline = build_shader_pipeline(
             &gpu.device,
             format,
-            &shader_bgl,
+            &ronin_bgl,
             &vert_module,
-            wgpu::ShaderSource::Wgsl(Cow::Borrowed(SHADER_ANIME)),
+            wgpu::ShaderSource::Wgsl(Cow::Borrowed(SHADER_RONIN)),
         )?;
         let video_pipeline = build_video_pipeline(&gpu.device, format, &video_bgl, &vert_module);
 
@@ -352,8 +417,11 @@ impl SurfaceRenderer {
             surface,
             config,
             uniform_buf,
+            arena_buf,
             shader_bgl,
             shader_bg,
+            ronin_bgl,
+            ronin_bg,
             video_bgl,
             video_bg,
             video_tex,
@@ -363,8 +431,9 @@ impl SurfaceRenderer {
             vert_module,
             shader_pipeline,
             video_pipeline,
-            active_key: "builtin:anime_multiverse".to_owned(),
+            active_key: "builtin:ronin_storm".to_owned(),
             is_video: false,
+            is_ronin: true,
             last_shader_error: None,
         })
     }
@@ -393,7 +462,7 @@ impl SurfaceRenderer {
         let key = match wallpaper.kind {
             Kind::Builtin => format!(
                 "builtin:{}",
-                wallpaper.shader_id.as_deref().unwrap_or("anime_multiverse")
+                wallpaper.shader_id.as_deref().unwrap_or("ronin_storm")
             ),
             Kind::Wgsl | Kind::Glsl => format!(
                 "file:{}:{}",
@@ -412,15 +481,23 @@ impl SurfaceRenderer {
         self.is_video = false;
         self.active_key = key;
 
+        let next_is_ronin = wallpaper.kind == Kind::Builtin
+            && wallpaper.shader_id.as_deref() == Some("ronin_storm");
+        let bgl = if next_is_ronin {
+            &self.ronin_bgl
+        } else {
+            &self.shader_bgl
+        };
         match load_shader_pipeline(
             &gpu.device,
             self.config.format,
-            &self.shader_bgl,
+            bgl,
             &self.vert_module,
             wallpaper,
         ) {
             Ok(pipeline) => {
                 self.shader_pipeline = pipeline;
+                self.is_ronin = next_is_ronin;
                 self.last_shader_error = None;
             }
             Err(err) => {
@@ -472,9 +549,20 @@ impl SurfaceRenderer {
         );
     }
 
-    pub fn render(&mut self, gpu: &GpuContext, uniforms: &WallpaperUniforms) -> Result<()> {
+    pub fn render(
+        &mut self,
+        gpu: &GpuContext,
+        uniforms: &WallpaperUniforms,
+        arena: Option<&ArenaUniforms>,
+    ) -> Result<()> {
         gpu.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(uniforms));
+        if self.is_ronin
+            && let Some(data) = arena
+        {
+            gpu.queue
+                .write_buffer(&self.arena_buf, 0, bytemuck::bytes_of(data));
+        }
 
         let output = match self.surface.get_current_texture() {
             Ok(frame) => frame,
@@ -512,6 +600,9 @@ impl SurfaceRenderer {
             if self.is_video {
                 pass.set_pipeline(&self.video_pipeline);
                 pass.set_bind_group(0, &self.video_bg, &[]);
+            } else if self.is_ronin {
+                pass.set_pipeline(&self.shader_pipeline);
+                pass.set_bind_group(0, &self.ronin_bg, &[]);
             } else {
                 pass.set_pipeline(&self.shader_pipeline);
                 pass.set_bind_group(0, &self.shader_bg, &[]);
@@ -579,9 +670,9 @@ fn load_shader_pipeline(
     match wallpaper.kind {
         Kind::Builtin => {
             let src = match wallpaper.shader_id.as_deref() {
-                Some("nebula_drift") => SHADER_NEBULA,
-                Some("synthwave_grid") => SHADER_SYNTHWAVE,
-                _ => SHADER_ANIME,
+                Some("void_singularity") => SHADER_VOID,
+                Some("koi_eclipse") => SHADER_KOI,
+                _ => SHADER_RONIN,
             };
             build_shader_pipeline(
                 device,

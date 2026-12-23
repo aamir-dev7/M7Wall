@@ -10,6 +10,16 @@ class GlShaderRenderer(private val vertexSource: String) {
     private var uAudio = -1
     private var uGeometry = -1
     private var uMouse = -1
+    private var uHero = -1
+    private var uHeroAnim = -1
+    private var uCamera = -1
+    private var uStats = -1
+    private var uCursorState = -1
+    private var uEnemies = -1
+    private var uEnemyMeta = -1
+    private var uSlashes = -1
+    private var uSlashMeta = -1
+    private var uSparks = -1
     private var vao = 0
 
     var lastError: String? = null
@@ -53,6 +63,16 @@ class GlShaderRenderer(private val vertexSource: String) {
         uAudio = GLES30.glGetUniformLocation(program, "uAudio")
         uGeometry = GLES30.glGetUniformLocation(program, "uGeometry")
         uMouse = GLES30.glGetUniformLocation(program, "uMouse")
+        uHero = GLES30.glGetUniformLocation(program, "uHero")
+        uHeroAnim = GLES30.glGetUniformLocation(program, "uHeroAnim")
+        uCamera = GLES30.glGetUniformLocation(program, "uCamera")
+        uStats = GLES30.glGetUniformLocation(program, "uStats")
+        uCursorState = GLES30.glGetUniformLocation(program, "uCursorState")
+        uEnemies = GLES30.glGetUniformLocation(program, "uEnemies")
+        uEnemyMeta = GLES30.glGetUniformLocation(program, "uEnemyMeta")
+        uSlashes = GLES30.glGetUniformLocation(program, "uSlashes")
+        uSlashMeta = GLES30.glGetUniformLocation(program, "uSlashMeta")
+        uSparks = GLES30.glGetUniformLocation(program, "uSparks")
         lastError = null
         return true
     }
@@ -69,6 +89,7 @@ class GlShaderRenderer(private val vertexSource: String) {
         touchY: Float,
         touchPressed: Float,
         touchActive: Float,
+        arena: RoninArena.Uniforms? = null,
     ) {
         if (program == 0) return
         val w = width.coerceAtLeast(1)
@@ -91,6 +112,18 @@ class GlShaderRenderer(private val vertexSource: String) {
         }
         if (uMouse >= 0) {
             GLES30.glUniform4f(uMouse, touchX, touchY, touchPressed, touchActive)
+        }
+        if (arena != null) {
+            if (uHero >= 0) GLES30.glUniform4fv(uHero, 1, arena.hero, 0)
+            if (uHeroAnim >= 0) GLES30.glUniform4fv(uHeroAnim, 1, arena.heroAnim, 0)
+            if (uCamera >= 0) GLES30.glUniform4fv(uCamera, 1, arena.camera, 0)
+            if (uStats >= 0) GLES30.glUniform4fv(uStats, 1, arena.stats, 0)
+            if (uCursorState >= 0) GLES30.glUniform4fv(uCursorState, 1, arena.cursorState, 0)
+            if (uEnemies >= 0) GLES30.glUniform4fv(uEnemies, RoninArena.MAX_ENEMIES, arena.enemies, 0)
+            if (uEnemyMeta >= 0) GLES30.glUniform4fv(uEnemyMeta, RoninArena.MAX_ENEMIES, arena.enemyMeta, 0)
+            if (uSlashes >= 0) GLES30.glUniform4fv(uSlashes, RoninArena.MAX_SLASHES, arena.slashes, 0)
+            if (uSlashMeta >= 0) GLES30.glUniform4fv(uSlashMeta, RoninArena.MAX_SLASHES, arena.slashMeta, 0)
+            if (uSparks >= 0) GLES30.glUniform4fv(uSparks, RoninArena.MAX_SPARKS, arena.sparks, 0)
         }
         GLES30.glBindVertexArray(vao)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)

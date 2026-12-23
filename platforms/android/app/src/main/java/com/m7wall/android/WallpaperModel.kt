@@ -36,7 +36,7 @@ data class WallpaperItem(
 }
 
 data class AppConfig(
-    val currentId: String = "anime_multiverse",
+    val currentId: String = "ronin_storm",
     val fpsMode: FpsMode = FpsMode.AUTO,
     val scalingMode: ScalingMode = ScalingMode.FILL,
     val shaderSpeed: Float = 1.0f,
@@ -54,21 +54,21 @@ data class AppConfig(
 
 fun builtinWallpapers(): List<WallpaperItem> = listOf(
     WallpaperItem(
-        id = "anime_multiverse",
-        title = "Anime Multiverse",
+        id = "ronin_storm",
+        title = "Ronin Storm",
         kind = WallpaperKind.BUILTIN,
-        assetName = "shaders/anime_multiverse.frag",
+        assetName = "shaders/ronin_storm.frag",
     ),
     WallpaperItem(
-        id = "nebula_drift",
-        title = "Nebula Drift",
+        id = "void_singularity",
+        title = "Void Singularity",
         kind = WallpaperKind.BUILTIN,
-        assetName = "shaders/nebula_drift.frag",
+        assetName = "shaders/void_singularity.frag",
     ),
     WallpaperItem(
-        id = "synthwave_grid",
-        title = "Synthwave Grid",
+        id = "koi_eclipse",
+        title = "Koi Eclipse",
         kind = WallpaperKind.BUILTIN,
-        assetName = "shaders/synthwave_grid.frag",
+        assetName = "shaders/koi_eclipse.frag",
     ),
 )

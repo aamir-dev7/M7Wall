@@ -731,7 +731,7 @@ impl StudioApp {
             });
         });
         ui.label(
-            RichText::new("Verified online wallpapers from GitHub Releases (SHA-256 checked).")
+            RichText::new("Curated online wallpapers — verified with SHA-256 before importing.")
                 .size(12.0)
                 .color(TEXT_MUTED),
         );
@@ -768,69 +768,71 @@ impl StudioApp {
                             w.title.eq_ignore_ascii_case(&item.title) || w.id.contains(&item.id)
                         })
                     });
-                    Frame::new()
-                        .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.set_width(236.0);
-                            if let Some(tex) = self.catalog_thumbs.get(&item.id) {
-                                ui.image(egui::load::SizedTexture::new(
-                                    tex.id(),
-                                    Vec2::new(236.0, 128.0),
-                                ));
-                            } else {
-                                let (rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(236.0, 128.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().rect_filled(
-                                    rect,
-                                    CornerRadius::same(6),
-                                    Color32::from_rgb(28, 22, 47),
-                                );
-                                ui.painter().text(
-                                    rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    item.kind.to_uppercase(),
-                                    egui::FontId::proportional(13.0),
-                                    TEXT_MUTED,
-                                );
-                            }
-                            ui.add_space(8.0);
-                            ui.label(RichText::new(&item.title).strong().color(Color32::WHITE));
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} · {} · {}",
-                                    item.kind.to_uppercase(),
-                                    item.resolution,
-                                    catalog::format_bytes(item.size_bytes)
-                                ))
-                                .size(11.0)
-                                .color(TEXT_MUTED),
-                            );
-                            ui.add_space(8.0);
-                            if let Some((done, total)) = self.catalog_downloads.get(&item.id) {
-                                let pct = if *total > 0 {
-                                    ((*done as f32 / *total as f32) * 100.0).clamp(0.0, 100.0)
+                    ui.push_id(&item.id, |ui| {
+                        Frame::new()
+                            .fill(BG_CARD)
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.set_width(236.0);
+                                if let Some(tex) = self.catalog_thumbs.get(&item.id) {
+                                    ui.image(egui::load::SizedTexture::new(
+                                        tex.id(),
+                                        Vec2::new(236.0, 128.0),
+                                    ));
                                 } else {
-                                    0.0
-                                };
-                                ui.add_enabled(false, egui::Button::new(format!("{pct:.0}%")));
-                            } else if in_library {
-                                ui.add_enabled(false, egui::Button::new("In Library"));
-                            } else if ui
-                                .add(
-                                    egui::Button::new("Download")
-                                        .fill(ACCENT)
-                                        .corner_radius(CornerRadius::same(6)),
-                                )
-                                .clicked()
-                            {
-                                to_download = Some(item);
-                            }
-                        });
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(236.0, 128.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(6),
+                                        Color32::from_rgb(28, 22, 47),
+                                    );
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        item.kind.to_uppercase(),
+                                        egui::FontId::proportional(13.0),
+                                        TEXT_MUTED,
+                                    );
+                                }
+                                ui.add_space(8.0);
+                                ui.label(RichText::new(&item.title).strong().color(Color32::WHITE));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} · {} · {}",
+                                        item.kind.to_uppercase(),
+                                        item.resolution,
+                                        catalog::format_bytes(item.size_bytes)
+                                    ))
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                                );
+                                ui.add_space(8.0);
+                                if let Some((done, total)) = self.catalog_downloads.get(&item.id) {
+                                    let pct = if *total > 0 {
+                                        ((*done as f32 / *total as f32) * 100.0).clamp(0.0, 100.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    ui.add_enabled(false, egui::Button::new(format!("{pct:.0}%")));
+                                } else if in_library {
+                                    ui.add_enabled(false, egui::Button::new("Downloaded"));
+                                } else if ui
+                                    .add(
+                                        egui::Button::new("Download")
+                                            .fill(ACCENT)
+                                            .corner_radius(CornerRadius::same(6)),
+                                    )
+                                    .clicked()
+                                {
+                                    to_download = Some(item.clone());
+                                }
+                            });
+                    });
                 }
             });
         });
@@ -1375,20 +1377,20 @@ impl StudioApp {
 
 fn draw_shader_card_preview(painter: &egui::Painter, rect: egui::Rect, wp: &Wallpaper) {
     let (top, bot, accent) = match wp.shader_id.as_deref() {
-        Some("anime_multiverse") => (
-            Color32::from_rgb(16, 22, 48),
-            Color32::from_rgb(28, 44, 72),
-            Color32::from_rgb(96, 185, 255),
+        Some("ronin_storm") => (
+            Color32::from_rgb(14, 18, 28),
+            Color32::from_rgb(36, 12, 18),
+            Color32::from_rgb(220, 48, 56),
         ),
-        Some("nebula_drift") => (
-            Color32::from_rgb(26, 12, 58),
-            Color32::from_rgb(14, 54, 82),
-            Color32::from_rgb(218, 72, 160),
+        Some("void_singularity") => (
+            Color32::from_rgb(8, 10, 18),
+            Color32::from_rgb(28, 14, 6),
+            Color32::from_rgb(245, 168, 82),
         ),
-        Some("synthwave_grid") => (
-            Color32::from_rgb(82, 22, 98),
-            Color32::from_rgb(22, 8, 38),
-            Color32::from_rgb(255, 130, 68),
+        Some("koi_eclipse") => (
+            Color32::from_rgb(10, 32, 34),
+            Color32::from_rgb(18, 46, 44),
+            Color32::from_rgb(235, 92, 52),
         ),
         _ => (
             Color32::from_rgb(38, 34, 62),
