@@ -41,8 +41,8 @@ use windows::{
     core::{BOOL, PWSTR},
 };
 
-/// Never step below half framerate so UHD/HD wallpapers never collapse into a slideshow.
-const FLOOR: f32 = 0.5;
+/// Allow overloaded GPUs to step down to 1/3 rate so weak PCs never stay pinned at 100%.
+const FLOOR: f32 = 0.33;
 /// Throttle Win32/DWM/power polling to avoid CPU spikes in tight message loops.
 const HOLD_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Ignore transient GPU/frame spikes right after exiting a fullscreen game.
@@ -122,12 +122,15 @@ impl Governor {
             return;
         }
         // `gpu_busy` is strictly 3D/render utilization for this daemon (VideoDecode excluded).
-        let stressed = gpu_busy.is_some_and(|gpu| gpu > 55.0) || frame_cost > frame_period * 2;
+        let critical = gpu_busy.is_some_and(|gpu| gpu > 80.0);
+        let stressed =
+            critical || gpu_busy.is_some_and(|gpu| gpu > 55.0) || frame_cost > frame_period * 2;
         let idle = gpu_busy.is_none_or(|gpu| gpu < 25.0) && frame_cost < frame_period;
         if stressed {
             self.stressed_streak = self.stressed_streak.saturating_add(1);
-            if self.stressed_streak >= STRESSED_STREAK_TO_DROP && self.scale > FLOOR {
-                self.scale = (self.scale / 2.0).max(FLOOR);
+            let needed = if critical { 1 } else { STRESSED_STREAK_TO_DROP };
+            if self.stressed_streak >= needed && self.scale > FLOOR {
+                self.scale = (self.scale * 0.55).max(FLOOR);
                 self.stressed_streak = 0;
                 self.last_adjust = Some(now);
             }
@@ -148,8 +151,32 @@ impl Governor {
             || (!pause_fullscreen && self.fullscreen)
             || (!pause_battery && self.battery);
         if needs_poll {
+            let prev_fs = self.fullscreen;
+            let prev_bat = self.battery;
             self.fullscreen = pause_fullscreen && fullscreen_app_running();
             self.battery = pause_battery && battery_saver_on();
+            if self.fullscreen != prev_fs {
+                m7wall_shared::append_log(
+                    "daemon.log",
+                    "INFO",
+                    if self.fullscreen {
+                        "Wallpaper paused: fullscreen app detected"
+                    } else {
+                        "Wallpaper resumed: fullscreen app exited"
+                    },
+                );
+            }
+            if self.battery != prev_bat {
+                m7wall_shared::append_log(
+                    "daemon.log",
+                    "INFO",
+                    if self.battery {
+                        "Wallpaper paused: battery saver enabled"
+                    } else {
+                        "Wallpaper resumed: battery saver disabled"
+                    },
+                );
+            }
             self.last_hold_check = Some(Instant::now());
         }
         self.fullscreen || self.battery
@@ -489,21 +516,22 @@ mod tests {
             Duration::from_millis(50),
             Duration::from_millis(16),
         );
-        assert_eq!(gov.scale(), 0.5);
+        assert!((gov.scale() - 0.55).abs() < 0.01);
 
-        // Floor prevents collapsing below 0.5x FPS.
+        // Critical >80% overload steps down quickly to FLOOR (0.33) and never below it.
         gov.feed_at(
             t1 + Duration::from_secs(4),
             Some(99.0),
             Duration::from_millis(90),
             Duration::from_millis(16),
         );
+        assert!((gov.scale() - FLOOR).abs() < 0.01);
         gov.feed_at(
-            t1 + Duration::from_secs(5),
+            t1 + Duration::from_secs(7),
             Some(99.0),
             Duration::from_millis(90),
             Duration::from_millis(16),
         );
-        assert_eq!(gov.scale(), 0.5);
+        assert!((gov.scale() - FLOOR).abs() < 0.01);
     }
 }

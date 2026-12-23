@@ -35,6 +35,7 @@ use crate::governor;
 
 const OCCLUSION_POLL_INTERVAL: Duration = Duration::from_millis(300);
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
+const THUMBNAIL_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(25);
 const EVENT_LOADED_DATA: u32 = 1 << 0;
 const EVENT_CAN_PLAY: u32 = 1 << 1;
 const EVENT_FIRST_FRAME_READY: u32 = 1 << 2;
@@ -477,9 +478,9 @@ fn swapchain_dimensions(target_w: u32, target_h: u32, vid_w: u32, vid_h: u32) ->
         .min(1.0);
     let mut sw = ((f64::from(tw) * scale).round() as u32).clamp(2, tw);
     let mut sh = ((f64::from(th) * scale).round() as u32).clamp(2, th);
-    if dedicated_vram_mb().is_some_and(|mb| mb < 2048) {
+    if is_lite_gpu() {
         let pixels = u64::from(sw) * u64::from(sh);
-        const LITE_MAX_PIXELS: u64 = 1920 * 1080;
+        const LITE_MAX_PIXELS: u64 = 1280 * 720;
         if pixels > LITE_MAX_PIXELS {
             scale *= (LITE_MAX_PIXELS as f64 / pixels as f64).sqrt();
             sw = ((f64::from(tw) * scale).round() as u32).clamp(2, tw);
@@ -721,14 +722,37 @@ impl DesktopVideo {
 }
 
 // First adapter's dedicated VRAM (MiB) for weak-GPU quality tuning.
+pub(crate) fn is_lite_vram(vram_mb: Option<u64>) -> bool {
+    vram_mb.is_none_or(|mb| mb < 2048)
+}
+
+/// Returns the highest dedicated VRAM (MiB) across non-software DXGI adapters.
+/// Shared-memory iGPUs/APUs/VMs report 0 (`None`), which `is_lite_vram` treats as lite.
 pub(crate) fn dedicated_vram_mb() -> Option<u64> {
     // SAFETY: DXGI adapter query only; no resources are created.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters(0).ok()?;
-        let desc = adapter.GetDesc().ok()?;
-        (desc.DedicatedVideoMemory > 0).then_some(desc.DedicatedVideoMemory as u64 / 1048576)
+        let mut best: Option<u64> = None;
+        let mut index = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(index) {
+            index += 1;
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            let mb = desc.DedicatedVideoMemory as u64 / 1048576;
+            if mb > 0 {
+                best = Some(best.map_or(mb, |prev| prev.max(mb)));
+            }
+        }
+        best
     }
+}
+
+pub(crate) fn is_lite_gpu() -> bool {
+    is_lite_vram(dedicated_vram_mb())
 }
 
 fn rectangles(
@@ -775,7 +799,7 @@ fn rectangles(
 
 pub fn thumbnail(path: &Path, output: &Path) -> Result<(u32, u32, Option<f32>)> {
     let media_engine_result = (|| -> Result<(u32, u32)> {
-        let (source, _) = Source::open_ready(path, true, 0, false, FIRST_FRAME_TIMEOUT)?;
+        let (source, _) = Source::open_ready(path, true, 0, false, THUMBNAIL_FIRST_FRAME_TIMEOUT)?;
         let (w, h) = source.dimensions()?;
         let width = w.min(640);
         let height = (u64::from(width) * u64::from(h) / u64::from(w)).clamp(1, 640) as u32;
@@ -984,4 +1008,19 @@ pub(crate) fn validate_proxy_with_runtime(path: &Path, expected: (u32, u32)) -> 
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_lite_vram;
+
+    #[test]
+    fn shared_and_low_vram_gpus_use_lite_profile() {
+        assert!(is_lite_vram(None));
+        assert!(is_lite_vram(Some(0)));
+        assert!(is_lite_vram(Some(1024)));
+        assert!(is_lite_vram(Some(2047)));
+        assert!(!is_lite_vram(Some(2048)));
+        assert!(!is_lite_vram(Some(8192)));
+    }
 }

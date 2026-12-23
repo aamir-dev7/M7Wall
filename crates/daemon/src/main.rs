@@ -181,7 +181,7 @@ fn run() -> Result<()> {
                 // Debounce a burst of jobs once, then build the whole batch
                 // back to back instead of waiting again for every job.
                 let mut batch = vec![job];
-                let deadline = Instant::now() + Duration::from_secs(10);
+                let deadline = Instant::now() + Duration::from_secs(20);
                 loop {
                     match proxy_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                     {
@@ -588,6 +588,7 @@ struct Daemon {
     proxy_paused: Arc<AtomicBool>,
     proxy_pending: HashSet<PathBuf>,
     proxy_failed: HashMap<PathBuf, Instant>,
+    proxy_ready_pending: bool,
     was_held: bool,
     endpoint: Endpoint,
     catalog_downloads: Arc<Mutex<Vec<CatalogDownloadEntry>>>,
@@ -623,6 +624,7 @@ impl Daemon {
             proxy_paused,
             proxy_pending: HashSet::new(),
             proxy_failed: HashMap::new(),
+            proxy_ready_pending: false,
             was_held: false,
             endpoint,
             catalog_downloads: Arc::new(Mutex::new(Vec::new())),
@@ -644,6 +646,7 @@ impl Daemon {
         if status != RESUME_MESSAGE || !self.config.has_selection(&self.display_list) {
             self.engine.take();
             self.audio.take();
+            self.proxy_ready_pending = false;
             self.retry = None;
             self.retry_failures = 0;
             self.error = None;
@@ -670,6 +673,7 @@ impl Daemon {
                 Ok(mut engine) => {
                     self.queue_proxy_jobs(engine.take_proxy_jobs());
                     self.engine = Some(engine);
+                    self.proxy_ready_pending = false;
                     self.retry = None;
                     self.retry_failures = 0;
                     self.error = None;
@@ -704,6 +708,14 @@ impl Daemon {
                             3 => 20,
                             _ => 60,
                         };
+                        append_log(
+                            "daemon.log",
+                            "INFO",
+                            &format!(
+                                "Retrying wallpaper engine in {secs}s (attempt {})",
+                                self.retry_failures
+                            ),
+                        );
                         Duration::from_secs(secs)
                     };
                     self.retry = Some(Instant::now() + delay);
@@ -757,6 +769,20 @@ impl Daemon {
         if !self.proxy_active(&job.wallpaper_id) || self.status != RESUME_MESSAGE {
             return;
         }
+        // Avoid tearing down an actively playing wallpaper mid-playback (which stalls
+        // heavy videos). Swap seamlessly on resume from hold or the next refresh/apply.
+        if self.engine.is_some() && !self.was_held {
+            self.proxy_ready_pending = true;
+            append_log(
+                "daemon.log",
+                "INFO",
+                &format!(
+                    "Playback proxy ready for {}; deferring swap until hold resume or next apply.",
+                    job.source.display()
+                ),
+            );
+            return;
+        }
 
         match Engine::new(
             &self.config,
@@ -767,10 +793,12 @@ impl Daemon {
             Ok(mut engine) => {
                 self.queue_proxy_jobs(engine.take_proxy_jobs());
                 self.engine = Some(engine);
+                self.proxy_ready_pending = false;
                 self.retry = None;
                 self.error = None;
             }
             Err(error) => {
+                self.proxy_ready_pending = false;
                 self.proxy_failed
                     .insert(job.cache, Instant::now() + Duration::from_secs(600));
                 log_error(&format!(
@@ -801,16 +829,48 @@ impl Daemon {
                 self.refresh();
             }
         }
-        let Some(engine) = &mut self.engine else {
+        if self.engine.is_none() {
             return;
-        };
+        }
         // Hold the last frame while a fullscreen app owns the screen or the
         // battery policy says so — media engines and background proxy encoding
         // park so GPU/encoder headroom stays 100% free for games and recorders.
         let hold = self
             .governor
             .should_hold(self.config.pause_fullscreen, self.config.pause_battery);
-        self.proxy_paused.store(hold, Ordering::Release);
+        let proxy_busy = hold
+            || self.sampler.render_gpu().is_some_and(|g| g > 65.0)
+            || self.governor.scale() < 1.0;
+        self.proxy_paused.store(proxy_busy, Ordering::Release);
+        if !hold && self.was_held && self.proxy_ready_pending {
+            self.proxy_ready_pending = false;
+            match Engine::new(
+                &self.config,
+                &self.display_list,
+                self.hwnd,
+                &mut self.shared_gpu,
+            ) {
+                Ok(mut next) => {
+                    append_log(
+                        "daemon.log",
+                        "INFO",
+                        "Swapped to verified playback proxy on resume from hold.",
+                    );
+                    self.queue_proxy_jobs(next.take_proxy_jobs());
+                    self.engine = Some(next);
+                    self.retry = None;
+                    self.error = None;
+                }
+                Err(error) => {
+                    log_error(&format!(
+                        "Deferred playback proxy could not be opened on resume; keeping current wallpaper: {error:#}"
+                    ));
+                }
+            }
+        }
+        let Some(engine) = &mut self.engine else {
+            return;
+        };
         if hold {
             self.was_held = true;
             engine.hold_until(now + Duration::from_millis(500));
@@ -856,7 +916,7 @@ impl Daemon {
             Ok(false) => {}
             Err(error) => {
                 let detail = format!("{error:#}");
-                log_error(&detail);
+                log_error(&format!("Draw error (retrying in 3s): {detail}"));
                 self.error = Some(detail);
                 self.engine.take();
                 self.retry = Some(now + Duration::from_secs(3));
@@ -1158,6 +1218,7 @@ impl Daemon {
         self.config = config;
         if rebuild {
             self.engine = replacement;
+            self.proxy_ready_pending = false;
             self.retry = None;
             self.retry_failures = 0;
             self.error = None;
@@ -1686,7 +1747,7 @@ impl Engine {
                 displays.len()
             ),
         );
-        let lite = video::dedicated_vram_mb().is_some_and(|mb| mb < 2048);
+        let lite = video::is_lite_gpu();
         let mut layers = Vec::new();
         let mut proxy_jobs = Vec::new();
         if config.scaling == Scaling::Span {

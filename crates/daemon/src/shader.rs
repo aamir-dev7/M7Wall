@@ -142,6 +142,20 @@ impl Gpu {
                 ..Default::default()
             }))
         })?;
+        let info = adapter.get_info();
+        let vram = crate::video::dedicated_vram_mb();
+        m7wall_shared::append_log(
+            "daemon.log",
+            "INFO",
+            &format!(
+                "Selected GPU adapter=\"{}\" backend={:?} type={:?} vram_mb={} lite={}",
+                info.name,
+                info.backend,
+                info.device_type,
+                vram.map_or_else(|| "shared/0".into(), |m| m.to_string()),
+                crate::video::is_lite_vram(vram),
+            ),
+        );
         Ok(Self {
             instance,
             adapter,
@@ -383,7 +397,13 @@ fn surface_render_size(
     if backend != Backend::Dx12 || (!lite && w <= 1920 && h <= 1080) {
         return (w, h);
     }
-    let (max_w, max_h) = if lite { (1280, 720) } else { (2560, 1440) };
+    let (max_w, max_h) = if lite {
+        (1280, 720)
+    } else if crate::video::dedicated_vram_mb().is_some_and(|mb| mb >= 6144) {
+        (2560, 1440)
+    } else {
+        (1920, 1080)
+    };
     let max_w = max_w.min(max_dim);
     let max_h = max_h.min(max_dim);
     if w <= max_w && h <= max_h {
