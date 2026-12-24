@@ -114,3 +114,13 @@ jobs:
             **Notes**:
             - For video wallpapers, install `ffmpeg`: `sudo apt install ffmpeg`.
             - GNOME Wayland does not expose `wlr-layer-shell`; use **GNOME on X11**, KDE Plasma, Hyprland, or Sway for desktop-layer wallpapers.
+
+      - name: Mirror Linux packages onto Latest release
+        if: startsWith(github.ref, 'refs/tags/linux-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LINUX_TAG: ${{ github.ref_name }}
+        working-directory: .
+        run: |
+          chmod +x tools/sync-latest-release.sh
+          LINUX_DIST_DIR="platforms/linux/dist" ./tools/sync-latest-release.sh

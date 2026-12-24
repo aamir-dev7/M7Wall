@@ -63,34 +63,22 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           name: M7Wallpaper-win-x64
           path: artifact
-      - name: Publish GitHub release
+      - name: Publish unified Latest release (Windows + Linux + Android)
         env:
           GH_TOKEN: ${{ github.token }}
-          NOTES: |-
-            ## M7Wallpaper ${{ github.ref_name }}
-
-            Native Rust live wallpapers for Windows 10 (1809+) and Windows 11 x64 — videos and shaders, standalone setup (no VC++ Redistributable required).
-
-            ### Install
-            Download `M7Wallpaper-Setup.exe`, run it (per-user, no admin), and choose from the 3 pre-loaded shaders or import your own videos/shaders in Studio.
-            Verify checksum: `Get-FileHash M7Wallpaper-Setup.exe` should match `SHA256SUMS.txt`.
-
-            ### What's New in ${{ github.ref_name }}
-            - **Discover Vercel Blob Download Fix**: Fixed `stream_https_get` so downloads and previews from `*.public.blob.vercel-storage.com` succeed instead of reporting `Blocked untrusted download host`
-            - **Discover JPEG Thumbnails & Clean Card Layout**: Enabled JPEG decoding in Studio, sniffed JPG/PNG format for cached thumbnails, and stacked Discover card title, metadata, and full-width Download button cleanly with zero overlap
-            - **Everything from v0.1.7 / v0.1.8**: Smooth UHD/4K60 playback (`VideoDecode` excluded from FPS governor), triple-buffered DXGI swapchain (`BufferCount: 3`), instant post-fullscreen-game resume, and OBS/recorder-friendly proxy pausing
-
-            Requires Windows 10 (1809+) or Windows 11 x64. Unsigned releases may trigger generic heuristic notices in some AV scanners while building reputation.
+          WIN_ARTIFACT_DIR: artifact
         run: |
-          printf '%s\n' "$NOTES" > release-notes.md
           gh release view "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
             gh release create "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" \
-              --title "M7Wallpaper ${{ github.ref_name }}" --notes-file release-notes.md
-          gh release upload "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" --clobber \
-            artifact/M7Wallpaper-Setup.exe artifact/SHA256SUMS.txt
-          gh release edit "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" --draft=false
+              --title "M7Wallpaper ${{ github.ref_name }} (Windows + Linux + Android)" \
+              --notes "Preparing multi-platform release assets..."
+          chmod +x tools/sync-latest-release.sh
+          ./tools/sync-latest-release.sh "${{ github.ref_name }}"
