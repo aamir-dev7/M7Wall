@@ -143,10 +143,29 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let _mutex_guard = MutexGuard(mutex);
-    let listener = match listen() {
-        Ok(listener) => listener,
-        Err(_) if send(&Command::Status).is_ok() => return Ok(()),
-        Err(error) => return Err(error).context("Start M7Wall named pipe"),
+    let listener = {
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        loop {
+            match listen() {
+                Ok(listener) => break listener,
+                Err(_) if send(&Command::Status).is_ok() => return Ok(()),
+                Err(error) => {
+                    let os_err = error
+                        .downcast_ref::<std::io::Error>()
+                        .and_then(std::io::Error::raw_os_error);
+                    if matches!(os_err, Some(5 | 231)) && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(100));
+                        continue;
+                    }
+                    if os_err == Some(5) {
+                        return Err(error).context(
+                            "Start M7Wall named pipe: access denied — close any elevated M7Wallpaper instance or check security software (os error 5)",
+                        );
+                    }
+                    return Err(error).context("Start M7Wall named pipe");
+                }
+            }
+        }
     };
     let _media = video::MediaRuntime::start()
         .map_err(|error| log_error(&format!("Video startup: {error:#}")))

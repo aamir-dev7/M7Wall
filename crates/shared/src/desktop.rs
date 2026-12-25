@@ -144,7 +144,7 @@ impl Drop for OwnedRegKey {
     }
 }
 
-fn current_user_sid() -> anyhow::Result<String> {
+pub fn current_user_sid() -> anyhow::Result<String> {
     let mut token = HANDLE::default();
     // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle and `token` is a valid out pointer.
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }

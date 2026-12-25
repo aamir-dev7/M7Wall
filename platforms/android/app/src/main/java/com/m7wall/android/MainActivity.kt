@@ -13,6 +13,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.OpenableColumns
 import android.text.TextUtils
 import android.view.Gravity
@@ -1231,6 +1232,7 @@ class MainActivity : AppCompatActivity() {
             addView(toggle("Pause on Battery Saver", config.pauseOnBatterySaver) {
                 config = config.copy(pauseOnBatterySaver = it)
                 store.save(config)
+                refreshErrorBanner()
             })
         })
         content.addView(spacer(10))
@@ -1498,12 +1500,24 @@ class MainActivity : AppCompatActivity() {
     // ---------------------------------------------------------------- helpers
 
     private fun refreshErrorBanner() {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val batteryPaused = config.pauseOnBatterySaver && (pm?.isPowerSaveMode == true)
         val lastErr = store.getLastError()
-        if (lastErr.isNullOrBlank()) {
-            errorBanner.visibility = View.GONE
-        } else {
+        if (batteryPaused) {
+            statusLabel.text = "Paused · Battery Saver is ON"
+            statusLabel.setTextColor(getColor(R.color.m7_warn))
+            errorBanner.text =
+                "Battery Saver is ON — live wallpaper is paused. Turn off Battery Saver or disable 'Pause on Battery Saver' in Settings."
+            errorBanner.visibility = View.VISIBLE
+        } else if (!lastErr.isNullOrBlank()) {
+            statusLabel.text = "Ready · tap a wallpaper to apply"
+            statusLabel.setTextColor(getColor(R.color.m7_ok))
             errorBanner.text = "Last engine notice: $lastErr"
             errorBanner.visibility = View.VISIBLE
+        } else {
+            statusLabel.text = "Ready · tap a wallpaper to apply"
+            statusLabel.setTextColor(getColor(R.color.m7_ok))
+            errorBanner.visibility = View.GONE
         }
     }
 

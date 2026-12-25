@@ -1049,8 +1049,7 @@ pub struct Reply {
     pub error: Option<String>,
 }
 
-fn pipe_name() -> Result<String> {
-    let name = std::env::var("M7WALL_PIPE_NAME").unwrap_or_else(|_| PIPE_NAME.to_string());
+fn validate_pipe_name(name: &str) -> Result<String> {
     if name.is_empty()
         || name.len() > 64
         || !name
@@ -1060,7 +1059,20 @@ fn pipe_name() -> Result<String> {
     {
         bail!("Invalid M7WALL_PIPE_NAME");
     }
-    Ok(name)
+    Ok(name.to_string())
+}
+
+fn pipe_name() -> Result<String> {
+    if let Ok(explicit) = std::env::var("M7WALL_PIPE_NAME") {
+        return validate_pipe_name(&explicit);
+    }
+    if let Ok(sid) = desktop::current_user_sid()
+        && let Ok(hash) = diagnostics::sha256_bytes_cng(sid.as_bytes())
+        && hash.len() >= 12
+    {
+        return validate_pipe_name(&format!("{PIPE_NAME}_{}", &hash[..12]));
+    }
+    Ok(PIPE_NAME.to_string())
 }
 
 pub fn listen() -> Result<interprocess::local_socket::Listener> {
@@ -1301,5 +1313,17 @@ mod tests {
         {
             assert!(!report.to_lowercase().contains(&user.to_lowercase()));
         }
+    }
+
+    #[test]
+    fn validate_pipe_name_checks_safety() {
+        assert_eq!(
+            validate_pipe_name("m7wall_ipc_0123456789ab").unwrap(),
+            "m7wall_ipc_0123456789ab"
+        );
+        assert!(validate_pipe_name("").is_err());
+        assert!(validate_pipe_name("../evil").is_err());
+        assert!(validate_pipe_name("bad\\slash").is_err());
+        assert!(validate_pipe_name(&"a".repeat(65)).is_err());
     }
 }

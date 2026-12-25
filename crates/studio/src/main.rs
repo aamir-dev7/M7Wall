@@ -78,9 +78,26 @@ fn install_panic_hook() {
         if let Ok(dir) = config_dir() {
             let _ = fs::create_dir_all(&dir);
             let _ = fs::write(dir.join("studio-error.log"), &message);
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("egui-wgpu")
+                || lower.contains("staging buffer")
+                || lower.contains("device lost")
+            {
+                let _ = fs::write(dir.join("dx12-fallback.flag"), updater::CURRENT_VERSION);
+            }
         }
         let _ = writeln!(io::stderr(), "{message}");
     }));
+}
+
+fn should_force_safe_gpu() -> bool {
+    let Ok(dir) = config_dir() else {
+        return false;
+    };
+    let flag = dir.join("dx12-fallback.flag");
+    fs::read_to_string(flag)
+        .map(|s| s.trim() == updater::CURRENT_VERSION)
+        .unwrap_or(false)
 }
 
 fn show_fatal_error(message: &str) {
@@ -225,7 +242,16 @@ fn select_best_adapter(
 
 fn launch() -> eframe::Result {
     let force_opaque = std::env::args().any(|arg| arg == "--opaque");
-    let safe_gpu = std::env::args().any(|arg| arg == "--safe-gpu");
+    let cli_safe_gpu = std::env::args().any(|arg| arg == "--safe-gpu");
+    let auto_safe_gpu = !cli_safe_gpu && should_force_safe_gpu();
+    let safe_gpu = cli_safe_gpu || auto_safe_gpu;
+    if auto_safe_gpu {
+        append_log(
+            "studio.log",
+            "WARN",
+            "Previous DX12 crash detected; automatically falling back to Vulkan/GL",
+        );
+    }
     append_log(
         "studio.log",
         "INFO",

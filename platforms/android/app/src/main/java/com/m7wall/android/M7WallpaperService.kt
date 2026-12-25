@@ -242,6 +242,7 @@ class M7WallpaperService : WallpaperService() {
             var videoEverDrew = false
             var anyFrameEverDrawn = false
             var confirmedApplyNonce = 0L
+            var lastPauseReason: String? = null
 
             try {
                 while (running) {
@@ -254,6 +255,15 @@ class M7WallpaperService : WallpaperService() {
                     // EXCEPT while fulfilling a user-triggered apply request so the real
                     // live frame confirms onto the wallpaper surface immediately.
                     if ((!isVisibleNow && !hasPendingApply) || !screenOn || (batteryPaused && !hasPendingApply)) {
+                        val reason = when {
+                            !screenOn -> "screen_off"
+                            batteryPaused && !hasPendingApply -> "battery_saver"
+                            else -> "hidden"
+                        }
+                        if (reason != lastPauseReason) {
+                            lastPauseReason = reason
+                            android.util.Log.i("M7Video", "engine paused: $reason")
+                        }
                         videoRenderer.setPaused(true)
                         lock.withLock {
                             while (running &&
@@ -276,11 +286,19 @@ class M7WallpaperService : WallpaperService() {
                         if (running && visible && powerManager.isInteractive &&
                             !(config.pauseOnBatterySaver && powerManager.isPowerSaveMode)
                         ) {
+                            if (lastPauseReason != null) {
+                                android.util.Log.i("M7Video", "engine resumed from $lastPauseReason")
+                                lastPauseReason = null
+                            }
                             videoRenderer.setPaused(false)
                             videoRenderer.resetFrameWatchdog()
                             videoRenderer.ensurePlaying(System.nanoTime())
                         }
                         continue
+                    }
+                    if (lastPauseReason != null) {
+                        android.util.Log.i("M7Video", "engine resumed from $lastPauseReason")
+                        lastPauseReason = null
                     }
 
                     if (configDirty) {
@@ -319,6 +337,7 @@ class M7WallpaperService : WallpaperService() {
                                 store.setLastError(null)
                             } else {
                                 val err = shaderRenderer.lastError ?: "Shader failed to load"
+                                android.util.Log.w("M7Video", "shader compile failed (${active.id}): $err")
                                 // Keep fallback shader active so a bad import never turns black.
                                 store.setLastError(err)
                                 if (applyNonceForKey != 0L) {
