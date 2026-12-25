@@ -75,6 +75,13 @@ jobs:
           chmod +x /tmp/appimagetool
           sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
           APPIMAGE_EXTRACT_AND_RUN=1 ./packaging/build-appimage.sh "$VERSION"
+          DEB_FILE="dist/m7wall_${VERSION}_amd64.deb"
+          if [[ -f "$DEB_FILE" ]]; then
+            DEB_SHA="$(sha256sum "$DEB_FILE" | awk '{print $1}')"
+            sed -e "s/^pkgver=.*/pkgver=${VERSION}/" \
+                -e "s/^sha256sums=.*/sha256sums=('${DEB_SHA}')/" \
+                packaging/aur/PKGBUILD > dist/PKGBUILD
+          fi
           cd dist
           sha256sum ./* > SHA256SUMS.txt
 
@@ -113,7 +120,9 @@ jobs:
 
             **Notes**:
             - For video wallpapers, install `ffmpeg`: `sudo apt install ffmpeg`.
-            - GNOME Wayland does not expose `wlr-layer-shell`; use **GNOME on X11**, KDE Plasma, Hyprland, or Sway for desktop-layer wallpapers.
+            - Fullscreen auto-pause works on **X11**, **Hyprland**, **Sway**, and **Niri** (`niri msg`), with Wayland `wl_pointer` cursor interaction on desktop layer surfaces.
+            - GNOME Wayland does not expose `wlr-layer-shell`; use **GNOME on X11**, KDE Plasma, Hyprland, Sway, or Niri.
+            - **Arch / EndeavourOS / CachyOS**: A ready-to-use `m7wall-bin` `PKGBUILD` (with exact SHA-256) is attached below.
 
       - name: Mirror Linux packages onto Latest release
         if: startsWith(github.ref, 'refs/tags/linux-v')

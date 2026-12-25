@@ -1,0 +1,25 @@
+# Maintainer: Minato Dev7 <https://github.com/aamir-dev7/M7Wall>
+pkgname=m7wall-bin
+pkgver=0.1.8
+pkgrel=1
+pkgdesc="Lightweight live wallpaper engine for Linux (X11 & Wayland layer-shell: Hyprland, Sway, Niri)"
+arch=('x86_64')
+url="https://github.com/aamir-dev7/M7Wall"
+license=('MIT')
+depends=('gtk3' 'libx11' 'libxkbcommon' 'wayland' 'vulkan-icd-loader')
+optdepends=(
+  'ffmpeg: hardware/software video wallpaper playback'
+  'pipewire: audio-reactive shaders'
+  'hyprland: fullscreen auto-pause on Hyprland'
+  'sway: fullscreen auto-pause on Sway'
+  'niri: fullscreen auto-pause on Niri'
+)
+provides=('m7wall')
+conflicts=('m7wall')
+source=("https://github.com/aamir-dev7/M7Wall/releases/download/linux-v${pkgver}/m7wall_${pkgver}_amd64.deb")
+sha256sums=('SKIP')
+
+package() {
+  bsdtar -xf "${srcdir}/m7wall_${pkgver}_amd64.deb" data.tar.*
+  bsdtar -xf data.tar.* -C "${pkgdir}/"
+}

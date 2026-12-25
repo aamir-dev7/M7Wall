@@ -13,11 +13,13 @@ use raw_window_handle::{
     XcbWindowHandle,
 };
 use wayland_client::{
-    Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
     protocol::{
         wl_compositor::WlCompositor,
         wl_output::{self, WlOutput},
+        wl_pointer::{self, WlPointer},
         wl_registry::{self, WlRegistry},
+        wl_seat::{self, WlSeat},
         wl_surface::WlSurface,
     },
 };
@@ -134,7 +136,8 @@ impl DisplayBackend {
     pub fn pointer_for(&self, info: &DisplayInfo) -> PointerState {
         match self {
             Self::X11(x11) => x11.query_pointer_for(info),
-            Self::Wayland(_) | Self::GnomeWayland | Self::Headless => PointerState::default(),
+            Self::Wayland(wl) => wl.pointer_for(info),
+            Self::GnomeWayland | Self::Headless => PointerState::default(),
         }
     }
 
@@ -147,7 +150,7 @@ impl DisplayBackend {
     }
 }
 
-// Fullscreen check via hyprctl/swaymsg only when that compositor env var is set.
+// Fullscreen check via hyprctl/swaymsg/niri only when that compositor env var is set.
 fn wayland_compositor_fullscreen() -> bool {
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         let Ok(out) = Command::new("hyprctl")
@@ -174,9 +177,73 @@ fn wayland_compositor_fullscreen() -> bool {
             return text.contains("\"fullscreen_mode\": 1")
                 || text.contains("\"fullscreen_mode\":1");
         }
+        return false;
+    }
+    if std::env::var_os("NIRI_SOCKET").is_some() {
+        let Ok(win_out) = Command::new("niri")
+            .args(["msg", "--json", "focused-window"])
+            .output()
+        else {
+            return false;
+        };
+        if !win_out.status.success() {
+            return false;
+        }
+        let win_json = String::from_utf8_lossy(&win_out.stdout);
+        let out_json = Command::new("niri")
+            .args(["msg", "--json", "focused-output"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        return parse_niri_fullscreen(&win_json, out_json.as_deref());
     }
     false
 }
+
+fn parse_niri_fullscreen(win_json: &str, out_json: Option<&str>) -> bool {
+    let Ok(win) = serde_json::from_str::<serde_json::Value>(win_json) else {
+        return false;
+    };
+    if win.is_null() {
+        return false;
+    }
+    if win.get("is_fullscreen").and_then(|v| v.as_bool()) == Some(true) {
+        return true;
+    }
+    let Some(out_text) = out_json else {
+        return false;
+    };
+    let Ok(out) = serde_json::from_str::<serde_json::Value>(out_text) else {
+        return false;
+    };
+    let (Some(win_size), Some(out_w), Some(out_h)) = (
+        win.pointer("/layout/window_size")
+            .and_then(|v| v.as_array()),
+        out.pointer("/logical/width").and_then(|v| v.as_i64()),
+        out.pointer("/logical/height").and_then(|v| v.as_i64()),
+    ) else {
+        return false;
+    };
+    if win_size.len() == 2
+        && let (Some(w), Some(h)) = (win_size[0].as_i64(), win_size[1].as_i64())
+        && out_w > 0
+        && out_h > 0
+    {
+        return (w - out_w).abs() <= 2 && (h - out_h).abs() <= 2;
+    }
+    false
+}
+
+fn normalize_pointer(surface_x: f64, surface_y: f64, width: u32, height: u32) -> (f32, f32) {
+    let w = width.max(1) as f64;
+    let h = height.max(1) as f64;
+    let u = (surface_x / w).clamp(0.0, 1.0) as f32;
+    let v = (1.0 - surface_y / h).clamp(0.0, 1.0) as f32;
+    (u, v)
+}
+
+const BTN_LEFT: u32 = 272;
 
 struct WaylandOutput {
     id: String,
@@ -194,6 +261,10 @@ struct WaylandOutput {
 struct WaylandState {
     compositor: Option<WlCompositor>,
     layer_shell: Option<ZwlrLayerShellV1>,
+    seat: Option<WlSeat>,
+    pointer: Option<WlPointer>,
+    pointer_output_id: Option<String>,
+    pointer_state: PointerState,
     outputs: Vec<WaylandOutput>,
     /// Queue removed/closed outputs so `wgpu::Surface` drops BEFORE `wl_surface::destroy()`.
     pending_destroy: Vec<WaylandOutput>,
@@ -217,6 +288,11 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 .position(|o| o.id == format!("wl-{name}"))
             {
                 let removed = state.outputs.remove(index);
+                if state.pointer_output_id.as_deref() == Some(removed.id.as_str()) {
+                    state.pointer_output_id = None;
+                    state.pointer_state.inside = 0.0;
+                    state.pointer_state.pressed = 0.0;
+                }
                 state.removed_ids.push(removed.id.clone());
                 state.pending_destroy.push(removed);
             }
@@ -236,6 +312,12 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
                 "zwlr_layer_shell_v1" => {
                     state.layer_shell =
                         Some(registry.bind::<ZwlrLayerShellV1, _, _>(name, version.min(4), qh, ()));
+                }
+                "wl_seat" => {
+                    if state.seat.is_none() {
+                        state.seat =
+                            Some(registry.bind::<WlSeat, _, _>(name, version.min(7), qh, ()));
+                    }
                 }
                 "wl_output" => {
                     let output = registry.bind::<WlOutput, _, _>(name, version.min(4), qh, name);
@@ -280,6 +362,96 @@ impl Dispatch<ZwlrLayerShellV1, ()> for WaylandState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+    }
+}
+
+impl Dispatch<WlSeat, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        seat: &WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            let has_pointer = caps.contains(wl_seat::Capability::Pointer);
+            if has_pointer && state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            } else if !has_pointer && let Some(ptr) = state.pointer.take() {
+                ptr.release();
+                state.pointer_output_id = None;
+                state.pointer_state = PointerState::default();
+            }
+        }
+    }
+}
+
+impl Dispatch<WlPointer, ()> for WaylandState {
+    fn event(
+        state: &mut Self,
+        _: &WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface,
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                if let Some(out) = state.outputs.iter().find(|o| {
+                    o.wl_surface
+                        .as_ref()
+                        .is_some_and(|s| s.id() == surface.id())
+                }) {
+                    let (u, v) = normalize_pointer(surface_x, surface_y, out.width, out.height);
+                    state.pointer_output_id = Some(out.id.clone());
+                    state.pointer_state.u = u;
+                    state.pointer_state.v = v;
+                    state.pointer_state.inside = 1.0;
+                }
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                if let Some(active_id) = state.pointer_output_id.as_deref()
+                    && let Some(out) = state.outputs.iter().find(|o| o.id == active_id)
+                {
+                    let (u, v) = normalize_pointer(surface_x, surface_y, out.width, out.height);
+                    state.pointer_state.u = u;
+                    state.pointer_state.v = v;
+                }
+            }
+            wl_pointer::Event::Button {
+                button,
+                state: btn_state,
+                ..
+            } => {
+                if button == BTN_LEFT {
+                    state.pointer_state.pressed =
+                        if matches!(btn_state, WEnum::Value(wl_pointer::ButtonState::Pressed)) {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                }
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer_output_id = None;
+                state.pointer_state.inside = 0.0;
+                state.pointer_state.pressed = 0.0;
+            }
+            _ => {}
+        }
     }
 }
 
@@ -399,6 +571,10 @@ impl WaylandBackend {
         let mut state = WaylandState {
             compositor: None,
             layer_shell: None,
+            seat: None,
+            pointer: None,
+            pointer_output_id: None,
+            pointer_state: PointerState::default(),
             outputs: Vec::new(),
             pending_destroy: Vec::new(),
             removed_ids: Vec::new(),
@@ -424,6 +600,14 @@ impl WaylandBackend {
             state,
             last_roundtrip: Instant::now(),
         })
+    }
+
+    fn pointer_for(&self, info: &DisplayInfo) -> PointerState {
+        if self.state.pointer_output_id.as_deref() == Some(info.id.as_str()) {
+            self.state.pointer_state
+        } else {
+            PointerState::default()
+        }
     }
 
     fn take_removed_ids(&mut self) -> Vec<String> {
@@ -797,4 +981,32 @@ fn enumerate_x11_displays(
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_pointer, parse_niri_fullscreen};
+
+    #[test]
+    fn niri_fullscreen_detects_flag_and_matching_output_size() {
+        assert!(parse_niri_fullscreen(r#"{"is_fullscreen": true}"#, None));
+        assert!(!parse_niri_fullscreen(r#"{"is_fullscreen": false}"#, None));
+        assert!(!parse_niri_fullscreen("null", None));
+        assert!(parse_niri_fullscreen(
+            r#"{"layout":{"window_size":[1920,1080]}}"#,
+            Some(r#"{"logical":{"width":1920,"height":1080}}"#),
+        ));
+        assert!(!parse_niri_fullscreen(
+            r#"{"layout":{"window_size":[960,1040]}}"#,
+            Some(r#"{"logical":{"width":1920,"height":1080}}"#),
+        ));
+    }
+
+    #[test]
+    fn wayland_pointer_normalizes_and_clamps_bottom_left() {
+        assert_eq!(normalize_pointer(0.0, 0.0, 1920, 1080), (0.0, 1.0));
+        assert_eq!(normalize_pointer(1920.0, 1080.0, 1920, 1080), (1.0, 0.0));
+        assert_eq!(normalize_pointer(960.0, 540.0, 1920, 1080), (0.5, 0.5));
+        assert_eq!(normalize_pointer(-50.0, 2000.0, 1920, 1080), (0.0, 0.0));
+    }
 }
