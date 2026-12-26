@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
@@ -180,16 +181,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(spacer(14))
 
         root.addView(
-            primaryButton("Set as Live Wallpaper") {
-                val intent = Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
-                    putExtra(
-                        WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT,
-                        ComponentName(this@MainActivity, M7WallpaperService::class.java)
-                    )
-                }
-                runCatching { startActivity(intent) }
-                    .onFailure { toast("Your launcher does not support the live wallpaper picker.") }
-            },
+            primaryButton("Set as Live Wallpaper") { openLiveWallpaperPicker() },
             LinearLayout.LayoutParams(-1, -2)
         )
         root.addView(spacer(8))
@@ -812,14 +804,48 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openLiveWallpaperPicker() {
-        val intent = Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
-            putExtra(
-                WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT,
-                ComponentName(this@MainActivity, M7WallpaperService::class.java)
-            )
+        val component = ComponentName(this@MainActivity, M7WallpaperService::class.java)
+        val candidates = listOf(
+            Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
+                putExtra(WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT, component)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            Intent(WallpaperManager.ACTION_LIVE_WALLPAPER_CHOOSER).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            Intent.createChooser(
+                Intent(Intent.ACTION_SET_WALLPAPER).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                },
+                "Choose live wallpaper"
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+        )
+        for (intent in candidates) {
+            if (runCatching { startActivity(intent) }.isSuccess) return
         }
-        runCatching { startActivity(intent) }
-            .onFailure { toast("Your launcher does not support the live wallpaper picker.") }
+        showManualWallpaperDialog()
+    }
+
+    private fun showManualWallpaperDialog() {
+        val builder = AlertDialog.Builder(this)
+            .setTitle("Set wallpaper manually")
+            .setMessage(
+                "Your device did not open the live wallpaper picker directly.\n\n" +
+                    "Open: Settings -> Wallpaper -> Live Wallpapers -> M7Wallpaper"
+            )
+            .setNegativeButton("Close", null)
+        val displayIntent = Intent(Settings.ACTION_DISPLAY_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (displayIntent.resolveActivity(packageManager) != null) {
+            builder.setPositiveButton("Open Display Settings") { _, _ ->
+                runCatching { startActivity(displayIntent) }
+                    .onFailure { toast("Could not open Display Settings.") }
+            }
+        }
+        builder.show()
     }
 
     private fun isLiveWallpaperServiceActive(): Boolean = runCatching {
@@ -1212,6 +1238,31 @@ class MainActivity : AppCompatActivity() {
 
         content.addView(sectionTitle("Visuals"))
         val visuals = cardContainer()
+        visuals.addView(text("Shader quality", 12f, R.color.m7_muted))
+        val qualityRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, dp(8))
+        }
+        fun renderQualityChips() {
+            qualityRow.removeAllViews()
+            ShaderQuality.entries.forEach { quality ->
+                val shortLabel = when (quality) {
+                    ShaderQuality.PERFORMANCE -> "Performance"
+                    ShaderQuality.BALANCED -> "Balanced"
+                    ShaderQuality.HIGH -> "High"
+                }
+                qualityRow.addView(
+                    chip(shortLabel, config.shaderQuality == quality) {
+                        config = config.copy(shaderQuality = quality)
+                        store.save(config)
+                        renderQualityChips()
+                    },
+                    LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) }
+                )
+            }
+        }
+        renderQualityChips()
+        visuals.addView(qualityRow)
         visuals.addView(text("Shader speed", 12f, R.color.m7_muted))
         visuals.addView(SeekBar(this).apply {
             max = 29
@@ -1312,14 +1363,7 @@ class MainActivity : AppCompatActivity() {
         }, LinearLayout.LayoutParams(-1, -2))
         tools.addView(spacer(6))
         tools.addView(secondaryButton("Open live wallpaper picker") {
-            runCatching {
-                startActivity(Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
-                    putExtra(
-                        WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT,
-                        ComponentName(this@MainActivity, M7WallpaperService::class.java)
-                    )
-                })
-            }
+            openLiveWallpaperPicker()
         }, LinearLayout.LayoutParams(-1, -2))
         content.addView(tools)
         content.addView(spacer(10))

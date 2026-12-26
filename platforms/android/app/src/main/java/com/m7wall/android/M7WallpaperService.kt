@@ -67,7 +67,7 @@ class M7WallpaperService : WallpaperService() {
         override fun onSurfaceCreated(holder: SurfaceHolder) {
             super.onSurfaceCreated(holder)
             stopRenderThread()
-            renderThread = RenderThread(applicationContext, store, holder).apply {
+            renderThread = RenderThread(applicationContext, store, holder, isPreview).apply {
                 setVisible(isVisible)
                 start()
             }
@@ -122,6 +122,7 @@ class M7WallpaperService : WallpaperService() {
         private val context: Context,
         private val store: WallpaperStore,
         private val holder: SurfaceHolder,
+        private val isPreview: Boolean,
     ) : Thread("m7wall-gl-render") {
 
         private val lock = ReentrantLock()
@@ -228,11 +229,14 @@ class M7WallpaperService : WallpaperService() {
 
             var config = store.load()
             var loadedKey = ""
+            var lastShaderQuality = config.shaderQuality
             var isVideo = false
             var lastVideoError: String? = null
             var slowStreak = 0
             var fastStreak = 0
-            var governorCap = 60
+            var governorCap = if (isPreview) 30 else 60
+            var dynamicScaleStep = -1 // -1 = full configured quality, 0 = cap 480px, 1 = cap 384px
+            var shaderFrameCount = 0L
             val tintRgb = floatArrayOf(1f, 1f, 1f)
             val silentAudio = floatArrayOf(0f, 0f, 0f, 0f)
             var startNanos = System.nanoTime()
@@ -281,6 +285,12 @@ class M7WallpaperService : WallpaperService() {
                         if (configDirty) {
                             config = store.load()
                             configDirty = false
+                            if (config.shaderQuality != lastShaderQuality) {
+                                lastShaderQuality = config.shaderQuality
+                                dynamicScaleStep = -1
+                                slowStreak = 0
+                                fastStreak = 0
+                            }
                         }
                         // Resume smoothly after screen-off / app switch without jarring restart.
                         if (running && visible && powerManager.isInteractive &&
@@ -304,6 +314,12 @@ class M7WallpaperService : WallpaperService() {
                     if (configDirty) {
                         config = store.load()
                         configDirty = false
+                        if (config.shaderQuality != lastShaderQuality) {
+                            lastShaderQuality = config.shaderQuality
+                            dynamicScaleStep = -1
+                            slowStreak = 0
+                            fastStreak = 0
+                        }
                     }
 
                     val active = config.activeWallpaper()
@@ -355,10 +371,31 @@ class M7WallpaperService : WallpaperService() {
                     tintRgb[1] = Color.green(config.tintColor) / 255f
                     tintRgb[2] = Color.blue(config.tintColor) / 255f
 
+                    val touchRecent = (System.nanoTime() - lastTouchNanos) < 2_000_000_000L
+                    val baseDesiredCap = when (config.fpsMode) {
+                        FpsMode.AUTO -> if (touchRecent) 60 else 30
+                        FpsMode.THIRTY -> 30
+                        FpsMode.SIXTY -> 60
+                    }
+                    val desiredCap = if (isPreview) minOf(baseDesiredCap, 30) else baseDesiredCap
+                    val targetHz = desiredCap.coerceAtMost(governorCap)
+                    val budgetNanos = 1_000_000_000L / targetHz
+                    val baseShortSide = if (isPreview) {
+                        minOf(config.shaderQuality.maxShortSide, 480)
+                    } else {
+                        config.shaderQuality.maxShortSide
+                    }
+                    val effectiveShortSide = when (dynamicScaleStep) {
+                        0 -> minOf(baseShortSide, 480)
+                        1 -> minOf(baseShortSide, 384)
+                        else -> baseShortSide
+                    }
+
                     val frameStart = System.nanoTime()
                     val elapsed = ((frameStart - startNanos) / 1_000_000_000.0).toFloat() * config.shaderSpeed
                     val swapped: Boolean
                     var liveFrameReadyForConfirm = false
+                    var gpuProbeNanos = -1L
                     if (isVideo) {
                         videoRenderer.setPaused(false)
                         videoRenderer.ensurePlaying(frameStart)
@@ -412,6 +449,11 @@ class M7WallpaperService : WallpaperService() {
                             swapped = false
                         }
                     } else {
+                        val (renderW, renderH) = WallpaperStore.computeShaderRenderSize(
+                            surfaceW,
+                            surfaceH,
+                            effectiveShortSide,
+                        )
                         val arenaUniforms = if (active.id == "ronin_storm") {
                             val dt = ((frameStart - lastArenaNanos) / 1_000_000_000.0).toFloat()
                             lastArenaNanos = frameStart
@@ -433,7 +475,15 @@ class M7WallpaperService : WallpaperService() {
                             touchPressed,
                             touchInside,
                             arenaUniforms,
+                            renderW,
+                            renderH,
                         )
+                        shaderFrameCount++
+                        if (shaderFrameCount % 15L == 0L) {
+                            // Sample true GPU execution time every 15 frames without stalling every frame.
+                            android.opengl.GLES30.glFinish()
+                            gpuProbeNanos = System.nanoTime() - frameStart
+                        }
                         anyFrameEverDrawn = true
                         swapped = true
                         liveFrameReadyForConfirm = true
@@ -459,36 +509,41 @@ class M7WallpaperService : WallpaperService() {
                         }
                     }
 
-                    // Auto FPS: 30 idle, 60 briefly after touch.
-                    val touchRecent = (System.nanoTime() - lastTouchNanos) < 2_000_000_000L
-                    val desiredCap = when (config.fpsMode) {
-                        FpsMode.AUTO -> if (touchRecent) 60 else 30
-                        FpsMode.THIRTY -> 30
-                        FpsMode.SIXTY -> 60
-                    }
                     val spentNanos = System.nanoTime() - frameStart
-                    val targetHz = desiredCap.coerceAtMost(governorCap)
-                    val budgetNanos = 1_000_000_000L / targetHz
-
-                    if (swapped && !isVideo) {
-                        if (spentNanos > budgetNanos * 3 / 2) {
+                    if (swapped && !isVideo && gpuProbeNanos >= 0L) {
+                        val maxGovCap = if (isPreview) 30 else 60
+                        if (gpuProbeNanos > budgetNanos * 4 / 5) {
                             slowStreak++
                             fastStreak = 0
-                            if (slowStreak >= 8 && governorCap > 20) {
-                                governorCap = if (governorCap > 30) 30 else 20
+                            if (slowStreak >= 2 || gpuProbeNanos > budgetNanos * 5 / 4) {
+                                when {
+                                    governorCap > 30 -> governorCap = 30
+                                    dynamicScaleStep < 0 && baseShortSide > 480 -> dynamicScaleStep = 0
+                                    governorCap > 20 -> governorCap = 20
+                                    dynamicScaleStep < 1 -> dynamicScaleStep = 1
+                                }
                                 slowStreak = 0
                             }
-                        } else if (spentNanos < budgetNanos / 2) {
+                        } else if (gpuProbeNanos < budgetNanos * 2 / 5) {
                             fastStreak++
                             slowStreak = 0
-                            if (fastStreak >= 30 && governorCap < 60) {
-                                governorCap = 60
+                            if (fastStreak >= 6) {
+                                when {
+                                    dynamicScaleStep >= 0 -> dynamicScaleStep--
+                                    governorCap < maxGovCap -> {
+                                        governorCap = if (governorCap < 30) 30 else maxGovCap
+                                    }
+                                }
                                 fastStreak = 0
                             }
+                        } else if (slowStreak > 0) {
+                            slowStreak--
                         }
                     }
 
-                    val sleepMs = (budgetNanos - spentNanos) / 1_000_000L
+                    val rawSleepMs = (budgetNanos - spentNanos) / 1_000_000L
+                    // Keep >= 8ms breathing room on shader frames so launcher UI stays smooth.
+                    val sleepMs = if (!isVideo) maxOf(rawSleepMs, 8L) else rawSleepMs
                     if (sleepMs > 0) {
                         sleep(sleepMs)
                     }

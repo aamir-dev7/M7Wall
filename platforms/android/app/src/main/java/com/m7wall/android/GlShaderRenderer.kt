@@ -22,6 +22,15 @@ class GlShaderRenderer(private val vertexSource: String) {
     private var uSparks = -1
     private var vao = 0
 
+    // Offscreen scaled render target used when renderWidth < width || renderHeight < height.
+    private var fbo = 0
+    private var fboTex = 0
+    private var fboWidth = 0
+    private var fboHeight = 0
+    private var fboFailed = false
+    private var blitProgram = 0
+    private var uBlitTex = -1
+
     var lastError: String? = null
         private set
 
@@ -90,16 +99,39 @@ class GlShaderRenderer(private val vertexSource: String) {
         touchPressed: Float,
         touchActive: Float,
         arena: RoninArena.Uniforms? = null,
+        renderWidth: Int = width,
+        renderHeight: Int = height,
     ) {
         if (program == 0) return
         val w = width.coerceAtLeast(1)
         val h = height.coerceAtLeast(1)
-        GLES30.glViewport(0, 0, w, h)
+        val rw = renderWidth.coerceIn(1, w)
+        val rh = renderHeight.coerceIn(1, h)
+        val useFbo = (rw < w || rh < h) && ensureScaledTarget(rw, rh)
+        val targetW = if (useFbo) rw else w
+        val targetH = if (useFbo) rh else h
+
+        if (useFbo) {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
+        } else {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+            if (rw >= w && rh >= h && fbo != 0) {
+                releaseFbo()
+            }
+        }
+
+        GLES30.glViewport(0, 0, targetW, targetH)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
         GLES30.glUseProgram(program)
         if (uViewport >= 0) {
-            GLES30.glUniform4f(uViewport, w.toFloat(), h.toFloat(), elapsedSeconds, w.toFloat() / h.toFloat())
+            GLES30.glUniform4f(
+                uViewport,
+                targetW.toFloat(),
+                targetH.toFloat(),
+                elapsedSeconds,
+                w.toFloat() / h.toFloat(),
+            )
         }
         if (uTint >= 0) {
             GLES30.glUniform4f(uTint, tintRgb[0], tintRgb[1], tintRgb[2], 1f)
@@ -127,10 +159,29 @@ class GlShaderRenderer(private val vertexSource: String) {
         }
         GLES30.glBindVertexArray(vao)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+
+        if (useFbo) {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+            GLES30.glViewport(0, 0, w, h)
+            GLES30.glUseProgram(blitProgram)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fboTex)
+            if (uBlitTex >= 0) {
+                GLES30.glUniform1i(uBlitTex, 0)
+            }
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        }
         GLES30.glBindVertexArray(0)
     }
 
     fun release() {
+        releaseFbo()
+        if (blitProgram != 0) {
+            GLES30.glDeleteProgram(blitProgram)
+            blitProgram = 0
+            uBlitTex = -1
+        }
         if (program != 0) {
             GLES30.glDeleteProgram(program)
             program = 0
@@ -139,6 +190,116 @@ class GlShaderRenderer(private val vertexSource: String) {
             GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0)
             vao = 0
         }
+    }
+
+    private fun ensureScaledTarget(rw: Int, rh: Int): Boolean {
+        if (fboWidth != rw || fboHeight != rh) {
+            releaseFbo()
+            fboFailed = false
+        }
+        if (fboFailed) return false
+
+        if (blitProgram == 0) {
+            val vs = compileShader(GLES30.GL_VERTEX_SHADER, BLIT_VERT)
+            if (vs == 0) {
+                return markFboFailed(rw, rh)
+            }
+            val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, BLIT_FRAG)
+            if (fs == 0) {
+                GLES30.glDeleteShader(vs)
+                return markFboFailed(rw, rh)
+            }
+            val nextBlit = GLES30.glCreateProgram()
+            GLES30.glAttachShader(nextBlit, vs)
+            GLES30.glAttachShader(nextBlit, fs)
+            GLES30.glLinkProgram(nextBlit)
+            GLES30.glDeleteShader(vs)
+            GLES30.glDeleteShader(fs)
+            val linked = IntArray(1)
+            GLES30.glGetProgramiv(nextBlit, GLES30.GL_LINK_STATUS, linked, 0)
+            if (linked[0] == 0) {
+                lastError = GLES30.glGetProgramInfoLog(nextBlit)
+                GLES30.glDeleteProgram(nextBlit)
+                return markFboFailed(rw, rh)
+            }
+            blitProgram = nextBlit
+            uBlitTex = GLES30.glGetUniformLocation(blitProgram, "uTex")
+        }
+
+        if (fbo != 0 && fboTex != 0) return true
+
+        val texIds = IntArray(1)
+        GLES30.glGenTextures(1, texIds, 0)
+        val tex = texIds[0]
+        if (tex == 0) {
+            return markFboFailed(rw, rh)
+        }
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D,
+            0,
+            GLES30.GL_RGBA8,
+            rw,
+            rh,
+            0,
+            GLES30.GL_RGBA,
+            GLES30.GL_UNSIGNED_BYTE,
+            null,
+        )
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
+        val fboIds = IntArray(1)
+        GLES30.glGenFramebuffers(1, fboIds, 0)
+        val nextFbo = fboIds[0]
+        if (nextFbo == 0) {
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+            GLES30.glDeleteTextures(1, intArrayOf(tex), 0)
+            return markFboFailed(rw, rh)
+        }
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, nextFbo)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER,
+            GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D,
+            tex,
+            0,
+        )
+        val status = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, 0)
+        if (status != GLES30.GL_FRAMEBUFFER_COMPLETE) {
+            GLES30.glDeleteFramebuffers(1, intArrayOf(nextFbo), 0)
+            GLES30.glDeleteTextures(1, intArrayOf(tex), 0)
+            return markFboFailed(rw, rh)
+        }
+        fbo = nextFbo
+        fboTex = tex
+        fboWidth = rw
+        fboHeight = rh
+        return true
+    }
+
+    private fun markFboFailed(rw: Int, rh: Int): Boolean {
+        fboFailed = true
+        fboWidth = rw
+        fboHeight = rh
+        return false
+    }
+
+    private fun releaseFbo() {
+        if (fbo != 0) {
+            GLES30.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
+            fbo = 0
+        }
+        if (fboTex != 0) {
+            GLES30.glDeleteTextures(1, intArrayOf(fboTex), 0)
+            fboTex = 0
+        }
+        fboWidth = 0
+        fboHeight = 0
     }
 
     private fun compileShader(type: Int, source: String): Int {
@@ -153,5 +314,27 @@ class GlShaderRenderer(private val vertexSource: String) {
             return 0
         }
         return shader
+    }
+
+    private companion object {
+        const val BLIT_VERT = """#version 300 es
+precision highp float;
+out vec2 vUv;
+void main() {
+    float x = float((gl_VertexID << 1) & 2);
+    float y = float(gl_VertexID & 2);
+    vUv = vec2(x, y);
+    gl_Position = vec4(x * 2.0 - 1.0, y * 2.0 - 1.0, 0.0, 1.0);
+}
+"""
+        const val BLIT_FRAG = """#version 300 es
+precision mediump float;
+in highp vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uTex;
+void main() {
+    fragColor = texture(uTex, vUv);
+}
+"""
     }
 }

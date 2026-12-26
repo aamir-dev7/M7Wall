@@ -26,10 +26,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use m7wall_shared::{
-    ALL_DISPLAYS, CatalogDownloadEntry, CatalogDownloadState, Command, Config, Display, Fps, Kind,
-    RESUME_MESSAGE, Reply, Scaling, Snapshot, Wallpaper, append_log, catalog,
-    catalog_item_in_library, config_dir, config_path, displays, dpi_awareness, listen,
-    read_message, send, set_startup,
+    ALL_DISPLAYS, CatalogDownloadEntry, CatalogDownloadState, Command, Config, Display, Fps,
+    IpcListener, Kind, RESUME_MESSAGE, Reply, Scaling, Snapshot, Wallpaper, append_log, catalog,
+    catalog_item_in_library, config_dir, config_path, current_user_sid_ok, displays, dpi_awareness,
+    is_elevated, listen_with_fallback, read_message, resolved_pipe_name, send, set_startup,
     shaders::{MAX_SHADER_BYTES, read_hlsl},
     startup_enabled, validate_local_file, validate_safe_id, validate_thumbnail_path, write_message,
 };
@@ -143,11 +143,11 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let _mutex_guard = MutexGuard(mutex);
-    let listener = {
-        let deadline = Instant::now() + Duration::from_millis(1500);
+    let (listener, used_fallback) = {
+        let deadline = Instant::now() + Duration::from_millis(2500);
         loop {
-            match listen() {
-                Ok(listener) => break listener,
+            match listen_with_fallback() {
+                Ok(result) => break result,
                 Err(_) if send(&Command::Status).is_ok() => return Ok(()),
                 Err(error) => {
                     let os_err = error
@@ -157,16 +157,38 @@ fn run() -> Result<()> {
                         thread::sleep(Duration::from_millis(100));
                         continue;
                     }
+                    let pipe = resolved_pipe_name();
+                    let sid_ok = current_user_sid_ok();
+                    let elevated = is_elevated();
+                    let diag = format!(
+                        "Start M7Wall named pipe failed (pipe={pipe}, sid_ok={sid_ok}, elevated={elevated}, os_err={os_err:?}): {error:#}"
+                    );
+                    log_error(&diag);
+                    m7wall_shared::diagnostics::record_pending_crash("daemon", "ERROR", &diag);
                     if os_err == Some(5) {
-                        return Err(error).context(
-                            "Start M7Wall named pipe: access denied — close any elevated M7Wallpaper instance or check security software (os error 5)",
-                        );
+                        return Err(error).context(format!(
+                            "Start M7Wall named pipe: access denied (pipe={pipe}, sid_ok={sid_ok}, elevated={elevated}) — close any elevated M7Wallpaper instance or check security software (os error 5)"
+                        ));
                     }
-                    return Err(error).context("Start M7Wall named pipe");
+                    return Err(error).context(format!(
+                        "Start M7Wall named pipe (pipe={pipe}, sid_ok={sid_ok}, elevated={elevated}, os_err={os_err:?})"
+                    ));
                 }
             }
         }
     };
+    if used_fallback {
+        append_log(
+            "daemon.log",
+            "WARN",
+            &format!(
+                "Named pipe started via fallback without FILE_FLAG_FIRST_PIPE_INSTANCE (pipe={}, sid_ok={}, elevated={})",
+                resolved_pipe_name(),
+                current_user_sid_ok(),
+                is_elevated(),
+            ),
+        );
+    }
     let _media = video::MediaRuntime::start()
         .map_err(|error| log_error(&format!("Video startup: {error:#}")))
         .ok();
@@ -455,8 +477,7 @@ impl Endpoint {
     }
 }
 
-fn pipe_loop(listener: interprocess::local_socket::Listener, endpoint: Endpoint) {
-    use interprocess::local_socket::prelude::*;
+fn pipe_loop(listener: IpcListener, endpoint: Endpoint) {
     const MAX_CONCURRENT_CLIENTS: usize = 16;
     let active = Arc::new(AtomicUsize::new(0));
     struct ActiveGuard(Arc<AtomicUsize>);

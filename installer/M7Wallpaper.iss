@@ -1,5 +1,5 @@
 #define AppName "M7Wallpaper"
-#define AppVersion "0.1.17"
+#define AppVersion "0.1.18"
 #define AppPublisher "Minato Dev7"
 
 [Setup]
@@ -99,6 +99,17 @@ begin
   begin
     Sleep(500);
     Inc(Attempts);
+  end;
+
+  if CheckForMutexes('Local\M7WallpaperDaemon') then
+  begin
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM m7wall-daemon.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Attempts := 0;
+    while (Attempts < 6) and CheckForMutexes('Local\M7WallpaperDaemon') do
+    begin
+      Sleep(250);
+      Inc(Attempts);
+    end;
   end;
 end;
 

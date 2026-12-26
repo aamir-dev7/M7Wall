@@ -11,6 +11,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.CopyOnWriteArraySet
+import kotlin.math.roundToInt
 
 class WallpaperStore(private val context: Context) {
 
@@ -354,6 +355,24 @@ class WallpaperStore(private val context: Context) {
             return longSide > maxLongSide || (isLowEnd && fps > 35f)
         }
 
+        fun computeShaderRenderSize(surfaceW: Int, surfaceH: Int, maxShortSide: Int): Pair<Int, Int> {
+            val safeW = surfaceW.coerceAtLeast(2)
+            val safeH = surfaceH.coerceAtLeast(2)
+            val safeCap = maxShortSide.coerceAtLeast(2)
+            val shortSide = minOf(safeW, safeH)
+            if (shortSide <= safeCap) {
+                val evenW = (safeW and 1.inv()).coerceAtLeast(2)
+                val evenH = (safeH and 1.inv()).coerceAtLeast(2)
+                return evenW to evenH
+            }
+            val scale = safeCap.toDouble() / shortSide.toDouble()
+            var outW = (safeW * scale).roundToInt().coerceAtLeast(2)
+            var outH = (safeH * scale).roundToInt().coerceAtLeast(2)
+            if (outW % 2 != 0) outW -= 1
+            if (outH % 2 != 0) outH -= 1
+            return outW.coerceAtLeast(2) to outH.coerceAtLeast(2)
+        }
+
         fun computeVideoCapDimensions(srcW: Int, srcH: Int, maxLongSide: Int): Pair<Int, Int> {
             val safeW = srcW.coerceAtLeast(2)
             val safeH = srcH.coerceAtLeast(2)
@@ -441,6 +460,7 @@ class WallpaperStore(private val context: Context) {
                 .put("currentId", config.currentId)
                 .put("fpsMode", config.fpsMode.name)
                 .put("scalingMode", config.scalingMode.name)
+                .put("shaderQuality", config.shaderQuality.name)
                 .put("shaderSpeed", config.shaderSpeed.toDouble())
                 .put("tintColor", config.tintColor)
                 .put("pauseOnBatterySaver", config.pauseOnBatterySaver)
@@ -480,6 +500,9 @@ class WallpaperStore(private val context: Context) {
                         scalingMode = runCatching {
                             ScalingMode.valueOf(root.optString("scalingMode", "FILL"))
                         }.getOrDefault(ScalingMode.FILL),
+                        shaderQuality = runCatching {
+                            ShaderQuality.valueOf(root.optString("shaderQuality", "BALANCED"))
+                        }.getOrDefault(ShaderQuality.BALANCED),
                         shaderSpeed = root.optDouble("shaderSpeed", 1.0).toFloat(),
                         tintColor = root.optInt("tintColor", 0xFFFFFFFF.toInt()),
                         pauseOnBatterySaver = root.optBoolean("pauseOnBatterySaver", true),

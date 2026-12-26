@@ -21,6 +21,12 @@ enum class ScalingMode(val label: String) {
     STRETCH("Stretch"),
 }
 
+enum class ShaderQuality(val label: String, val maxShortSide: Int) {
+    PERFORMANCE("Performance (480p)", 480),
+    BALANCED("Balanced (640p)", 640),
+    HIGH("High (840p)", 840),
+}
+
 data class WallpaperItem(
     val id: String,
     val title: String,
@@ -39,6 +45,7 @@ data class AppConfig(
     val currentId: String = "ronin_storm",
     val fpsMode: FpsMode = FpsMode.AUTO,
     val scalingMode: ScalingMode = ScalingMode.FILL,
+    val shaderQuality: ShaderQuality = ShaderQuality.BALANCED,
     val shaderSpeed: Float = 1.0f,
     val tintColor: Int = 0xFFFFFFFF.toInt(),
     val pauseOnBatterySaver: Boolean = true,

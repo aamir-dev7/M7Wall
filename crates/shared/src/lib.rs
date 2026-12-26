@@ -9,8 +9,17 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use interprocess::local_socket::{
-    GenericNamespaced, ListenerOptions, Stream, ToNsName, prelude::*,
+use interprocess::{
+    local_socket::{GenericNamespaced, ListenerOptions, Stream, ToNsName, prelude::*},
+    os::windows::{
+        named_pipe::{
+            DuplexPipeStream, PipeListener as WinPipeListener, PipeListenerOptions, PipeMode,
+            pipe_mode::Bytes,
+        },
+        security_descriptor::{
+            AsSecurityDescriptorExt, BorrowedSecurityDescriptor, SecurityDescriptor,
+        },
+    },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -1075,10 +1084,246 @@ fn pipe_name() -> Result<String> {
     Ok(PIPE_NAME.to_string())
 }
 
-pub fn listen() -> Result<interprocess::local_socket::Listener> {
-    Ok(ListenerOptions::new()
-        .name(pipe_name()?.to_ns_name::<GenericNamespaced>()?)
-        .create_sync()?)
+pub fn resolved_pipe_name() -> String {
+    pipe_name().unwrap_or_else(|_| PIPE_NAME.to_string())
+}
+
+pub fn current_user_sid_ok() -> bool {
+    desktop::current_user_sid().is_ok()
+}
+
+pub fn is_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = HANDLE::default();
+    // SAFETY: Queries the current process token for read-only elevation metadata.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+        return false;
+    }
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut size = 0u32;
+    // SAFETY: `elevation` is a properly sized stack buffer for `TokenElevation`.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut size,
+        )
+    }
+    .is_ok();
+    // SAFETY: `token` was opened by `OpenProcessToken` above.
+    let _ = unsafe { CloseHandle(token) };
+    ok && elevation.TokenIsElevated != 0
+}
+
+pub enum IpcListener {
+    Standard(interprocess::local_socket::Listener),
+    Fallback(WinPipeListener<Bytes, Bytes>),
+}
+
+pub enum IpcStream {
+    Standard(Stream),
+    Fallback(DuplexPipeStream<Bytes>),
+}
+
+impl IpcListener {
+    pub fn accept(&self) -> std::io::Result<IpcStream> {
+        match self {
+            Self::Standard(listener) => listener.accept().map(IpcStream::Standard),
+            Self::Fallback(listener) => listener.accept().map(IpcStream::Fallback),
+        }
+    }
+
+    pub fn incoming(&self) -> impl Iterator<Item = std::io::Result<IpcStream>> + '_ {
+        std::iter::repeat_with(|| self.accept())
+    }
+}
+
+impl Read for &IpcStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match *self {
+            IpcStream::Standard(stream) => {
+                let mut reader = stream;
+                reader.read(buf)
+            }
+            IpcStream::Fallback(stream) => {
+                let mut reader = stream;
+                reader.read(buf)
+            }
+        }
+    }
+}
+
+impl Write for &IpcStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match *self {
+            IpcStream::Standard(stream) => {
+                let mut writer = stream;
+                writer.write(buf)
+            }
+            IpcStream::Fallback(stream) => {
+                let mut writer = stream;
+                writer.write(buf)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match *self {
+            IpcStream::Standard(stream) => {
+                let mut writer = stream;
+                writer.flush()
+            }
+            IpcStream::Fallback(stream) => {
+                let writer = stream;
+                writer.flush()
+            }
+        }
+    }
+}
+
+struct LocalFreeSd(windows::Win32::Security::PSECURITY_DESCRIPTOR);
+
+impl Drop for LocalFreeSd {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: `self.0.0` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`
+            // and must be released with `LocalFree`.
+            let _ = unsafe {
+                windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+                    self.0.0,
+                )))
+            };
+        }
+    }
+}
+
+fn current_user_pipe_security_descriptor() -> Option<(LocalFreeSd, SecurityDescriptor)> {
+    use windows::Win32::Security::{
+        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+        PSECURITY_DESCRIPTOR,
+    };
+    use windows::core::PCWSTR;
+
+    let sid = desktop::current_user_sid().ok()?;
+    let sddl: Vec<u16> = format!("D:P(A;;GA;;;{sid})\0").encode_utf16().collect();
+    let mut raw_sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `sddl` is a NUL-terminated UTF-16 SDDL string containing a validated SID;
+    // `raw_sd` is immediately owned by `LocalFreeSd`.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut raw_sd,
+            None,
+        )
+    }
+    .ok()?;
+    let guard = LocalFreeSd(raw_sd);
+    if guard.0.0.is_null() {
+        return None;
+    }
+    // SAFETY: `guard.0.0` is a valid self-relative security descriptor alive until `guard` drops.
+    let owned = unsafe { BorrowedSecurityDescriptor::from_ptr(guard.0.0) }
+        .to_owned_sd()
+        .ok()?;
+    Some((guard, owned))
+}
+
+fn create_fallback_pipe_listener(name: &str) -> Result<WinPipeListener<Bytes, Bytes>> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows::core::BOOL;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateNamedPipeW(
+            lp_name: *const u16,
+            dw_open_mode: u32,
+            dw_pipe_mode: u32,
+            n_max_instances: u32,
+            n_out_buffer_size: u32,
+            n_in_buffer_size: u32,
+            n_default_time_out: u32,
+            lp_security_attributes: *const SECURITY_ATTRIBUTES,
+        ) -> *mut std::ffi::c_void;
+    }
+
+    const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
+    const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+
+    let pipe_path = format!(r"\\.\pipe\{name}");
+    let pipe_path_wide: Vec<u16> = pipe_path.encode_utf16().chain(std::iter::once(0)).collect();
+    let sd_pair = current_user_pipe_security_descriptor();
+    let sa = sd_pair.as_ref().map(|(guard, _)| SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: guard.0.0,
+        bInheritHandle: BOOL(0),
+    });
+    let sa_ptr = sa.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+
+    // Deliberately omit `FILE_FLAG_FIRST_PIPE_INSTANCE` so stale/closing handles
+    // or Windows Insider 26300 quirks do not fail listener startup with ERROR_ACCESS_DENIED (5).
+    // SAFETY: `pipe_path_wide` is NUL-terminated UTF-16 and `sa_ptr` is either null or
+    // borrows `guard.0.0` which remains alive for the duration of this call.
+    let raw = unsafe {
+        CreateNamedPipeW(
+            pipe_path_wide.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            512,
+            512,
+            0,
+            sa_ptr,
+        )
+    };
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE.0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: `raw` is a valid, freshly created, uniquely owned Win32 named pipe handle.
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let owned_sd = sd_pair.map(|(_, owned)| owned);
+    let options = PipeListenerOptions::new()
+        .path(pipe_path)
+        .mode(PipeMode::Bytes)
+        .nonblocking(false)
+        .accept_remote(false)
+        .inheritable(false)
+        .security_descriptor(owned_sd)
+        .to_owned()?;
+    Ok(WinPipeListener::from_handle_and_options(handle, options))
+}
+
+pub fn listen_with_fallback() -> Result<(IpcListener, bool)> {
+    let name = pipe_name()?;
+    let ns_name = name.as_str().to_ns_name::<GenericNamespaced>()?;
+    match ListenerOptions::new().name(ns_name).create_sync() {
+        Ok(listener) => Ok((IpcListener::Standard(listener), false)),
+        Err(error) if error.raw_os_error() == Some(5) => {
+            if send(&Command::Status).is_ok() {
+                return Err(error.into());
+            }
+            let fallback = create_fallback_pipe_listener(&name)?;
+            Ok((IpcListener::Fallback(fallback), true))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn listen() -> Result<IpcListener> {
+    listen_with_fallback().map(|(listener, _)| listener)
 }
 
 pub fn send(command: &Command) -> Result<Reply> {
@@ -1101,7 +1346,7 @@ pub fn send(command: &Command) -> Result<Reply> {
     read_message(&stream)
 }
 
-pub fn read_message<T: DeserializeOwned>(stream: &Stream) -> Result<T> {
+pub fn read_message<T: DeserializeOwned>(stream: impl Read) -> Result<T> {
     let mut line = Vec::new();
     BufReader::new(stream.take(MAX_MESSAGE)).read_until(b'\n', &mut line)?;
     if line.last() != Some(&b'\n') {
@@ -1110,7 +1355,7 @@ pub fn read_message<T: DeserializeOwned>(stream: &Stream) -> Result<T> {
     Ok(serde_json::from_slice(&line)?)
 }
 
-pub fn write_message<T: Serialize>(mut stream: &Stream, message: &T) -> Result<()> {
+pub fn write_message<T: Serialize>(mut stream: impl Write, message: &T) -> Result<()> {
     let mut data = serde_json::to_vec(message)?;
     if data.len() as u64 >= MAX_MESSAGE {
         bail!("IPC message exceeds the size limit");
@@ -1325,5 +1570,62 @@ mod tests {
         assert!(validate_pipe_name("../evil").is_err());
         assert!(validate_pipe_name("bad\\slash").is_err());
         assert!(validate_pipe_name(&"a".repeat(65)).is_err());
+    }
+
+    #[test]
+    fn fallback_pipe_handles_existing_instance_and_roundtrips() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let pid = std::process::id();
+        let held_name = format!("m7wall_test_fb_held_{pid}_{nanos}");
+        let held_ns = held_name
+            .as_str()
+            .to_ns_name::<GenericNamespaced>()
+            .unwrap();
+        let _existing = ListenerOptions::new()
+            .name(held_ns.clone())
+            .create_sync()
+            .unwrap();
+        let second_err = ListenerOptions::new()
+            .name(held_ns)
+            .create_sync()
+            .unwrap_err();
+        assert_eq!(second_err.raw_os_error(), Some(5));
+        let _fallback_over_held = create_fallback_pipe_listener(&held_name).unwrap();
+        drop(_fallback_over_held);
+        drop(_existing);
+
+        let rt_name = format!("m7wall_test_fb_rt_{pid}_{nanos}");
+        let listener = IpcListener::Fallback(create_fallback_pipe_listener(&rt_name).unwrap());
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let stream = listener.accept().unwrap();
+                let cmd: Command = read_message(&stream).unwrap();
+                assert!(matches!(cmd, Command::Status));
+                write_message(
+                    &stream,
+                    &Reply {
+                        snapshot: Snapshot::default(),
+                        message: Some("ok".into()),
+                        error: None,
+                    },
+                )
+                .unwrap();
+            }
+        });
+        let rt_ns = rt_name.as_str().to_ns_name::<GenericNamespaced>().unwrap();
+        for _ in 0..2 {
+            let client = Stream::connect(rt_ns.clone()).unwrap();
+            write_message(&client, &Command::Status).unwrap();
+            let reply: Reply = read_message(&client).unwrap();
+            assert_eq!(reply.message.as_deref(), Some("ok"));
+        }
+        server.join().unwrap();
+
+        assert!(!resolved_pipe_name().is_empty());
+        assert!(current_user_sid_ok());
+        let _ = is_elevated();
     }
 }

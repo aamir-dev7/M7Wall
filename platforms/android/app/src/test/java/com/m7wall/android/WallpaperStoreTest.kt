@@ -113,4 +113,25 @@ class WallpaperStoreTest {
         assertTrue(VideoSurfaceRenderer.formatDecoderError(1, -22).contains("720p H.264"))
         assertTrue(VideoSurfaceRenderer.formatDecoderError(1, -1004).contains("Video decoder error"))
     }
+
+    @Test
+    fun computeShaderRenderSizeCapsShortSideEvenWithoutUpscaling() {
+        assertEquals(640 to 1422, WallpaperStore.computeShaderRenderSize(1440, 3200, 640))
+        assertEquals(480 to 1066, WallpaperStore.computeShaderRenderSize(1080, 2400, 480))
+        assertEquals(480 to 800, WallpaperStore.computeShaderRenderSize(480, 800, 840))
+        assertEquals(1138 to 640, WallpaperStore.computeShaderRenderSize(1920, 1080, 640))
+    }
+
+    @Test
+    fun shaderQualityRoundTripsThroughConfigJson() {
+        for (quality in ShaderQuality.entries) {
+            val encoded = WallpaperStore.encodeConfigJson(AppConfig(shaderQuality = quality))
+            val decoded = WallpaperStore.parseConfigJson(encoded)
+            assertEquals(quality, decoded.shaderQuality)
+        }
+        val legacyJson = """{"currentId":"ronin_storm","fpsMode":"AUTO","scalingMode":"FILL","library":[]}"""
+        assertEquals(ShaderQuality.BALANCED, WallpaperStore.parseConfigJson(legacyJson).shaderQuality)
+        val invalidJson = """{"currentId":"ronin_storm","shaderQuality":"ULTRA_BOGUS","library":[]}"""
+        assertEquals(ShaderQuality.BALANCED, WallpaperStore.parseConfigJson(invalidJson).shaderQuality)
+    }
 }
