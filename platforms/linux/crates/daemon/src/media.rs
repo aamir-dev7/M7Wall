@@ -66,8 +66,15 @@ fn parse_rate(raw: &str) -> Option<f32> {
 }
 
 pub fn extract_thumbnail(path: &Path, output: &Path) -> Result<()> {
+    // Probe duration and capture from ~40% of the video so black intros/fade-ins
+    // do not produce blank thumbnails.
+    let seek_secs = probe_duration_secs(path)
+        .filter(|d| *d > 1.0)
+        .map(|d| (d * 0.4).clamp(0.5, 30.0))
+        .unwrap_or(1.5);
+    let seek_str = format!("{seek_secs:.2}");
     let status = Command::new("ffmpeg")
-        .args(["-y", "-v", "error", "-ss", "0.5", "-i"])
+        .args(["-y", "-v", "error", "-ss", &seek_str, "-i"])
         .arg(path)
         .args(["-frames:v", "1", "-vf", "scale='min(480,iw)':-2"])
         .arg(output)
@@ -80,6 +87,31 @@ pub fn extract_thumbnail(path: &Path, output: &Path) -> Result<()> {
         bail!("Could not extract thumbnail frame from video");
     }
     Ok(())
+}
+
+fn probe_duration_secs(path: &Path) -> Option<f64> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|d| d.is_finite() && *d > 0.0)
 }
 
 pub fn proxies_dir() -> Result<PathBuf> {

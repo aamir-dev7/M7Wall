@@ -108,65 +108,128 @@ async function sha256FileHex(file: File): Promise<string> {
     .join('');
 }
 
+function scoreCanvasFrame(canvas: HTMLCanvasElement): { mean: number; std: number } {
+  const sw = 64;
+  const sh = 36;
+  const scratch = document.createElement('canvas');
+  scratch.width = sw;
+  scratch.height = sh;
+  const sctx = scratch.getContext('2d');
+  if (!sctx) return { mean: 0, std: 0 };
+  sctx.drawImage(canvas, 0, 0, sw, sh);
+  const data = sctx.getImageData(0, 0, sw, sh).data;
+  const count = sw * sh;
+  let sum = 0;
+  let sumSq = 0;
+  for (let i = 0; i < data.length; i += 4) {
+    const luma = 0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2];
+    sum += luma;
+    sumSq += luma * luma;
+  }
+  const mean = sum / count;
+  const variance = Math.max(0, sumSq / count - mean * mean);
+  return { mean, std: Math.sqrt(variance) };
+}
+
+function captureCanvasBlob(canvas: HTMLCanvasElement): Promise<Blob | null> {
+  return new Promise((resolve) => {
+    try {
+      canvas.toBlob((blob) => resolve(blob), 'image/jpeg', 0.8);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
 function probeVideoMeta(file: File): Promise<{ resolution: string; thumbBlob: Blob | null }> {
   return new Promise((resolve) => {
     const url = URL.createObjectURL(file);
     const video = document.createElement('video');
     let settled = false;
-    const finish = (resolution: string, thumbBlob: Blob | null) => {
+    let bestBlob: Blob | null = null;
+    let bestScore = -1;
+    let resolution = 'unknown';
+    let candidates: number[] = [];
+    let idx = 0;
+    let canvas: HTMLCanvasElement | null = null;
+    let ctx: CanvasRenderingContext2D | null = null;
+
+    const finish = (res: string, blob: Blob | null) => {
       if (settled) return;
       settled = true;
+      window.clearTimeout(timer);
       URL.revokeObjectURL(url);
       video.removeAttribute('src');
       video.load();
-      resolve({ resolution, thumbBlob });
+      resolve({ resolution: res, thumbBlob: blob });
     };
-    const timer = window.setTimeout(() => finish('unknown', null), 5000);
+
+    const timer = window.setTimeout(() => finish(resolution, bestBlob), 12000);
+
+    const seekNext = () => {
+      if (settled) return;
+      if (idx >= candidates.length) {
+        finish(resolution, bestBlob);
+        return;
+      }
+      video.currentTime = candidates[idx];
+      idx += 1;
+    };
+
     video.preload = 'metadata';
     video.muted = true;
     video.playsInline = true;
     video.onloadedmetadata = () => {
       const w = video.videoWidth;
       const h = video.videoHeight;
-      const resolution =
-        w > 0 && h > 0 && w <= 99999 && h <= 99999 ? `${w}x${h}` : 'unknown';
-      const seekTo = Number.isFinite(video.duration) && video.duration > 1 ? Math.min(1, video.duration * 0.25) : 0;
-      if (seekTo > 0) {
-        video.currentTime = seekTo;
-      } else {
-        window.clearTimeout(timer);
+      resolution = w > 0 && h > 0 && w <= 99999 && h <= 99999 ? `${w}x${h}` : 'unknown';
+      const maxW = 480;
+      const scale = w > 0 ? Math.min(1, maxW / w) : 1;
+      const cw = Math.max(1, Math.round(w * scale));
+      const ch = Math.max(1, Math.round(h * scale));
+      canvas = document.createElement('canvas');
+      canvas.width = cw;
+      canvas.height = ch;
+      ctx = canvas.getContext('2d');
+      if (!ctx || w <= 0 || h <= 0) {
         finish(resolution, null);
+        return;
       }
-      video.onseeked = () => {
-        window.clearTimeout(timer);
-        try {
-          const maxW = 480;
-          const scale = w > 0 ? Math.min(1, maxW / w) : 1;
-          const cw = Math.max(1, Math.round(w * scale));
-          const ch = Math.max(1, Math.round(h * scale));
-          const canvas = document.createElement('canvas');
-          canvas.width = cw;
-          canvas.height = ch;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) {
-            finish(resolution, null);
-            return;
+      const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+      // Prefer the middle of the video first, then fall back across other sections
+      // so videos with black intros/fades always get a rich, non-black thumbnail.
+      candidates =
+        dur > 0.4
+          ? [0.45, 0.3, 0.65, 0.15].map((frac) =>
+              Math.min(Math.max(0.1, dur * frac), Math.max(0.1, dur - 0.15)),
+            )
+          : [0];
+      seekNext();
+    };
+    video.onseeked = async () => {
+      if (settled || !canvas || !ctx) return;
+      try {
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const { mean, std } = scoreCanvasFrame(canvas);
+        const score = mean * 0.45 + std * 1.15;
+        if (score > bestScore) {
+          const blob = await captureCanvasBlob(canvas);
+          if (blob) {
+            bestBlob = blob;
+            bestScore = score;
           }
-          ctx.drawImage(video, 0, 0, cw, ch);
-          canvas.toBlob(
-            (blob) => finish(resolution, blob),
-            'image/jpeg',
-            0.78,
-          );
-        } catch {
-          finish(resolution, null);
         }
-      };
+        // Stop early as soon as we find a clearly lit, detailed frame.
+        if (mean >= 18 && std >= 12 && bestBlob) {
+          finish(resolution, bestBlob);
+          return;
+        }
+      } catch {
+        // Ignore single-frame decode hiccups and try the next timestamp.
+      }
+      seekNext();
     };
-    video.onerror = () => {
-      window.clearTimeout(timer);
-      finish('unknown', null);
-    };
+    video.onerror = () => finish(resolution, bestBlob);
     video.src = url;
   });
 }

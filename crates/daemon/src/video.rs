@@ -33,7 +33,10 @@ use windows::{
 
 use crate::governor;
 
-const OCCLUSION_POLL_INTERVAL: Duration = Duration::from_millis(300);
+const OCCLUSION_POLL_INTERVAL: Duration = Duration::from_millis(400);
+/// Require multiple consecutive occluded polls before pausing Media Foundation so
+/// brief popups/menus/transitions never trigger periodic re-buffering stutters.
+const OCCLUDED_STREAK_TO_PAUSE: u8 = 3;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 const THUMBNAIL_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(25);
 const EVENT_LOADED_DATA: u32 = 1 << 0;
@@ -238,8 +241,8 @@ impl Source {
                 create_d3d11_device()?
             };
             if let Ok(dxgi1) = device.cast::<IDXGIDevice1>() {
-                // Allow 2 pipelined frames so 4K60 presentation never stalls DWM or recorders.
-                let _ = dxgi1.SetMaximumFrameLatency(2);
+                // Match the triple-buffered swapchain so 4K60 frames never stall waiting on a buffer.
+                let _ = dxgi1.SetMaximumFrameLatency(3);
             }
             let lock: ID3D11Multithread = device.cast()?;
             let _ = lock.SetMultithreadProtected(true);
@@ -504,6 +507,7 @@ pub struct DesktopVideo {
     paused: bool,
     occluded_paused: bool,
     occlusion_check: (Instant, bool),
+    occluded_streak: u8,
     occluded_logged: bool,
     rtvs: [Option<(usize, ID3D11RenderTargetView)>; 3],
 }
@@ -564,6 +568,7 @@ impl DesktopVideo {
             paused: false,
             occluded_paused: false,
             occlusion_check: (Instant::now() - OCCLUSION_POLL_INTERVAL, false),
+            occluded_streak: 0,
             occluded_logged: false,
             rtvs: [None, None, None],
         };
@@ -586,6 +591,7 @@ impl DesktopVideo {
                 // Force immediate occlusion re-check and fresh frame presentation on unhold
                 // (e.g., right after quitting a fullscreen game).
                 self.occlusion_check = (Instant::now() - OCCLUSION_POLL_INTERVAL, false);
+                self.occluded_streak = 0;
                 self.last_timestamp = None;
                 if !self.occluded_paused {
                     let _ = self.source.engine.Play();
@@ -603,7 +609,13 @@ impl DesktopVideo {
         if self.occlusion_check.0.elapsed() < OCCLUSION_POLL_INTERVAL {
             return self.occlusion_check.1;
         }
-        let occluded = governor::is_hwnd_occluded(self.hwnd);
+        let raw = governor::is_hwnd_occluded(self.hwnd);
+        if raw {
+            self.occluded_streak = self.occluded_streak.saturating_add(1);
+        } else {
+            self.occluded_streak = 0;
+        }
+        let occluded = raw && self.occluded_streak >= OCCLUDED_STREAK_TO_PAUSE;
         self.occlusion_check = (Instant::now(), occluded);
         occluded
     }
@@ -653,7 +665,9 @@ impl DesktopVideo {
             } else {
                 DXGI_PRESENT_DO_NOT_WAIT
             };
-            let presented = self.swapchain.Present(1, flags);
+            // Use SyncInterval=0 on flip-discard desktop swapchains so DWM displays each
+            // decoded Media Foundation frame immediately without VSync-beat hitching.
+            let presented = self.swapchain.Present(0, flags);
             if presented == DXGI_ERROR_WAS_STILL_DRAWING {
                 return Ok(());
             }
@@ -677,9 +691,9 @@ impl DesktopVideo {
         Ok(())
     }
 
-    pub fn draw(&mut self, config: &Config) -> Result<()> {
+    pub fn draw(&mut self, config: &Config) -> Result<bool> {
         if self.paused {
-            return Ok(());
+            return Ok(false);
         }
         let sound = (config.muted || !self.audio_output, config.volume);
         if self.sound != sound {
@@ -702,7 +716,7 @@ impl DesktopVideo {
                 let _ = unsafe { self.source.engine.Play() };
                 self.occluded_paused = false;
             }
-            return Ok(());
+            return Ok(false);
         }
         if self.occluded_paused {
             // SAFETY: The engine is live on this thread.
@@ -711,13 +725,14 @@ impl DesktopVideo {
             self.last_timestamp = None;
         }
         let Some(timestamp) = self.source.tick()? else {
-            return Ok(());
+            return Ok(false);
         };
         if self.last_timestamp == Some(timestamp) && self.scaling == Some(config.scaling) {
-            return Ok(());
+            return Ok(false);
         }
         let blocking = self.last_timestamp.is_none();
-        self.present_frame(timestamp, config.scaling, blocking)
+        self.present_frame(timestamp, config.scaling, blocking)?;
+        Ok(true)
     }
 }
 

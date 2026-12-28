@@ -2010,12 +2010,23 @@ impl Engine {
             .min(if lite { 30.0 } else { f64::INFINITY })
                 * f64::from(scale.max(1.0 / 6.0));
             let period = Duration::from_secs_f64(fps.clamp(1.0, 60.0).recip());
-            let next = layer.next_frame + period;
-            layer.next_frame = if next > now { next } else { now + period };
-            drew = true;
+            // For Media Foundation videos, poll OnVideoStreamTick closely (at most 8ms)
+            // so decoded frames present immediately without beat-frequency stutter against
+            // DWM/display refresh rates; idle S_FALSE checks cost near-zero CPU.
+            let wake_step = match &layer.kind {
+                LayerKind::Video(_, _) => period.min(Duration::from_millis(8)),
+                LayerKind::Shader(_) => period,
+            };
+            let next = layer.next_frame + wake_step;
+            layer.next_frame = if next > now { next } else { now + wake_step };
             match &mut layer.kind {
-                LayerKind::Shader(shader) => shader.draw(config, audio)?,
-                LayerKind::Video(video, _) => video.draw(config)?,
+                LayerKind::Shader(shader) => {
+                    shader.draw(config, audio)?;
+                    drew = true;
+                }
+                LayerKind::Video(video, _) => {
+                    drew |= video.draw(config)?;
+                }
             }
         }
         Ok(drew)
