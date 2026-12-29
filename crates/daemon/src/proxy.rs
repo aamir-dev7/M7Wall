@@ -15,6 +15,8 @@ use windows::{
 use crate::video::{self, MediaRuntime};
 
 const MIN_CACHE_BYTES: u64 = 1_024;
+const ULTRA_LITE_FORCE_PROXY_BYTES: u64 = 12 * 1024 * 1024;
+const LITE_FORCE_PROXY_BYTES: u64 = 20 * 1024 * 1024;
 const NO_EVENTS_AVAILABLE: i32 = 0xC00D_3E80u32 as i32;
 
 #[derive(Clone, Debug)]
@@ -42,6 +44,7 @@ pub(crate) fn fit_bounds(width: u32, height: u32, max_w: u32, max_h: u32) -> (u3
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn plan(
     wallpaper_id: &str,
     source: &Path,
@@ -52,14 +55,50 @@ pub(crate) fn plan(
     fps: Option<f32>,
     lite: bool,
 ) -> Option<Plan> {
-    let (cache, width, height) = m7wall_shared::playback_cache::proxy_path(
+    let tier = if lite {
+        video::HardwareTier::Lite
+    } else {
+        video::HardwareTier::Standard
+    };
+    plan_for_tier(
+        wallpaper_id,
+        source,
+        source_width,
+        source_height,
+        target_width,
+        target_height,
+        fps,
+        tier,
+    )
+}
+
+pub(crate) fn plan_for_tier(
+    wallpaper_id: &str,
+    source: &Path,
+    source_width: u32,
+    source_height: u32,
+    target_width: u32,
+    target_height: u32,
+    fps: Option<f32>,
+    tier: video::HardwareTier,
+) -> Option<Plan> {
+    let (max_fps, force_proxy) = match tier {
+        video::HardwareTier::UltraLite => (
+            24.0,
+            fs::metadata(source).is_ok_and(|m| m.len() > ULTRA_LITE_FORCE_PROXY_BYTES),
+        ),
+        video::HardwareTier::Lite => (
+            30.0,
+            fs::metadata(source).is_ok_and(|m| m.len() > LITE_FORCE_PROXY_BYTES),
+        ),
+        video::HardwareTier::Standard => (60.0, false),
+    };
+    let (cache, width, height) = m7wall_shared::playback_cache::proxy_path_with_force(
         source,
         [source_width, source_height],
         [target_width, target_height],
+        force_proxy,
     )?;
-    // Preserve up to 60 FPS on normal GPUs so 4K60 wallpapers stay silky smooth
-    // instead of being silently downgraded to 30 FPS.
-    let max_fps = if lite { 30.0 } else { 60.0 };
     let fps = fps
         .filter(|rate| rate.is_finite())
         .unwrap_or(30.0)
@@ -244,6 +283,19 @@ unsafe fn has_audio_stream(source: &IMFMediaSource) -> bool {
     false
 }
 
+fn proxy_bitrate(width: u32, height: u32, fps: f32) -> u32 {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels <= 960 * 540 && fps <= 30.0 {
+        2_000_000
+    } else if pixels <= 1280 * 720 && fps < 50.0 {
+        3_000_000
+    } else if pixels > 1920 * 1080 || fps >= 50.0 {
+        8_000_000
+    } else {
+        6_000_000
+    }
+}
+
 fn encode(job: &Job, output: &Path) -> Result<()> {
     let source_url = video::file_url(&job.source)?;
     let output_wide: Vec<u16> = output.as_os_str().encode_wide().chain([0]).collect();
@@ -278,14 +330,7 @@ fn encode(job: &Job, output: &Path) -> Result<()> {
         video_attributes.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(frame_rate_num) << 32) | 1_000)?;
         video_attributes.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
         video_attributes.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-        let pixels = u64::from(job.width) * u64::from(job.height);
-        let bitrate = if pixels <= 1280 * 720 && job.fps < 50.0 {
-            4_000_000
-        } else if pixels > 1920 * 1080 || job.fps >= 50.0 {
-            10_000_000
-        } else {
-            6_000_000
-        };
+        let bitrate = proxy_bitrate(job.width, job.height, job.fps);
         video_attributes.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
         profile.SetVideoAttributes(&video_attributes)?;
 
@@ -333,6 +378,7 @@ fn encode(job: &Job, output: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::video::HardwareTier;
 
     #[test]
     fn preserves_60fps_on_standard_gpu_and_caps_lite_to_30fps() {
@@ -341,8 +387,117 @@ mod tests {
             .expect("should plan downscale");
         let lite = plan("w1", &exe, 3840, 2160, 1920, 1080, Some(60.0), true)
             .expect("should plan lite downscale");
+        let ultra = plan_for_tier(
+            "w1",
+            &exe,
+            3840,
+            2160,
+            960,
+            540,
+            Some(60.0),
+            HardwareTier::UltraLite,
+        )
+        .expect("should plan ultra-lite downscale");
         assert_eq!(full.job.expect("job").fps, 60.0);
         assert_eq!(lite.job.expect("job").fps, 30.0);
+        assert_eq!(ultra.job.expect("job").fps, 24.0);
+    }
+
+    #[test]
+    fn forces_slim_proxy_for_large_same_size_sources_by_tier() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let small = dir.path().join("small.mp4");
+        let medium = dir.path().join("medium.mp4");
+        let large = dir.path().join("large.mp4");
+        fs::File::create(&small)
+            .unwrap()
+            .set_len(12 * 1024 * 1024)
+            .unwrap();
+        fs::File::create(&medium)
+            .unwrap()
+            .set_len(13 * 1024 * 1024)
+            .unwrap();
+        fs::File::create(&large)
+            .unwrap()
+            .set_len(21 * 1024 * 1024)
+            .unwrap();
+
+        assert!(
+            plan_for_tier(
+                "w",
+                &small,
+                960,
+                540,
+                960,
+                540,
+                Some(30.0),
+                HardwareTier::UltraLite
+            )
+            .is_none()
+        );
+        let ultra = plan_for_tier(
+            "w",
+            &medium,
+            960,
+            540,
+            960,
+            540,
+            Some(30.0),
+            HardwareTier::UltraLite,
+        )
+        .expect("ultra-lite forces proxy above 12 MB");
+        assert_eq!(ultra.job.expect("job").fps, 24.0);
+
+        assert!(
+            plan_for_tier(
+                "w",
+                &medium,
+                1280,
+                720,
+                1280,
+                720,
+                Some(60.0),
+                HardwareTier::Lite
+            )
+            .is_none()
+        );
+        let lite = plan_for_tier(
+            "w",
+            &large,
+            1280,
+            720,
+            1280,
+            720,
+            Some(60.0),
+            HardwareTier::Lite,
+        )
+        .expect("lite forces proxy above 20 MB");
+        assert_eq!(lite.job.expect("job").fps, 30.0);
+
+        assert!(
+            plan_for_tier(
+                "w",
+                &large,
+                1920,
+                1080,
+                1920,
+                1080,
+                Some(60.0),
+                HardwareTier::Standard
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn picks_slim_proxy_bitrates() {
+        assert_eq!(proxy_bitrate(960, 540, 24.0), 2_000_000);
+        assert_eq!(proxy_bitrate(960, 540, 30.0), 2_000_000);
+        assert_eq!(proxy_bitrate(1280, 720, 30.0), 3_000_000);
+        assert_eq!(proxy_bitrate(1920, 1080, 30.0), 6_000_000);
+        assert_eq!(proxy_bitrate(1920, 1080, 60.0), 8_000_000);
+        assert_eq!(proxy_bitrate(2560, 1440, 30.0), 8_000_000);
+        assert_eq!(proxy_bitrate(1280, 720, 60.0), 8_000_000);
     }
 }
 

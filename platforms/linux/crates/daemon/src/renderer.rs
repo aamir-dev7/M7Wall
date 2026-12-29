@@ -38,8 +38,10 @@ struct WallpaperUniforms {
 }
 
 @group(0) @binding(0) var<uniform> m7: WallpaperUniforms;
-@group(0) @binding(1) var frame_tex: texture_2d<f32>;
-@group(0) @binding(2) var frame_samp: sampler;
+@group(0) @binding(1) var y_tex: texture_2d<f32>;
+@group(0) @binding(2) var u_tex: texture_2d<f32>;
+@group(0) @binding(3) var v_tex: texture_2d<f32>;
+@group(0) @binding(4) var frame_samp: sampler;
 
 @fragment
 fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
@@ -48,7 +50,17 @@ fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
         return vec4f(0.0, 0.0, 0.0, 1.0);
     }
     let sample_uv = vec2f(p.x, 1.0 - p.y);
-    let rgb = textureSample(frame_tex, frame_samp, sample_uv).rgb * m7.tint.rgb;
+    let y_raw = textureSample(y_tex, frame_samp, sample_uv).r;
+    let u_raw = textureSample(u_tex, frame_samp, sample_uv).r;
+    let v_raw = textureSample(v_tex, frame_samp, sample_uv).r;
+    // BT.709 limited-range (Y: 16..235, U/V: 16..240) to RGB.
+    let y = (y_raw - 16.0 / 255.0) * (255.0 / 219.0);
+    let u = (u_raw - 128.0 / 255.0) * (255.0 / 224.0);
+    let v = (v_raw - 128.0 / 255.0) * (255.0 / 224.0);
+    let r = y + 1.5748 * v;
+    let g = y - 0.187324 * u - 0.468124 * v;
+    let b = y + 1.8556 * u;
+    let rgb = clamp(vec3f(r, g, b), vec3f(0.0), vec3f(1.0)) * m7.tint.rgb;
     return vec4f(rgb, 1.0);
 }
 "#;
@@ -116,6 +128,7 @@ pub struct GpuContext {
     pub backend: String,
     pub backend_kind: wgpu::Backends,
     pub lite: bool,
+    pub ultra_lite: bool,
 }
 
 impl GpuContext {
@@ -159,11 +172,12 @@ impl GpuContext {
         let vendor = info.name.clone();
         let backend = format!("{:?}", info.backend);
         let lite = !matches!(info.device_type, wgpu::DeviceType::DiscreteGpu);
+        let ultra_lite = lite && crate::media::is_ultra_lite_system();
         append_log(
             "daemon.log",
             "INFO",
             &format!(
-                "Selected GPU adapter='{vendor}' backend={backend} type={:?} lite={lite}",
+                "Selected GPU adapter='{vendor}' backend={backend} type={:?} lite={lite} ultra_lite={ultra_lite}",
                 info.device_type
             ),
         );
@@ -196,6 +210,7 @@ impl GpuContext {
             backend,
             backend_kind,
             lite,
+            ultra_lite,
         })
     }
 }
@@ -250,8 +265,9 @@ pub struct SurfaceRenderer {
     ronin_bg: wgpu::BindGroup,
     video_bgl: wgpu::BindGroupLayout,
     video_bg: wgpu::BindGroup,
-    video_tex: wgpu::Texture,
-    video_tex_format: wgpu::TextureFormat,
+    video_y_tex: wgpu::Texture,
+    video_u_tex: wgpu::Texture,
+    video_v_tex: wgpu::Texture,
     video_tex_size: (u32, u32),
     sampler: wgpu::Sampler,
     vert_module: wgpu::ShaderModule,
@@ -438,25 +454,33 @@ impl SurfaceRenderer {
                     wgpu::BindGroupLayoutEntry {
                         binding: 2,
                         visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
                     },
                 ],
             });
-        let video_tex_format = if format.is_srgb() {
-            wgpu::TextureFormat::Rgba8UnormSrgb
-        } else {
-            wgpu::TextureFormat::Rgba8Unorm
-        };
-        let (video_tex, video_bg) = create_video_texture_and_bg(
-            &gpu.device,
-            &video_bgl,
-            &uniform_buf,
-            &sampler,
-            16,
-            16,
-            video_tex_format,
-        );
+        let (video_y_tex, video_u_tex, video_v_tex, video_bg) =
+            create_video_textures_and_bg(&gpu.device, &video_bgl, &uniform_buf, &sampler, 16, 16);
 
         let vert_module = gpu
             .device
@@ -488,8 +512,9 @@ impl SurfaceRenderer {
             ronin_bg,
             video_bgl,
             video_bg,
-            video_tex,
-            video_tex_format,
+            video_y_tex,
+            video_u_tex,
+            video_v_tex,
             video_tex_size: (16, 16),
             sampler,
             vert_module,
@@ -573,43 +598,57 @@ impl SurfaceRenderer {
         }
     }
 
-    pub fn upload_video_frame(&mut self, gpu: &GpuContext, w: u32, h: u32, rgba: &[u8]) {
-        if w == 0 || h == 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
+    pub fn upload_video_frame(&mut self, gpu: &GpuContext, w: u32, h: u32, yuv: &[u8]) {
+        if w < 2 || h < 2 || (w & 1) != 0 || (h & 1) != 0 {
+            return;
+        }
+        let uv_w = w / 2;
+        let uv_h = h / 2;
+        let Some(y_len) = (w as usize).checked_mul(h as usize) else {
+            return;
+        };
+        let Some(uv_len) = (uv_w as usize).checked_mul(uv_h as usize) else {
+            return;
+        };
+        let Some(u_end) = y_len.checked_add(uv_len) else {
+            return;
+        };
+        let Some(total) = u_end.checked_add(uv_len) else {
+            return;
+        };
+        if yuv.len() < total {
             return;
         }
         self.is_video = true;
         if self.video_tex_size != (w, h) {
-            let (tex, bg) = create_video_texture_and_bg(
+            let (y_tex, u_tex, v_tex, bg) = create_video_textures_and_bg(
                 &gpu.device,
                 &self.video_bgl,
                 &self.uniform_buf,
                 &self.sampler,
                 w,
                 h,
-                self.video_tex_format,
             );
-            self.video_tex = tex;
+            self.video_y_tex = y_tex;
+            self.video_u_tex = u_tex;
+            self.video_v_tex = v_tex;
             self.video_bg = bg;
             self.video_tex_size = (w, h);
         }
-        gpu.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.video_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &rgba[..(w as usize) * (h as usize) * 4],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w * 4),
-                rows_per_image: Some(h),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
+        write_r8_plane(&gpu.queue, &self.video_y_tex, w, h, &yuv[..y_len]);
+        write_r8_plane(
+            &gpu.queue,
+            &self.video_u_tex,
+            uv_w,
+            uv_h,
+            &yuv[y_len..u_end],
+        );
+        write_r8_plane(
+            &gpu.queue,
+            &self.video_v_tex,
+            uv_w,
+            uv_h,
+            &yuv[u_end..total],
         );
     }
 
@@ -679,17 +718,9 @@ impl SurfaceRenderer {
     }
 }
 
-fn create_video_texture_and_bg(
-    device: &wgpu::Device,
-    bgl: &wgpu::BindGroupLayout,
-    uniform_buf: &wgpu::Buffer,
-    sampler: &wgpu::Sampler,
-    width: u32,
-    height: u32,
-    tex_format: wgpu::TextureFormat,
-) -> (wgpu::Texture, wgpu::BindGroup) {
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("m7wall-video-tex"),
+fn create_r8_plane(device: &wgpu::Device, label: &str, width: u32, height: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
         size: wgpu::Extent3d {
             width: width.max(1),
             height: height.max(1),
@@ -698,11 +729,52 @@ fn create_video_texture_and_bg(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: tex_format,
+        format: wgpu::TextureFormat::R8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
-    });
-    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    })
+}
+
+fn write_r8_plane(queue: &wgpu::Queue, tex: &wgpu::Texture, w: u32, h: u32, data: &[u8]) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w),
+            rows_per_image: Some(h),
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+fn create_video_textures_and_bg(
+    device: &wgpu::Device,
+    bgl: &wgpu::BindGroupLayout,
+    uniform_buf: &wgpu::Buffer,
+    sampler: &wgpu::Sampler,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::Texture, wgpu::Texture, wgpu::BindGroup) {
+    let w = width.max(2) & !1;
+    let h = height.max(2) & !1;
+    let uv_w = w / 2;
+    let uv_h = h / 2;
+    let y_tex = create_r8_plane(device, "m7wall-video-y", w, h);
+    let u_tex = create_r8_plane(device, "m7wall-video-u", uv_w, uv_h);
+    let v_tex = create_r8_plane(device, "m7wall-video-v", uv_w, uv_h);
+    let y_view = y_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let u_view = u_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let v_view = v_tex.create_view(&wgpu::TextureViewDescriptor::default());
     let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("m7wall-video-bg"),
         layout: bgl,
@@ -713,15 +785,23 @@ fn create_video_texture_and_bg(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::TextureView(&view),
+                resource: wgpu::BindingResource::TextureView(&y_view),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
+                resource: wgpu::BindingResource::TextureView(&u_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&v_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
                 resource: wgpu::BindingResource::Sampler(sampler),
             },
         ],
     });
-    (tex, bg)
+    (y_tex, u_tex, v_tex, bg)
 }
 
 fn load_shader_pipeline(

@@ -180,6 +180,8 @@ fn run() -> Result<()> {
     let (proxy_tx, proxy_rx) = mpsc::channel::<ProxyJob>();
     let proxy_paused = Arc::new(AtomicBool::new(false));
     let worker_paused = proxy_paused.clone();
+    let proxy_updated = Arc::new(AtomicBool::new(false));
+    let updated_worker = proxy_updated.clone();
     let proxy_pending = Arc::new(Mutex::new(HashSet::<String>::new()));
     let proxy_failed = Arc::new(Mutex::new(HashMap::<String, Instant>::new()));
     let pending_worker = proxy_pending.clone();
@@ -191,12 +193,17 @@ fn run() -> Result<()> {
                 while worker_paused.load(Ordering::Acquire) {
                     thread::sleep(Duration::from_secs(2));
                 }
-                let res = build_proxy(&job.id, &job.source, job.target_w, job.target_h);
-                if let Err(err) = res {
-                    let msg = format!("Proxy build failed for {}: {err:#}", job.id);
-                    append_log("daemon.log", "WARN", &msg);
-                    if let Ok(mut failed) = failed_worker.lock() {
-                        failed.insert(job.id.clone(), Instant::now() + Duration::from_secs(600));
+                match build_proxy(&job.id, &job.source, job.target_w, job.target_h) {
+                    Ok(_) => {
+                        updated_worker.store(true, Ordering::Release);
+                    }
+                    Err(err) => {
+                        let msg = format!("Proxy build failed for {}: {err:#}", job.id);
+                        append_log("daemon.log", "WARN", &msg);
+                        if let Ok(mut failed) = failed_worker.lock() {
+                            failed
+                                .insert(job.id.clone(), Instant::now() + Duration::from_secs(600));
+                        }
                     }
                 }
                 if let Ok(mut pending) = pending_worker.lock() {
@@ -252,6 +259,7 @@ fn run() -> Result<()> {
         })?;
 
     let mut decoders: HashMap<String, (PathBuf, u32, VideoDecoder)> = HashMap::new();
+    let mut playback_cache: HashMap<String, (PathBuf, PathBuf)> = HashMap::new();
     let mut failed_surfaces: HashMap<String, Instant> = HashMap::new();
     let mut governor = FrameGovernor::new();
     let mut arena = arena::Arena::new();
@@ -409,6 +417,9 @@ fn run() -> Result<()> {
             let mut active_video_ids = Vec::new();
             let mut last_shader_err: Option<String> = None;
             let mut dropped_surfaces: Vec<String> = Vec::new();
+            if proxy_updated.swap(false, Ordering::AcqRel) {
+                playback_cache.clear();
+            }
 
             for renderer in &mut renderers {
                 if let Some(disp) = current_displays
@@ -439,8 +450,24 @@ fn run() -> Result<()> {
                         // video must not fight over a single frame slot.
                         let video_key = format!("{}@{}", wp.id, renderer.display_id);
                         active_video_ids.push(video_key.clone());
-                        if needs_proxy(source_path, wp.width, wp.height) {
-                            let (cap_w, cap_h) = if gpu_ctx.lite {
+                        let (play_path, should_check_proxy) = match playback_cache.get(&wp.id) {
+                            Some((cached_src, cached_play)) if cached_src == source_path => {
+                                (cached_play.clone(), false)
+                            }
+                            _ => {
+                                let resolved = resolve_playback_path(&wp.id, source_path);
+                                playback_cache
+                                    .insert(wp.id.clone(), (source_path.clone(), resolved.clone()));
+                                (resolved, true)
+                            }
+                        };
+                        if should_check_proxy
+                            && play_path == *source_path
+                            && needs_proxy(source_path, wp.width, wp.height)
+                        {
+                            let (cap_w, cap_h) = if gpu_ctx.ultra_lite {
+                                (960, 540)
+                            } else if gpu_ctx.lite {
                                 (1280, 720)
                             } else {
                                 (1920, 1080)
@@ -457,22 +484,21 @@ fn run() -> Result<()> {
                                 &proxy_failed,
                             );
                         }
-                        let play_path = resolve_playback_path(&wp.id, source_path);
-                        let (decode_w, decode_h) = fit_decode_dimensions(
-                            wp.width,
-                            wp.height,
-                            if gpu_ctx.lite {
-                                renderer.width.min(1280)
-                            } else {
-                                renderer.width
-                            },
-                            if gpu_ctx.lite {
-                                renderer.height.min(720)
-                            } else {
-                                renderer.height
-                            },
-                        );
-                        let video_fps = governor.effective_fps(cfg.fps.video_cap_hz());
+                        let (max_dec_w, max_dec_h) = if gpu_ctx.ultra_lite {
+                            (renderer.width.min(960), renderer.height.min(540))
+                        } else if gpu_ctx.lite {
+                            (renderer.width.min(1280), renderer.height.min(720))
+                        } else {
+                            (renderer.width, renderer.height)
+                        };
+                        let (decode_w, decode_h) =
+                            fit_decode_dimensions(wp.width, wp.height, max_dec_w, max_dec_h);
+                        let raw_video_cap = if gpu_ctx.ultra_lite {
+                            cfg.fps.video_cap_hz().min(24)
+                        } else {
+                            cfg.fps.video_cap_hz()
+                        };
+                        let video_fps = governor.effective_fps(raw_video_cap);
                         let needs_spawn = decoders
                             .get(&video_key)
                             .is_none_or(|(p, fps, _)| p != &play_path || *fps != video_fps);
@@ -492,9 +518,9 @@ fn run() -> Result<()> {
                                 gpu_ctx,
                                 frame.width,
                                 frame.height,
-                                &frame.rgba,
+                                &frame.yuv,
                             );
-                            dec.recycle_frame(frame.rgba);
+                            dec.recycle_frame(frame.yuv);
                         }
                     }
                     (wp.width.max(1), wp.height.max(1))

@@ -39,6 +39,8 @@ class VideoSurfaceRenderer(private val context: Context) {
     @Volatile private var lastFrameNanos = 0L
     @Volatile private var lastStartKickNanos = 0L
     @Volatile private var seekingToStart = false
+    @Volatile private var seekingToStartSinceNanos = 0L
+    private var lastTexUpdateWarnNanos = 0L
     private var paused = false
 
     var lastError: String? = null
@@ -136,6 +138,7 @@ class VideoSurfaceRenderer(private val context: Context) {
         lastErrorExtra = 0
         prepared = false
         seekingToStart = false
+        seekingToStartSinceNanos = 0L
         lastFrameNanos = System.nanoTime()
         videoRotationDegrees = rotationDegrees
         val targetSurface = surface ?: return
@@ -161,6 +164,7 @@ class VideoSurfaceRenderer(private val context: Context) {
                 setOnSeekCompleteListener { player ->
                     if (mediaPlayer !== player) return@setOnSeekCompleteListener
                     seekingToStart = false
+                    seekingToStartSinceNanos = 0L
                     if (!paused) {
                         runCatching {
                             player.setVolume(0f, 0f)
@@ -171,13 +175,27 @@ class VideoSurfaceRenderer(private val context: Context) {
                 }
                 setOnCompletionListener { player ->
                     if (mediaPlayer !== player) return@setOnCompletionListener
+                    seekingToStartSinceNanos = System.nanoTime()
                     seekingToStart = true
                     runCatching {
                         player.seekTo(0)
                     }.onFailure {
                         seekingToStart = false
+                        seekingToStartSinceNanos = 0L
                         if (!paused) runCatching { player.start() }
                     }
+                }
+                setOnInfoListener { player, what, extra ->
+                    if (mediaPlayer !== player) return@setOnInfoListener false
+                    when (what) {
+                        MediaPlayer.MEDIA_INFO_BUFFERING_START ->
+                            Log.d(tag, "MediaPlayer buffering start extra=$extra")
+                        MediaPlayer.MEDIA_INFO_BUFFERING_END ->
+                            Log.d(tag, "MediaPlayer buffering end extra=$extra")
+                        MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START ->
+                            Log.d(tag, "MediaPlayer video rendering start extra=$extra")
+                    }
+                    false
                 }
                 setOnVideoSizeChangedListener { player, w, h ->
                     if (mediaPlayer !== player) return@setOnVideoSizeChangedListener
@@ -260,7 +278,22 @@ class VideoSurfaceRenderer(private val context: Context) {
 
     // Throttled watchdog kick so MediaPlayer can never sit silently paused while visible.
     fun ensurePlaying(nowNanos: Long) {
-        if (paused || !prepared || seekingToStart) return
+        if (paused || !prepared) return
+        if (seekingToStart) {
+            val since = seekingToStartSinceNanos
+            if (since != 0L && nowNanos - since > 2_000_000_000L) {
+                Log.w(tag, "seekTo(0) timed out without OnSeekComplete; restarting playback")
+                seekingToStart = false
+                seekingToStartSinceNanos = 0L
+                lastStartKickNanos = nowNanos
+                runCatching {
+                    val mp = mediaPlayer ?: return
+                    mp.setVolume(0f, 0f)
+                    mp.start()
+                }
+            }
+            return
+        }
         if (nowNanos - lastStartKickNanos < 1_200_000_000L) return
         lastStartKickNanos = nowNanos
         runCatching {
@@ -287,7 +320,15 @@ class VideoSurfaceRenderer(private val context: Context) {
         val st = surfaceTexture ?: return false
         if (!frameAvailable) return false
         frameAvailable = false
-        runCatching { st.updateTexImage() }
+        val updateResult = runCatching { st.updateTexImage() }
+        if (updateResult.isFailure) {
+            val nowNanos = System.nanoTime()
+            if (lastTexUpdateWarnNanos == 0L || nowNanos - lastTexUpdateWarnNanos >= 5_000_000_000L) {
+                lastTexUpdateWarnNanos = nowNanos
+                Log.w(tag, "updateTexImage failed", updateResult.exceptionOrNull())
+            }
+            return false
+        }
         lastFrameNanos = System.nanoTime()
         val firstFrame = !hasRenderedOnce
         hasRenderedOnce = true
@@ -326,6 +367,8 @@ class VideoSurfaceRenderer(private val context: Context) {
         hasRenderedOnce = false
         prepared = false
         seekingToStart = false
+        seekingToStartSinceNanos = 0L
+        lastTexUpdateWarnNanos = 0L
     }
 
     fun release() {

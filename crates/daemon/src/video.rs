@@ -2,8 +2,8 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::Path,
     sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -20,6 +20,7 @@ use windows::{
             },
             Direct3D11::*,
             Dxgi::{Common::*, *},
+            Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromWindow},
         },
         Media::MediaFoundation::*,
         System::Com::{
@@ -39,9 +40,18 @@ const OCCLUSION_POLL_INTERVAL: Duration = Duration::from_millis(400);
 const OCCLUDED_STREAK_TO_PAUSE: u8 = 3;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 const THUMBNAIL_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(25);
+const VIDEO_STALL_KICK_AFTER: Duration = Duration::from_millis(4_500);
+const VIDEO_STALL_BAIL_AFTER: Duration = Duration::from_secs(8);
 const EVENT_LOADED_DATA: u32 = 1 << 0;
 const EVENT_CAN_PLAY: u32 = 1 << 1;
 const EVENT_FIRST_FRAME_READY: u32 = 1 << 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HardwareTier {
+    Standard,
+    Lite,
+    UltraLite,
+}
 
 pub struct MediaRuntime {
     com_initialized: bool,
@@ -89,6 +99,7 @@ struct EngineState {
     error: AtomicU32,
     error_kind: AtomicU32,
     events: AtomicU32,
+    buffering: AtomicBool,
 }
 
 #[implement(IMFMediaEngineNotify)]
@@ -107,6 +118,16 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
             self.0
                 .events
                 .fetch_or(EVENT_FIRST_FRAME_READY, Ordering::AcqRel);
+            self.0.buffering.store(false, Ordering::Release);
+        } else if event == MF_MEDIA_ENGINE_EVENT_WAITING.0 as u32
+            || event == MF_MEDIA_ENGINE_EVENT_STALLED.0 as u32
+            || event == MF_MEDIA_ENGINE_EVENT_BUFFERINGSTARTED.0 as u32
+        {
+            self.0.buffering.store(true, Ordering::Release);
+        } else if event == MF_MEDIA_ENGINE_EVENT_PLAYING.0 as u32
+            || event == MF_MEDIA_ENGINE_EVENT_BUFFERINGENDED.0 as u32
+        {
+            self.0.buffering.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -158,16 +179,41 @@ unsafe fn try_d3d11_device(
     Some((device?, context?))
 }
 
-unsafe fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext, bool)> {
+unsafe fn adapter_owns_monitor(
+    adapter: &IDXGIAdapter1,
+    target_monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+) -> bool {
+    let mut out_index = 0;
+    while let Ok(output) = unsafe { adapter.EnumOutputs(out_index) } {
+        out_index += 1;
+        if let Ok(desc) = unsafe { output.GetDesc() }
+            && desc.Monitor == target_monitor
+        {
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn create_d3d11_device_for_hwnd(
+    hwnd: Option<HWND>,
+) -> Result<(ID3D11Device, ID3D11DeviceContext, bool)> {
     let bgra_video = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
     let bgra_only = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-    if let Some((dev, ctx)) =
-        unsafe { try_d3d11_device(None, D3D_DRIVER_TYPE_HARDWARE, bgra_video) }
+    let target_monitor = hwnd
+        .filter(|h| !h.0.is_null())
+        .map(|h| unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY) })
+        .filter(|m| !m.0.is_null());
+
+    if target_monitor.is_none()
+        && let Some((dev, ctx)) =
+            unsafe { try_d3d11_device(None, D3D_DRIVER_TYPE_HARDWARE, bgra_video) }
     {
         return Ok((dev, ctx, false));
     }
     if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
-        let mut adapters = Vec::new();
+        let mut matched = Vec::new();
+        let mut others = Vec::new();
         let mut index = 0;
         while let Ok(adapter) = unsafe { factory.EnumAdapters1(index) } {
             index += 1;
@@ -177,12 +223,19 @@ unsafe fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext, bo
             if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
                 continue;
             }
+            let is_match = target_monitor
+                .is_some_and(|monitor| unsafe { adapter_owns_monitor(&adapter, monitor) });
             if let Ok(base) = adapter.cast::<IDXGIAdapter>() {
-                adapters.push(base);
+                if is_match {
+                    matched.push(base);
+                } else {
+                    others.push(base);
+                }
             }
         }
+        matched.extend(others);
         for flags in [bgra_video, bgra_only] {
-            for adapter in &adapters {
+            for adapter in &matched {
                 if let Some((dev, ctx)) =
                     unsafe { try_d3d11_device(Some(adapter), D3D_DRIVER_TYPE_UNKNOWN, flags) }
                 {
@@ -190,6 +243,11 @@ unsafe fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext, bo
                 }
             }
         }
+    }
+    if let Some((dev, ctx)) =
+        unsafe { try_d3d11_device(None, D3D_DRIVER_TYPE_HARDWARE, bgra_video) }
+    {
+        return Ok((dev, ctx, false));
     }
     if let Some((dev, ctx)) = unsafe { try_d3d11_device(None, D3D_DRIVER_TYPE_HARDWARE, bgra_only) }
     {
@@ -222,8 +280,14 @@ struct Source {
 }
 
 impl Source {
-    fn new(path: &Path, muted: bool, volume: u8, looping: bool) -> Result<Self> {
-        Self::new_with_mode(path, muted, volume, looping, false)
+    fn new(
+        path: &Path,
+        muted: bool,
+        volume: u8,
+        looping: bool,
+        hwnd: Option<HWND>,
+    ) -> Result<Self> {
+        Self::new_with_mode(path, muted, volume, looping, hwnd, false)
     }
 
     fn new_with_mode(
@@ -231,6 +295,7 @@ impl Source {
         muted: bool,
         volume: u8,
         looping: bool,
+        hwnd: Option<HWND>,
         force_warp: bool,
     ) -> Result<Self> {
         // SAFETY: COM/MF, output pointers, and the DXGI device reference stay live for the call.
@@ -238,7 +303,7 @@ impl Source {
             let (device, context, is_warp) = if force_warp {
                 create_warp_d3d11_device()?
             } else {
-                create_d3d11_device()?
+                create_d3d11_device_for_hwnd(hwnd)?
             };
             if let Ok(dxgi1) = device.cast::<IDXGIDevice1>() {
                 // Match the triple-buffered swapchain so 4K60 frames never stall waiting on a buffer.
@@ -285,9 +350,10 @@ impl Source {
         muted: bool,
         volume: u8,
         looping: bool,
+        hwnd: Option<HWND>,
         timeout: Duration,
     ) -> Result<(Self, i64)> {
-        let primary = match Self::new(path, muted, volume, looping) {
+        let primary = match Self::new(path, muted, volume, looping, hwnd) {
             Ok(source) => {
                 let is_warp = source.is_warp;
                 match source.wait_first_frame(timeout) {
@@ -301,7 +367,7 @@ impl Source {
             Ok(ready) => Ok(ready),
             Err((err, false)) => Err(err),
             Err((first_err, true)) => {
-                let warp = Self::new_with_mode(path, muted, volume, looping, true)
+                let warp = Self::new_with_mode(path, muted, volume, looping, hwnd, true)
                     .map_err(|_| first_err)?;
                 match warp.wait_first_frame(timeout) {
                     Ok(ts) => Ok((warp, ts)),
@@ -473,7 +539,13 @@ impl Drop for Source {
     }
 }
 
-fn swapchain_dimensions(target_w: u32, target_h: u32, vid_w: u32, vid_h: u32) -> (u32, u32) {
+fn swapchain_dimensions_for_tier(
+    target_w: u32,
+    target_h: u32,
+    vid_w: u32,
+    vid_h: u32,
+    tier: HardwareTier,
+) -> (u32, u32) {
     let tw = target_w.max(2);
     let th = target_h.max(2);
     let mut scale = (f64::from(vid_w) / f64::from(tw))
@@ -481,16 +553,57 @@ fn swapchain_dimensions(target_w: u32, target_h: u32, vid_w: u32, vid_h: u32) ->
         .min(1.0);
     let mut sw = ((f64::from(tw) * scale).round() as u32).clamp(2, tw);
     let mut sh = ((f64::from(th) * scale).round() as u32).clamp(2, th);
-    if is_lite_gpu() {
+    let max_pixels = match tier {
+        HardwareTier::UltraLite => Some(960u64 * 540),
+        HardwareTier::Lite => Some(1280u64 * 720),
+        HardwareTier::Standard => None,
+    };
+    if let Some(max_pixels) = max_pixels {
         let pixels = u64::from(sw) * u64::from(sh);
-        const LITE_MAX_PIXELS: u64 = 1280 * 720;
-        if pixels > LITE_MAX_PIXELS {
-            scale *= (LITE_MAX_PIXELS as f64 / pixels as f64).sqrt();
+        if pixels > max_pixels {
+            scale *= (max_pixels as f64 / pixels as f64).sqrt();
             sw = ((f64::from(tw) * scale).round() as u32).clamp(2, tw);
             sh = ((f64::from(th) * scale).round() as u32).clamp(2, th);
         }
+        sw = (sw & !1).max(2);
+        sh = (sh & !1).max(2);
+        while u64::from(sw) * u64::from(sh) > max_pixels && (sw > 2 || sh > 2) {
+            if sw >= sh && sw > 2 {
+                sw -= 2;
+            } else if sh > 2 {
+                sh -= 2;
+            } else {
+                break;
+            }
+        }
+        return (sw, sh);
     }
     ((sw & !1).max(2), (sh & !1).max(2))
+}
+
+fn swapchain_dimensions(target_w: u32, target_h: u32, vid_w: u32, vid_h: u32) -> (u32, u32) {
+    swapchain_dimensions_for_tier(target_w, target_h, vid_w, vid_h, hardware_tier())
+}
+
+fn adapter_name(device: &ID3D11Device) -> String {
+    // SAFETY: Read-only DXGI adapter description query.
+    let name = unsafe {
+        device
+            .cast::<IDXGIDevice>()
+            .ok()
+            .and_then(|dxgi| dxgi.GetAdapter().ok())
+            .and_then(|adapter| adapter.GetDesc().ok())
+            .map(|desc| {
+                let end = desc
+                    .Description
+                    .iter()
+                    .position(|&ch| ch == 0)
+                    .unwrap_or(desc.Description.len());
+                String::from_utf16_lossy(&desc.Description[..end])
+            })
+    };
+    name.filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".into())
 }
 
 pub struct DesktopVideo {
@@ -501,6 +614,9 @@ pub struct DesktopVideo {
     target_height: u32,
     video_size: (u32, u32),
     last_timestamp: Option<i64>,
+    last_frame_at: Instant,
+    stall_kick_sent: bool,
+    prepared: bool,
     sound: (bool, u8),
     scaling: Option<Scaling>,
     audio_output: bool,
@@ -523,10 +639,17 @@ impl DesktopVideo {
         audio_output: bool,
     ) -> Result<Self> {
         let sound = (true, config.volume);
-        item.path.as_deref().context("Video has no file path")?;
-        let (source, first_ts) =
-            Source::open_ready(playback_path, sound.0, sound.1, true, FIRST_FRAME_TIMEOUT)?;
+        let original_path = item.path.as_deref().context("Video has no file path")?;
+        let (source, first_ts) = Source::open_ready(
+            playback_path,
+            sound.0,
+            sound.1,
+            true,
+            Some(hwnd),
+            FIRST_FRAME_TIMEOUT,
+        )?;
         let video_size = source.dimensions()?;
+        let tier = hardware_tier();
         let (sc_w, sc_h) = swapchain_dimensions(width, height, video_size.0, video_size.1);
         // SAFETY: The device and window outlive the swapchain.
         let swapchain = unsafe {
@@ -554,6 +677,8 @@ impl DesktopVideo {
                 None,
             )?
         };
+        let adapter = adapter_name(&source.device);
+        let is_warp = source.is_warp;
         let mut video = Self {
             hwnd,
             source,
@@ -562,6 +687,9 @@ impl DesktopVideo {
             target_height: sc_h,
             video_size,
             last_timestamp: None,
+            last_frame_at: Instant::now(),
+            stall_kick_sent: false,
+            prepared: false,
             sound,
             scaling: None,
             audio_output,
@@ -573,7 +701,30 @@ impl DesktopVideo {
             rtvs: [None, None, None],
         };
         video.present_frame(first_ts, config.scaling, true)?;
+        video.prepared = true;
+        let source_kind = if original_path == playback_path {
+            "original"
+        } else {
+            "proxy"
+        };
+        let fps = item
+            .fps
+            .filter(|rate| rate.is_finite())
+            .map_or_else(|| "unknown".into(), |rate| format!("{rate:.2}"));
+        m7wall_shared::append_log(
+            "daemon.log",
+            "INFO",
+            &format!(
+                "Video ready tier={tier:?} adapter=\"{adapter}\" is_warp={is_warp} \
+                 video_size={}x{} swapchain_size={sc_w}x{sc_h} fps={fps} source={source_kind}",
+                video_size.0, video_size.1
+            ),
+        );
         Ok(video)
+    }
+
+    pub fn is_warp(&self) -> bool {
+        self.source.is_warp
     }
 
     /// Pause or resume the underlying media engine (frees decode/GPU work).
@@ -593,6 +744,8 @@ impl DesktopVideo {
                 self.occlusion_check = (Instant::now() - OCCLUSION_POLL_INTERVAL, false);
                 self.occluded_streak = 0;
                 self.last_timestamp = None;
+                self.last_frame_at = Instant::now();
+                self.stall_kick_sent = false;
                 if !self.occluded_paused {
                     let _ = self.source.engine.Play();
                 }
@@ -687,7 +840,34 @@ impl DesktopVideo {
         }
         self.occluded_logged = false;
         self.last_timestamp = Some(timestamp);
+        self.last_frame_at = Instant::now();
+        self.stall_kick_sent = false;
         self.scaling = Some(scaling);
+        Ok(())
+    }
+
+    fn check_stall_watchdog(&mut self) -> Result<()> {
+        if !self.prepared {
+            return Ok(());
+        }
+        let stalled_for = self.last_frame_at.elapsed();
+        if stalled_for >= VIDEO_STALL_BAIL_AFTER {
+            bail!("Video stall watchdog triggered");
+        }
+        if stalled_for >= VIDEO_STALL_KICK_AFTER && !self.stall_kick_sent {
+            self.stall_kick_sent = true;
+            // SAFETY: The engine is live on this thread.
+            let _ = unsafe { self.source.engine.Play() };
+            let buffering = self.source.state.buffering.load(Ordering::Acquire);
+            m7wall_shared::append_log(
+                "daemon.log",
+                "WARN",
+                &format!(
+                    "Video stall watchdog kicked Play() after {:.1}s without a new frame (buffering={buffering})",
+                    stalled_for.as_secs_f32()
+                ),
+            );
+        }
         Ok(())
     }
 
@@ -723,17 +903,54 @@ impl DesktopVideo {
             let _ = unsafe { self.source.engine.Play() };
             self.occluded_paused = false;
             self.last_timestamp = None;
+            self.last_frame_at = Instant::now();
+            self.stall_kick_sent = false;
         }
         let Some(timestamp) = self.source.tick()? else {
+            self.check_stall_watchdog()?;
             return Ok(false);
         };
         if self.last_timestamp == Some(timestamp) && self.scaling == Some(config.scaling) {
+            self.check_stall_watchdog()?;
             return Ok(false);
         }
         let blocking = self.last_timestamp.is_none();
         self.present_frame(timestamp, config.scaling, blocking)?;
         Ok(true)
     }
+}
+
+pub(crate) fn classify_tier(
+    vram_mb: Option<u64>,
+    total_ram_mb: Option<u64>,
+    cpu_cores: usize,
+) -> HardwareTier {
+    if vram_mb.is_none_or(|mb| mb < 1024)
+        || total_ram_mb.is_some_and(|mb| mb <= 4608)
+        || (cpu_cores <= 4 && is_lite_vram(vram_mb))
+    {
+        HardwareTier::UltraLite
+    } else if is_lite_vram(vram_mb) {
+        HardwareTier::Lite
+    } else {
+        HardwareTier::Standard
+    }
+}
+
+pub(crate) fn total_system_ram_mb() -> Option<u64> {
+    // Win32_System_SystemInformation (GlobalMemoryStatusEx) is intentionally not enabled in
+    // crates/daemon/Cargo.toml to keep zero new feature bloat; rely on vram_mb + CPU cores.
+    None
+}
+
+pub(crate) fn hardware_tier() -> HardwareTier {
+    static TIER: OnceLock<HardwareTier> = OnceLock::new();
+    *TIER.get_or_init(|| {
+        let cpu_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        classify_tier(dedicated_vram_mb(), total_system_ram_mb(), cpu_cores)
+    })
 }
 
 // First adapter's dedicated VRAM (MiB) for weak-GPU quality tuning.
@@ -814,7 +1031,8 @@ fn rectangles(
 
 pub fn thumbnail(path: &Path, output: &Path) -> Result<(u32, u32, Option<f32>)> {
     let media_engine_result = (|| -> Result<(u32, u32)> {
-        let (source, _) = Source::open_ready(path, true, 0, false, THUMBNAIL_FIRST_FRAME_TIMEOUT)?;
+        let (source, _) =
+            Source::open_ready(path, true, 0, false, None, THUMBNAIL_FIRST_FRAME_TIMEOUT)?;
         let (w, h) = source.dimensions()?;
         let width = w.min(640);
         let height = (u64::from(width) * u64::from(h) / u64::from(w)).clamp(1, 640) as u32;
@@ -1011,7 +1229,7 @@ fn thumbnail_software_reader(path: &Path, output: &Path) -> Result<(u32, u32)> {
 }
 
 pub(crate) fn validate_proxy_with_runtime(path: &Path, expected: (u32, u32)) -> Result<()> {
-    let (source, _) = Source::open_ready(path, true, 0, false, Duration::from_secs(20))?;
+    let (source, _) = Source::open_ready(path, true, 0, false, None, Duration::from_secs(20))?;
     let actual = source.dimensions()?;
     if actual != expected {
         bail!(
@@ -1027,7 +1245,7 @@ pub(crate) fn validate_proxy_with_runtime(path: &Path, expected: (u32, u32)) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::is_lite_vram;
+    use super::{HardwareTier, classify_tier, is_lite_vram, swapchain_dimensions_for_tier};
 
     #[test]
     fn shared_and_low_vram_gpus_use_lite_profile() {
@@ -1037,5 +1255,57 @@ mod tests {
         assert!(is_lite_vram(Some(2047)));
         assert!(!is_lite_vram(Some(2048)));
         assert!(!is_lite_vram(Some(8192)));
+    }
+
+    #[test]
+    fn classifies_hardware_tiers_correctly() {
+        assert_eq!(classify_tier(None, None, 8), HardwareTier::UltraLite);
+        assert_eq!(
+            classify_tier(Some(512), Some(16384), 8),
+            HardwareTier::UltraLite
+        );
+        assert_eq!(
+            classify_tier(Some(4096), Some(4096), 8),
+            HardwareTier::UltraLite
+        );
+        assert_eq!(
+            classify_tier(Some(4096), Some(4608), 8),
+            HardwareTier::UltraLite
+        );
+        assert_eq!(
+            classify_tier(Some(1536), Some(8192), 4),
+            HardwareTier::UltraLite
+        );
+        assert_eq!(classify_tier(Some(1536), Some(8192), 6), HardwareTier::Lite);
+        assert_eq!(
+            classify_tier(Some(2048), Some(8192), 4),
+            HardwareTier::Standard
+        );
+        assert_eq!(classify_tier(Some(6144), None, 12), HardwareTier::Standard);
+    }
+
+    #[test]
+    fn caps_swapchain_dimensions_by_tier() {
+        assert_eq!(
+            swapchain_dimensions_for_tier(1920, 1080, 1920, 1080, HardwareTier::UltraLite),
+            (960, 540)
+        );
+        assert_eq!(
+            swapchain_dimensions_for_tier(1920, 1080, 3840, 2160, HardwareTier::Lite),
+            (1280, 720)
+        );
+        assert_eq!(
+            swapchain_dimensions_for_tier(1920, 1080, 3840, 2160, HardwareTier::Standard),
+            (1920, 1080)
+        );
+        assert_eq!(
+            swapchain_dimensions_for_tier(1366, 768, 1920, 1080, HardwareTier::UltraLite),
+            (960, 540)
+        );
+        let (uw, uh) =
+            swapchain_dimensions_for_tier(2560, 1080, 2560, 1080, HardwareTier::UltraLite);
+        assert!(u64::from(uw) * u64::from(uh) <= 960 * 540);
+        let (lw, lh) = swapchain_dimensions_for_tier(2560, 1080, 2560, 1080, HardwareTier::Lite);
+        assert!(u64::from(lw) * u64::from(lh) <= 1280 * 720);
     }
 }

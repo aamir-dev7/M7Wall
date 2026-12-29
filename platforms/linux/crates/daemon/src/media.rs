@@ -1,8 +1,9 @@
 use std::{
+    collections::VecDeque,
     fs,
-    io::Read,
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStderr, Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -15,7 +16,73 @@ use anyhow::{Context, Result, bail};
 use m7wall_linux_shared::{append_log, config_dir};
 
 const MIN_PROXY_BYTES: u64 = 4 * 1024;
-const MAX_PROXY_BYTES_SOURCE_TRIGGER: u64 = 40 * 1024 * 1024;
+const MAX_PROXY_BYTES_SOURCE_TRIGGER: u64 = 20 * 1024 * 1024;
+const ULTRA_LITE_MEM_KB: u64 = 4_718_592; // ~4.5 GiB
+const ULTRA_LITE_MAX_CPUS: usize = 4;
+const MAX_STDERR_TAIL_BYTES: usize = 512;
+
+fn parse_memtotal_kb(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// Returns true on memory- or core-constrained machines (<= 4.5 GiB RAM or <= 4 threads).
+pub fn is_ultra_lite_system() -> bool {
+    let low_mem = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| parse_memtotal_kb(&s))
+        .is_some_and(|kb| kb <= ULTRA_LITE_MEM_KB);
+    let low_cpu =
+        std::thread::available_parallelism().is_ok_and(|n| n.get() <= ULTRA_LITE_MAX_CPUS);
+    low_mem || low_cpu
+}
+
+/// Returns even dimensions (>= 2) and exact byte size for a tightly-packed YUV420p frame.
+pub fn yuv420p_frame_size(width: u32, height: u32) -> (u32, u32, usize) {
+    let w = width.max(2) & !1;
+    let h = height.max(2) & !1;
+    let y_len = (w as usize).saturating_mul(h as usize);
+    let uv_len = ((w / 2) as usize).saturating_mul((h / 2) as usize);
+    (w, h, y_len.saturating_add(uv_len.saturating_mul(2)))
+}
+
+fn spawn_stderr_tail(stderr: ChildStderr) -> Option<thread::JoinHandle<String>> {
+    thread::Builder::new()
+        .name("m7wall-ffmpeg-err".into())
+        .spawn(move || {
+            let mut lines: VecDeque<String> = VecDeque::new();
+            let mut total_bytes = 0usize;
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let entry = if trimmed.len() > 240 {
+                    let mut end = 240;
+                    while !trimmed.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    trimmed[..end].to_owned()
+                } else {
+                    trimmed.to_owned()
+                };
+                total_bytes += entry.len() + 1;
+                lines.push_back(entry);
+                while total_bytes > MAX_STDERR_TAIL_BYTES && lines.len() > 1 {
+                    if let Some(old) = lines.pop_front() {
+                        total_bytes = total_bytes.saturating_sub(old.len() + 1);
+                    }
+                }
+            }
+            lines.into_iter().collect::<Vec<_>>().join(" | ")
+        })
+        .ok()
+}
 
 pub struct VideoMetadata {
     pub width: u32,
@@ -174,7 +241,7 @@ pub fn build_proxy(id: &str, source: &Path, target_w: u32, target_h: u32) -> Res
             "-preset",
             "veryfast",
             "-crf",
-            "23",
+            "25",
             "-movflags",
             "+faststart",
         ])
@@ -204,7 +271,7 @@ pub fn build_proxy(id: &str, source: &Path, target_w: u32, target_h: u32) -> Res
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub yuv: Vec<u8>,
 }
 
 struct FramePool {
@@ -212,7 +279,7 @@ struct FramePool {
     spare: Option<Vec<u8>>,
 }
 
-// Streams RGBA frames from ffmpeg (-hwaccel auto, software fallback) using a swap pool.
+// Streams YUV420p frames from ffmpeg (-hwaccel auto, software fallback) using a swap pool.
 pub struct VideoDecoder {
     pool: Arc<Mutex<FramePool>>,
     width: u32,
@@ -223,10 +290,9 @@ pub struct VideoDecoder {
 
 impl VideoDecoder {
     pub fn start(path: PathBuf, width: u32, height: u32, fps: u32) -> Self {
-        let w = width.clamp(160, 1920) & !1;
-        let h = height.clamp(90, 1080) & !1;
+        let (w, h, frame_bytes) =
+            yuv420p_frame_size(width.clamp(160, 1920), height.clamp(90, 1080));
         let safe_fps = fps.clamp(10, 60);
-        let frame_bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
         let pool = Arc::new(Mutex::new(FramePool {
             ready: None,
             spare: Some(vec![0u8; frame_bytes]),
@@ -243,6 +309,7 @@ impl VideoDecoder {
                 let mut write_buf = vec![0u8; frame_bytes];
                 let mut use_hwaccel = true;
                 let mut logged_spawn_err = false;
+                let mut last_err_log: Option<String> = None;
                 let mut backoff = Duration::from_millis(250);
 
                 while !t_stop.load(Ordering::Acquire) {
@@ -258,10 +325,10 @@ impl VideoDecoder {
                     );
                     cmd.arg("-i")
                         .arg(&path)
-                        .args(["-an", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+                        .args(["-an", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
                         .stdin(Stdio::null())
                         .stdout(Stdio::piped())
-                        .stderr(Stdio::null());
+                        .stderr(Stdio::piped());
 
                     let mut child = match cmd.spawn() {
                         Ok(c) => {
@@ -280,6 +347,7 @@ impl VideoDecoder {
                         }
                     };
                     let stdout = child.stdout.take();
+                    let stderr_task = child.stderr.take().and_then(spawn_stderr_tail);
                     if let Ok(mut guard) = t_child.lock() {
                         *guard = Some(child);
                     }
@@ -300,20 +368,50 @@ impl VideoDecoder {
                             }
                         }
                     }
-                    if let Ok(mut guard) = t_child.lock()
+                    let exit_status = if let Ok(mut guard) = t_child.lock()
                         && let Some(mut c) = guard.take()
                     {
                         let _ = c.kill();
-                        let _ = c.wait();
-                    }
-                    if !read_any && use_hwaccel {
+                        c.wait().ok()
+                    } else {
+                        None
+                    };
+                    let stderr_tail = stderr_task
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+                    let stopping = t_stop.load(Ordering::Acquire);
+                    if !read_any && use_hwaccel && !stopping {
                         use_hwaccel = false;
-                        append_log(
-                            "daemon.log",
-                            "WARN",
-                            "Hardware video decode failed; retrying in software mode",
-                        );
-                    } else if !t_stop.load(Ordering::Acquire) {
+                        let msg = if stderr_tail.is_empty() {
+                            "Hardware video decode failed; retrying in software mode".to_owned()
+                        } else {
+                            format!(
+                                "Hardware video decode failed ({stderr_tail}); retrying in software mode"
+                            )
+                        };
+                        append_log("daemon.log", "WARN", &msg);
+                    } else if !stopping {
+                        let exited_err = exit_status.is_some_and(|s| !s.success());
+                        if !read_any || (exited_err && !stderr_tail.is_empty()) {
+                            let status_text = exit_status
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| "unknown".to_owned());
+                            let msg = if stderr_tail.is_empty() {
+                                format!(
+                                    "ffmpeg video decode exited ({status_text}) for {}",
+                                    path.display()
+                                )
+                            } else {
+                                format!(
+                                    "ffmpeg video decode error ({status_text}) for {}: {stderr_tail}",
+                                    path.display()
+                                )
+                            };
+                            if last_err_log.as_deref() != Some(msg.as_str()) {
+                                append_log("daemon.log", "WARN", &msg);
+                                last_err_log = Some(msg);
+                            }
+                        }
                         thread::sleep(backoff);
                         backoff = (backoff * 2).min(Duration::from_secs(4));
                     }
@@ -333,11 +431,11 @@ impl VideoDecoder {
     /// `recycle_frame()` right after GPU upload.
     pub fn take_frame(&self) -> Option<VideoFrame> {
         let mut guard = self.pool.lock().ok()?;
-        let rgba = guard.ready.take()?;
+        let yuv = guard.ready.take()?;
         Some(VideoFrame {
             width: self.width,
             height: self.height,
-            rgba,
+            yuv,
         })
     }
 
@@ -359,5 +457,26 @@ impl Drop for VideoDecoder {
             let _ = c.kill();
             let _ = c.wait();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_memtotal_kb, yuv420p_frame_size};
+
+    #[test]
+    fn yuv420p_frame_size_is_exact_even_planes() {
+        assert_eq!(yuv420p_frame_size(1280, 720), (1280, 720, 1_382_400));
+        assert_eq!(yuv420p_frame_size(960, 540), (960, 540, 777_600));
+        assert_eq!(yuv420p_frame_size(1920, 1080), (1920, 1080, 3_110_400));
+        assert_eq!(yuv420p_frame_size(1281, 721), (1280, 720, 1_382_400));
+        assert_eq!(yuv420p_frame_size(1, 0), (2, 2, 6));
+    }
+
+    #[test]
+    fn parse_memtotal_reads_kb() {
+        let sample = "MemTotal:       4012345 kB\nMemFree:         123456 kB\n";
+        assert_eq!(parse_memtotal_kb(sample), Some(4_012_345));
+        assert_eq!(parse_memtotal_kb("MemFree: 123 kB\n"), None);
     }
 }

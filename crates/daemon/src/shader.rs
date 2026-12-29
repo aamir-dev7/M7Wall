@@ -408,17 +408,22 @@ fn surface_render_size(
     let w = width.clamp(1, max_dim);
     let h = height.clamp(1, max_dim);
     // Vulkan and OpenGL swapchains render 1:1 into the window without stretching,
-    // so only cap when DXGI_SCALING_STRETCH (DX12) handles upscale cleanly, and
-    // keep 1080p native on discrete GPUs while capping lite/iGPUs to 720p.
-    if backend != Backend::Dx12 || (!lite && w <= 1920 && h <= 1080) {
+    // so only cap when DXGI_SCALING_STRETCH (DX12) handles upscale cleanly.
+    if backend != Backend::Dx12 {
         return (w, h);
     }
-    let (max_w, max_h) = if lite {
-        (1280, 720)
-    } else if crate::video::dedicated_vram_mb().is_some_and(|mb| mb >= 6144) {
-        (2560, 1440)
-    } else {
-        (1920, 1080)
+    let tier = crate::video::hardware_tier();
+    let (max_w, max_h) = match tier {
+        crate::video::HardwareTier::UltraLite => (960, 540),
+        crate::video::HardwareTier::Lite => (1280, 720),
+        crate::video::HardwareTier::Standard if lite => (1280, 720),
+        crate::video::HardwareTier::Standard => {
+            if crate::video::dedicated_vram_mb().is_some_and(|mb| mb >= 6144) {
+                (2560, 1440)
+            } else {
+                (1920, 1080)
+            }
+        }
     };
     let max_w = max_w.min(max_dim);
     let max_h = max_h.min(max_dim);

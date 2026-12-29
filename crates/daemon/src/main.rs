@@ -625,6 +625,7 @@ struct Daemon {
     status: &'static str,
     retry: Option<Instant>,
     retry_failures: u32,
+    unhealthy_streak: u8,
     last_watchdog: Instant,
     shell_request: Option<Instant>,
     legacy_shell_request: bool,
@@ -661,6 +662,7 @@ impl Daemon {
             status: "Starting",
             retry: None,
             retry_failures: 0,
+            unhealthy_streak: 0,
             last_watchdog: Instant::now(),
             shell_request: None,
             legacy_shell_request: false,
@@ -696,17 +698,29 @@ impl Daemon {
             self.proxy_ready_pending = false;
             self.retry = None;
             self.retry_failures = 0;
+            self.unhealthy_streak = 0;
             self.error = None;
             return;
         }
         if layout_changed {
             self.retry_failures = 0;
+            self.unhealthy_streak = 0;
         }
         // Watchdog: re-attach when a wallpaper window ends up outside the
         // desktop slot, hidden, or out of Z-order (Explorer restarts, sleep/resume, DPI changes).
+        // Require 2 consecutive unhealthy checks (~4s) to ignore transient Explorer flickers.
         let unhealthy = self.engine.as_ref().is_some_and(|e| !e.healthy());
-        if layout_changed || unhealthy {
+        if layout_changed {
+            self.unhealthy_streak = 0;
             self.engine.take();
+        } else if unhealthy {
+            self.unhealthy_streak = self.unhealthy_streak.saturating_add(1);
+            if self.unhealthy_streak >= 2 {
+                self.unhealthy_streak = 0;
+                self.engine.take();
+            }
+        } else {
+            self.unhealthy_streak = 0;
         }
         if self.engine.is_none()
             && (changed || layout_changed || self.retry.is_none_or(|at| Instant::now() >= at))
@@ -723,15 +737,12 @@ impl Daemon {
                     self.proxy_ready_pending = false;
                     self.retry = None;
                     self.retry_failures = 0;
+                    self.unhealthy_streak = 0;
                     self.error = None;
                 }
                 Err(error) => {
                     let detail = format!("{error:#}");
-                    let lower = detail.to_ascii_lowercase();
-                    if lower.contains("lost")
-                        || lower.contains("device")
-                        || lower.contains("surface")
-                    {
+                    if is_gpu_loss_error(&detail) {
                         self.shared_gpu = None;
                     }
                     if self.error.as_ref() != Some(&detail) {
@@ -875,7 +886,12 @@ impl Daemon {
         } else if now.duration_since(self.last_watchdog) >= Duration::from_secs(2) {
             self.last_watchdog = now;
             if self.engine.as_ref().is_some_and(|e| !e.healthy()) {
-                self.refresh();
+                self.unhealthy_streak = self.unhealthy_streak.saturating_add(1);
+                if self.unhealthy_streak >= 2 {
+                    self.refresh();
+                }
+            } else {
+                self.unhealthy_streak = 0;
             }
         }
         if self.engine.is_none() {
@@ -887,9 +903,8 @@ impl Daemon {
         let hold = self
             .governor
             .should_hold(self.config.pause_fullscreen, self.config.pause_battery);
-        let proxy_busy = hold
-            || self.sampler.render_gpu().is_some_and(|g| g > 65.0)
-            || self.governor.scale() < 1.0;
+        self.sampler.set_paused(hold);
+        let proxy_busy = hold || self.sampler.render_gpu().is_some_and(|g| g > 88.0);
         self.proxy_paused.store(proxy_busy, Ordering::Release);
         if !hold && self.was_held && self.proxy_ready_pending {
             self.proxy_ready_pending = false;
@@ -965,8 +980,7 @@ impl Daemon {
             Ok(false) => {}
             Err(error) => {
                 let detail = format!("{error:#}");
-                let lower = detail.to_ascii_lowercase();
-                if lower.contains("lost") || lower.contains("device") || lower.contains("surface") {
+                if is_gpu_loss_error(&detail) {
                     self.shared_gpu = None;
                 }
                 log_error(&format!("Draw error (retrying in 3s): {detail}"));
@@ -1029,7 +1043,13 @@ impl Daemon {
         telemetry.error = self
             .error
             .clone()
-            .or_else(|| self.audio.as_ref().and_then(audio::Audio::error));
+            .or_else(|| self.audio.as_ref().and_then(audio::Audio::error))
+            .or_else(|| {
+                (self.status == RESUME_MESSAGE && self.engine.as_ref().is_some_and(|e| e.is_warp))
+                    .then(|| {
+                        "Software video decode (WARP) active; CPU usage may be elevated.".into()
+                    })
+            });
         telemetry.audio = self
             .audio
             .as_ref()
@@ -1283,6 +1303,7 @@ impl Daemon {
             let _ = fs::remove_file(safe);
         }
         self.update_hotkey();
+        self.unhealthy_streak = 0;
         self.refresh();
         Ok(notice)
     }
@@ -1758,10 +1779,20 @@ enum LayerKind {
     Video(Box<video::DesktopVideo>, Option<f32>),
 }
 
+fn is_gpu_loss_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("lost")
+        || lower.contains("device")
+        || lower.contains("surface")
+        || lower.contains("removed")
+        || lower.contains("reset")
+}
+
 struct Layer {
     kind: LayerKind,
     window: shell::Window,
     next_frame: Instant,
+    last_video_present: Instant,
     bounds: shell::Bounds,
 }
 
@@ -1769,8 +1800,10 @@ struct Engine {
     slot: shell::DesktopSlot,
     layers: Vec<Layer>,
     proxy_jobs: Vec<proxy::Job>,
-    /// Weak-GPU profile: lower proxy ceiling and a 30 FPS cap.
-    lite: bool,
+    /// Hardware capability profile driving proxy ceilings and auto FPS caps.
+    tier: video::HardwareTier,
+    /// True if any video layer fell back to WARP software decoding.
+    is_warp: bool,
 }
 
 impl Engine {
@@ -1792,15 +1825,15 @@ impl Engine {
                 ..
             } => "Raised(Fallback)",
         };
+        let tier = video::hardware_tier();
         append_log(
             "daemon.log",
             "INFO",
             &format!(
-                "Attaching engine using desktop slot {slot_desc} across {} display(s)",
+                "Attaching engine using desktop slot {slot_desc} across {} display(s) (tier={tier:?})",
                 displays.len()
             ),
         );
-        let lite = video::is_lite_gpu();
         let mut layers = Vec::new();
         let mut proxy_jobs = Vec::new();
         if config.scaling == Scaling::Span {
@@ -1808,8 +1841,7 @@ impl Engine {
             let item = config
                 .wallpaper(&config.current)
                 .context("No wallpaper selected")?;
-            let (layer, job) =
-                Self::layer(host, slot, bounds, config, item, true, lite, shared_gpu)?;
+            let (layer, job) = Self::layer(host, slot, bounds, config, item, true, shared_gpu)?;
             layers.push(layer);
             proxy_jobs.extend(job);
         } else {
@@ -1817,16 +1849,8 @@ impl Engine {
             for display in displays {
                 if let Some(item) = config.wallpaper(config.assigned(&display.id)) {
                     let audio = item.kind.video() && !sound;
-                    let (layer, job) = Self::layer(
-                        host,
-                        slot,
-                        display.into(),
-                        config,
-                        item,
-                        audio,
-                        lite,
-                        shared_gpu,
-                    )?;
+                    let (layer, job) =
+                        Self::layer(host, slot, display.into(), config, item, audio, shared_gpu)?;
                     layers.push(layer);
                     proxy_jobs.extend(job);
                     sound |= audio;
@@ -1836,11 +1860,13 @@ impl Engine {
         if layers.is_empty() {
             bail!("No wallpaper or display is available");
         }
+        let mut is_warp = false;
         for layer in &mut layers {
             // SAFETY: All layers are attached, rendered, and own their child windows.
             let _ = unsafe { ShowWindow(layer.window.0, SW_SHOWNOACTIVATE) };
             shell::ensure_zorder(&layer.window, slot, layer.bounds);
             if let LayerKind::Video(video, _) = &mut layer.kind {
+                is_warp |= video.is_warp();
                 video.invalidate_frame();
             }
         }
@@ -1848,7 +1874,8 @@ impl Engine {
             slot,
             layers,
             proxy_jobs,
-            lite,
+            tier,
+            is_warp,
         })
     }
 
@@ -1866,7 +1893,6 @@ impl Engine {
         config: &Config,
         item: &Wallpaper,
         audio: bool,
-        lite: bool,
         shared_gpu: &mut Option<Arc<shader::Gpu>>,
     ) -> Result<(Layer, Option<proxy::Job>)> {
         let raw_source = item.path.as_deref().context(if item.kind.shader() {
@@ -1882,6 +1908,8 @@ impl Engine {
         let window = shell::wallpaper_window(host, bounds)?;
         shell::attach(&window, slot, bounds)?;
 
+        let tier = video::hardware_tier();
+        let lite = !matches!(tier, video::HardwareTier::Standard);
         let (kind, proxy_job) = if item.kind.shader() {
             let (desktop_shader, gpu) =
                 shader::DesktopShader::new(shared_gpu.as_ref(), window.0, bounds, item, lite)?;
@@ -1890,13 +1918,17 @@ impl Engine {
             }
             (LayerKind::Shader(Box::new(desktop_shader)), None)
         } else {
-            // Weak GPUs get a lower proxy ceiling so decode stays cheap.
-            let (plan_w, plan_h) = if lite {
-                proxy::fit_bounds(bounds.width, bounds.height, 1280, 720)
-            } else {
-                (bounds.width, bounds.height)
+            // Weak GPUs get lower proxy ceilings so decode stays cheap.
+            let (plan_w, plan_h) = match tier {
+                video::HardwareTier::UltraLite => {
+                    proxy::fit_bounds(bounds.width, bounds.height, 960, 540)
+                }
+                video::HardwareTier::Lite => {
+                    proxy::fit_bounds(bounds.width, bounds.height, 1280, 720)
+                }
+                video::HardwareTier::Standard => (bounds.width, bounds.height),
             };
-            let plan = proxy::plan(
+            let plan = proxy::plan_for_tier(
                 &item.id,
                 &source,
                 item.width,
@@ -1904,7 +1936,7 @@ impl Engine {
                 plan_w,
                 plan_h,
                 item.fps,
-                lite,
+                tier,
             );
             let (playback_path, proxy_job) = plan.map_or_else(
                 || (source.clone(), None),
@@ -1930,13 +1962,22 @@ impl Engine {
                 }
                 result => result?,
             };
+            if video.is_warp() {
+                append_log(
+                    "daemon.log",
+                    "WARN",
+                    "Video opened in WARP software decode — CPU usage may be elevated",
+                );
+            }
             (LayerKind::Video(Box::new(video), item.fps), proxy_job)
         };
+        let now = Instant::now();
         Ok((
             Layer {
                 kind,
                 window,
-                next_frame: Instant::now(),
+                next_frame: now,
+                last_video_present: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
                 bounds,
             },
             proxy_job,
@@ -1965,8 +2006,10 @@ impl Engine {
 
     /// Wake all layers immediately after leaving a fullscreen game or battery hold.
     fn wake_now(&mut self, now: Instant) {
+        let past = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
         for layer in &mut self.layers {
             layer.next_frame = now;
+            layer.last_video_present = past;
         }
     }
 
@@ -1976,18 +2019,34 @@ impl Engine {
             .any(|layer| matches!(layer.kind, LayerKind::Shader(_)))
     }
 
-    fn layer_period(&self, layer: &Layer, config: &Config, scale: f32) -> Duration {
-        let fps = match config.fps {
+    fn layer_period_for(
+        tier: video::HardwareTier,
+        kind: &LayerKind,
+        config: &Config,
+        scale: f32,
+    ) -> Duration {
+        let base_fps = match config.fps {
             Fps::Thirty => 30.0,
             Fps::Sixty => 60.0,
-            Fps::Auto => match layer.kind {
-                LayerKind::Shader(_) => 30.0,
-                LayerKind::Video(_, fps) => f64::from(fps.unwrap_or(30.0).clamp(1.0, 60.0)),
-            },
-        }
-        .min(if self.lite { 30.0 } else { f64::INFINITY })
-            * f64::from(scale.max(1.0 / 6.0));
+            Fps::Auto => {
+                let auto_cap = match tier {
+                    video::HardwareTier::UltraLite => 24.0,
+                    video::HardwareTier::Lite => 30.0,
+                    video::HardwareTier::Standard => 60.0,
+                };
+                let raw = match kind {
+                    LayerKind::Shader(_) => 30.0,
+                    LayerKind::Video(_, fps) => f64::from(fps.unwrap_or(30.0).clamp(1.0, 60.0)),
+                };
+                raw.min(auto_cap)
+            }
+        };
+        let fps = base_fps * f64::from(scale.max(1.0 / 6.0));
         Duration::from_secs_f64(fps.clamp(1.0, 60.0).recip())
+    }
+
+    fn layer_period(&self, layer: &Layer, config: &Config, scale: f32) -> Duration {
+        Self::layer_period_for(self.tier, &layer.kind, config, scale)
     }
 
     fn frame_period(&self, config: &Config, scale: f32) -> Duration {
@@ -2000,38 +2059,36 @@ impl Engine {
 
     fn draw(&mut self, now: Instant, config: &Config, audio: [f32; 4], scale: f32) -> Result<bool> {
         let mut drew = false;
-        let lite = self.lite;
+        let tier = self.tier;
         for layer in &mut self.layers {
             if now < layer.next_frame {
                 continue;
             }
-            let fps = match config.fps {
-                Fps::Thirty => 30.0,
-                Fps::Sixty => 60.0,
-                Fps::Auto => match layer.kind {
-                    LayerKind::Shader(_) => 30.0,
-                    LayerKind::Video(_, fps) => f64::from(fps.unwrap_or(30.0).clamp(1.0, 60.0)),
-                },
-            }
-            .min(if lite { 30.0 } else { f64::INFINITY })
-                * f64::from(scale.max(1.0 / 6.0));
-            let period = Duration::from_secs_f64(fps.clamp(1.0, 60.0).recip());
-            // For Media Foundation videos, poll OnVideoStreamTick closely (at most 8ms)
-            // so decoded frames present immediately without beat-frequency stutter against
-            // DWM/display refresh rates; idle S_FALSE checks cost near-zero CPU.
-            let wake_step = match &layer.kind {
-                LayerKind::Video(_, _) => period.min(Duration::from_millis(8)),
-                LayerKind::Shader(_) => period,
-            };
-            let next = layer.next_frame + wake_step;
-            layer.next_frame = if next > now { next } else { now + wake_step };
+            let period = Self::layer_period_for(tier, &layer.kind, config, scale);
             match &mut layer.kind {
                 LayerKind::Shader(shader) => {
+                    let next = layer.next_frame + period;
+                    layer.next_frame = if next > now { next } else { now + period };
                     shader.draw(config, audio)?;
                     drew = true;
                 }
                 LayerKind::Video(video, _) => {
-                    drew |= video.draw(config)?;
+                    let elapsed = now.saturating_duration_since(layer.last_video_present);
+                    if elapsed < period {
+                        layer.next_frame = layer.last_video_present + period;
+                        continue;
+                    }
+                    let presented = video.draw(config)?;
+                    if presented {
+                        layer.last_video_present = now;
+                        drew = true;
+                        layer.next_frame = now + period;
+                    } else {
+                        // Poll OnVideoStreamTick closely while waiting for the next decoded frame.
+                        let wake_step = period.min(Duration::from_millis(8));
+                        let next = layer.next_frame + wake_step;
+                        layer.next_frame = if next > now { next } else { now + wake_step };
+                    }
                 }
             }
         }

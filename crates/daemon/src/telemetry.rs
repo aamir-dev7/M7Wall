@@ -1,5 +1,10 @@
 use std::{
     mem::size_of,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -16,24 +21,54 @@ use windows::{
     core::{PCWSTR, w},
 };
 
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(3);
+const PAUSED_POLL: Duration = Duration::from_millis(500);
+
+type SharedTelemetry = Arc<Mutex<(Telemetry, Option<f64>)>>;
+
 pub struct Sampler {
-    last: Option<(Instant, u64)>,
-    last_sample: Option<Instant>,
-    counters: Option<Counters>,
-    counters_attempted: bool,
+    shared: SharedTelemetry,
+    paused: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+    worker: Option<thread::JoinHandle<()>>,
     values: Telemetry,
     render_gpu: Option<f64>,
 }
 
 impl Sampler {
     pub fn new() -> Self {
+        let shared: SharedTelemetry = Arc::new(Mutex::new((Telemetry::default(), None)));
+        let paused = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let worker_shared = Arc::clone(&shared);
+        let worker_paused = Arc::clone(&paused);
+        let worker_stop = Arc::clone(&stop);
+        let worker_wake = Arc::clone(&wake);
+        let worker = thread::Builder::new()
+            .name("m7wall-telemetry".into())
+            .spawn(move || run_sampler_loop(worker_shared, worker_paused, worker_stop, worker_wake))
+            .ok();
+
         Self {
-            last: None,
-            last_sample: None,
-            counters: None,
-            counters_attempted: false,
+            shared,
+            paused,
+            stop,
+            wake,
+            worker,
             values: Telemetry::default(),
             render_gpu: None,
+        }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        let prev = self.paused.swap(paused, Ordering::AcqRel);
+        if prev != paused
+            && let Ok(_guard) = self.wake.0.lock()
+        {
+            self.wake.1.notify_all();
         }
     }
 
@@ -48,14 +83,56 @@ impl Sampler {
     }
 
     pub fn update(&mut self) -> &Telemetry {
-        let now = Instant::now();
-        if self
-            .last_sample
-            .is_some_and(|sample| now.duration_since(sample) < Duration::from_millis(2500))
-        {
-            return &self.values;
+        if let Ok(guard) = self.shared.try_lock() {
+            self.values = guard.0.clone();
+            self.render_gpu = guard.1;
         }
-        self.last_sample = Some(now);
+        &self.values
+    }
+}
+
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Ok(mut stopped) = self.wake.0.lock() {
+            *stopped = true;
+            self.wake.1.notify_all();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn run_sampler_loop(
+    shared: SharedTelemetry,
+    paused: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+) {
+    let wait_for = |duration: Duration, expect_paused: bool| {
+        if let Ok(guard) = wake.0.lock() {
+            let _ = wake.1.wait_timeout_while(guard, duration, |stopped| {
+                !*stopped
+                    && !stop.load(Ordering::Acquire)
+                    && paused.load(Ordering::Acquire) == expect_paused
+            });
+        }
+    };
+
+    let mut last: Option<(Instant, u64)> = None;
+    let mut counters: Option<Counters> = None;
+    let mut counters_attempted = false;
+    let mut values = Telemetry::default();
+    let mut render_gpu = None;
+
+    while !stop.load(Ordering::Acquire) {
+        if paused.load(Ordering::Acquire) {
+            wait_for(PAUSED_POLL, true);
+            continue;
+        }
+
+        let now = Instant::now();
         let mut memory = PROCESS_MEMORY_COUNTERS::default();
         let (mut started, mut exited, mut kernel, mut user) = (
             FILETIME::default(),
@@ -73,7 +150,7 @@ impl Sampler {
             )
             .is_ok()
             {
-                self.values.ram_mb = Some(memory.WorkingSetSize as f64 / 1048576.0);
+                values.ram_mb = Some(memory.WorkingSetSize as f64 / 1048576.0);
             }
             if GetProcessTimes(process, &mut started, &mut exited, &mut kernel, &mut user).is_ok() {
                 let ticks = |time: FILETIME| {
@@ -81,26 +158,32 @@ impl Sampler {
                 };
                 let total = ticks(kernel) + ticks(user);
                 let cpus = std::thread::available_parallelism().map_or(1, |v| v.get()) as f64;
-                self.values.cpu = self.last.map(|(then, previous)| {
+                values.cpu = last.map(|(then, previous)| {
                     total.saturating_sub(previous) as f64
                         / 100000.0
                         / now.duration_since(then).as_secs_f64()
                         / cpus
                 });
-                self.last = Some((now, total));
+                last = Some((now, total));
             }
         }
-        if !self.counters_attempted {
-            self.counters_attempted = true;
-            self.counters = Counters::new();
+        if stop.load(Ordering::Acquire) {
+            break;
         }
-        if let Some(counters) = &self.counters {
-            let (gpu, render_gpu, vram) = counters.sample();
-            self.values.gpu = gpu;
-            self.render_gpu = render_gpu;
-            self.values.vram_mb = vram;
+        if !counters_attempted {
+            counters_attempted = true;
+            counters = Counters::new();
         }
-        &self.values
+        if let Some(counters) = &counters {
+            let (gpu, rg, vram) = counters.sample();
+            values.gpu = gpu;
+            render_gpu = rg;
+            values.vram_mb = vram;
+        }
+        if let Ok(mut guard) = shared.lock() {
+            *guard = (values.clone(), render_gpu);
+        }
+        wait_for(SAMPLE_INTERVAL, false);
     }
 }
 
@@ -243,7 +326,12 @@ impl Drop for Counters {
 
 #[cfg(test)]
 mod tests {
-    use super::is_render_gpu_engine;
+    use std::{
+        sync::{Arc, atomic::Ordering},
+        time::{Duration, Instant},
+    };
+
+    use super::{Sampler, is_render_gpu_engine};
 
     #[test]
     fn excludes_fixed_function_video_engines_from_render_load() {
@@ -271,5 +359,22 @@ mod tests {
         assert!(!is_render_gpu_engine(
             "pid_1234_luid_0x0_phys_0_eng_7_engtype_Security"
         ));
+    }
+
+    #[test]
+    fn set_paused_and_non_blocking_update() {
+        let mut sampler = Sampler::new();
+        sampler.set_paused(true);
+        assert!(sampler.paused.load(Ordering::Acquire));
+
+        let shared = Arc::clone(&sampler.shared);
+        let held = shared.lock().expect("telemetry mutex");
+        let start = Instant::now();
+        let _ = sampler.update();
+        assert!(start.elapsed() < Duration::from_millis(50));
+        drop(held);
+
+        sampler.set_paused(false);
+        assert!(!sampler.paused.load(Ordering::Acquire));
     }
 }

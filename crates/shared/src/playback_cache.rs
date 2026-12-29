@@ -9,14 +9,23 @@ use std::{
 
 pub fn proxy_path(
     source: &Path,
+    source_size: [u32; 2],
+    target_size: [u32; 2],
+) -> Option<(PathBuf, u32, u32)> {
+    proxy_path_with_force(source, source_size, target_size, false)
+}
+
+pub fn proxy_path_with_force(
+    source: &Path,
     [source_width, source_height]: [u32; 2],
     [target_width, target_height]: [u32; 2],
+    force_proxy: bool,
 ) -> Option<(PathBuf, u32, u32)> {
     if source_width == 0
         || source_height == 0
         || target_width == 0
         || target_height == 0
-        || (source_width <= target_width && source_height <= target_height)
+        || (!force_proxy && source_width <= target_width && source_height <= target_height)
     {
         return None;
     }
