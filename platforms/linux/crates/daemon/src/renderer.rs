@@ -114,13 +114,31 @@ pub struct GpuContext {
     pub queue: wgpu::Queue,
     pub vendor: String,
     pub backend: String,
+    pub backend_kind: wgpu::Backends,
     pub lite: bool,
 }
 
 impl GpuContext {
     pub fn init() -> Result<Self> {
+        // Initialize one backend per wgpu::Instance. With VULKAN | GL together,
+        // wgpu 24 eagerly calls vkCreateXcbSurfaceKHR even when GLES is selected,
+        // which panics with ERROR_OUT_OF_HOST_MEMORY on some Intel X11 setups.
+        match Self::init_backend(wgpu::Backends::VULKAN) {
+            Ok(ctx) => Ok(ctx),
+            Err(vk_err) => {
+                append_log(
+                    "daemon.log",
+                    "WARN",
+                    &format!("Vulkan init unavailable ({vk_err:#}); trying GLES"),
+                );
+                Self::init_backend(wgpu::Backends::GL)
+            }
+        }
+    }
+
+    pub fn init_backend(backend_kind: wgpu::Backends) -> Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            backends: backend_kind,
             ..Default::default()
         });
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -135,7 +153,7 @@ impl GpuContext {
                 force_fallback_adapter: true,
             }))
         })
-        .context("No Vulkan or OpenGL ES adapter available")?;
+        .with_context(|| format!("No {backend_kind:?} adapter available"))?;
 
         let info = adapter.get_info();
         let vendor = info.name.clone();
@@ -176,8 +194,45 @@ impl GpuContext {
             queue,
             vendor,
             backend,
+            backend_kind,
             lite,
         })
+    }
+}
+
+fn configure_surface_checked(
+    gpu: &GpuContext,
+    surface: &wgpu::Surface<'_>,
+    config: &wgpu::SurfaceConfiguration,
+) -> Result<()> {
+    if config.width == 0 || config.height == 0 {
+        bail!("Invalid surface: zero-sized swapchain");
+    }
+    gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    gpu.device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        surface.configure(&gpu.device, config);
+    }));
+    let int_err = pollster::block_on(gpu.device.pop_error_scope());
+    let oom_err = pollster::block_on(gpu.device.pop_error_scope());
+    let val_err = pollster::block_on(gpu.device.pop_error_scope());
+    if outcome.is_err() {
+        bail!("Surface::configure panicked");
+    }
+    if let Some(err) = val_err.or(oom_err).or(int_err) {
+        bail!("Surface::configure failed: {err}");
+    }
+    Ok(())
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_owned()
     }
 }
 
@@ -219,14 +274,23 @@ impl SurfaceRenderer {
         width: u32,
         height: u32,
     ) -> Result<Self> {
-        let surface = unsafe {
+        // Catch wgpu-hal panics (e.g., XcbSurface::create_xcb_surface ERROR_OUT_OF_HOST_MEMORY)
+        // so the daemon can fall back from Vulkan to GLES cleanly instead of crashing.
+        let surface_attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
             gpu.instance
                 .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
                     raw_display_handle,
                     raw_window_handle,
                 })
-        }
-        .context("Create wgpu surface for display")?;
+        }));
+        let surface = match surface_attempt {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => return Err(err).context("Create wgpu surface for display"),
+            Err(payload) => bail!(
+                "Create wgpu surface panicked: {}",
+                panic_payload_message(payload)
+            ),
+        };
 
         let caps = surface.get_capabilities(&gpu.adapter);
         let format = caps
@@ -257,7 +321,7 @@ impl SurfaceRenderer {
             view_formats: Vec::new(),
             desired_maximum_frame_latency: 2,
         };
-        surface.configure(&gpu.device, &config);
+        configure_surface_checked(gpu, &surface, &config)?;
 
         let uniform_buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("m7wall-uniforms"),
@@ -438,17 +502,17 @@ impl SurfaceRenderer {
         })
     }
 
-    pub fn resize(&mut self, gpu: &GpuContext, width: u32, height: u32) {
+    pub fn resize(&mut self, gpu: &GpuContext, width: u32, height: u32) -> Result<()> {
         let w = width.max(1);
         let h = height.max(1);
         if w == self.width && h == self.height {
-            return;
+            return Ok(());
         }
         self.width = w;
         self.height = h;
         self.config.width = w;
         self.config.height = h;
-        self.surface.configure(&gpu.device, &self.config);
+        configure_surface_checked(gpu, &self.surface, &self.config)
     }
 
     pub fn set_wallpaper(&mut self, gpu: &GpuContext, wallpaper: &Wallpaper) {
@@ -567,7 +631,7 @@ impl SurfaceRenderer {
         let output = match self.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                self.surface.configure(&gpu.device, &self.config);
+                configure_surface_checked(gpu, &self.surface, &self.config)?;
                 return Ok(());
             }
             Err(wgpu::SurfaceError::Timeout) => return Ok(()),

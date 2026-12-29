@@ -810,7 +810,9 @@ impl X11Backend {
             )?;
             windows.push(X11Window { info, window: win });
         }
-        conn.flush()?;
+        // Wait for the X server to finish creating and mapping all desktop windows
+        // before wgpu binds XCB/EGL surfaces to their window IDs.
+        conn.sync()?;
 
         Ok(Self {
             conn,

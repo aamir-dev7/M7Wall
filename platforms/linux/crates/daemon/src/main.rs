@@ -107,7 +107,7 @@ fn run() -> Result<()> {
     let mut backend = DisplayBackend::open(server)?;
     let displays = backend.displays();
 
-    let gpu = match GpuContext::init() {
+    let mut gpu = match GpuContext::init() {
         Ok(ctx) => Some(ctx),
         Err(err) => {
             append_log("daemon.log", "ERROR", &format!("GPU init failed: {err:#}"));
@@ -115,27 +115,30 @@ fn run() -> Result<()> {
         }
     };
 
-    let mut renderers: Vec<SurfaceRenderer> = Vec::new();
-    if let Some(gpu_ctx) = gpu.as_ref() {
-        for target in backend.targets() {
-            match unsafe {
-                SurfaceRenderer::new(
-                    gpu_ctx,
-                    target.info.id.clone(),
-                    target.raw_display,
-                    target.raw_window,
-                    target.info.width,
-                    target.info.height,
-                )
-            } {
-                Ok(r) => renderers.push(r),
-                Err(err) => {
-                    append_log(
-                        "daemon.log",
-                        "ERROR",
-                        &format!("Surface init failed for {}: {err:#}", target.info.name),
-                    );
-                }
+    let targets = backend.targets();
+    let mut renderers = attach_initial_surfaces(&gpu, &targets);
+    if renderers.is_empty()
+        && !targets.is_empty()
+        && gpu
+            .as_ref()
+            .is_some_and(|ctx| ctx.backend_kind == wgpu::Backends::VULKAN)
+    {
+        append_log(
+            "daemon.log",
+            "WARN",
+            "Vulkan surface creation failed on all displays; falling back to pure GLES backend",
+        );
+        match GpuContext::init_backend(wgpu::Backends::GL) {
+            Ok(gl_ctx) => {
+                gpu = Some(gl_ctx);
+                renderers = attach_initial_surfaces(&gpu, &targets);
+            }
+            Err(err) => {
+                append_log(
+                    "daemon.log",
+                    "ERROR",
+                    &format!("GLES fallback init failed: {err:#}"),
+                );
             }
         }
     }
@@ -249,6 +252,7 @@ fn run() -> Result<()> {
         })?;
 
     let mut decoders: HashMap<String, (PathBuf, u32, VideoDecoder)> = HashMap::new();
+    let mut failed_surfaces: HashMap<String, Instant> = HashMap::new();
     let mut governor = FrameGovernor::new();
     let mut arena = arena::Arena::new();
     let mut last_arena_tick = Instant::now();
@@ -277,10 +281,17 @@ fn run() -> Result<()> {
         if !current_displays.is_empty() {
             renderers.retain(|r| current_displays.iter().any(|d| d.id == r.display_id));
         }
-        // Attach renderers dynamically for hotplugged outputs.
+        // Attach renderers dynamically for hotplugged outputs (with cooldown on failures).
         if let Some(gpu_ctx) = gpu.as_ref() {
+            let now = Instant::now();
             for target in backend.targets() {
                 if renderers.iter().any(|r| r.display_id == target.info.id) {
+                    continue;
+                }
+                if failed_surfaces
+                    .get(&target.info.id)
+                    .is_some_and(|retry_at| now < *retry_at)
+                {
                     continue;
                 }
                 match unsafe {
@@ -293,15 +304,22 @@ fn run() -> Result<()> {
                         target.info.height,
                     )
                 } {
-                    Ok(r) => renderers.push(r),
-                    Err(err) => append_log(
-                        "daemon.log",
-                        "ERROR",
-                        &format!(
-                            "Hotplug surface init failed for {}: {err:#}",
-                            target.info.name
-                        ),
-                    ),
+                    Ok(r) => {
+                        failed_surfaces.remove(&target.info.id);
+                        renderers.push(r);
+                    }
+                    Err(err) => {
+                        failed_surfaces
+                            .insert(target.info.id.clone(), now + Duration::from_secs(5));
+                        append_log(
+                            "daemon.log",
+                            "ERROR",
+                            &format!(
+                                "Hotplug surface init failed for {}: {err:#}",
+                                target.info.name
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -390,13 +408,21 @@ fn run() -> Result<()> {
 
             let mut active_video_ids = Vec::new();
             let mut last_shader_err: Option<String> = None;
+            let mut dropped_surfaces: Vec<String> = Vec::new();
 
             for renderer in &mut renderers {
                 if let Some(disp) = current_displays
                     .iter()
                     .find(|d| d.id == renderer.display_id)
+                    && let Err(err) = renderer.resize(gpu_ctx, disp.width, disp.height)
                 {
-                    renderer.resize(gpu_ctx, disp.width, disp.height);
+                    append_log(
+                        "daemon.log",
+                        "WARN",
+                        &format!("Surface resize failed for {}: {err:#}", disp.name),
+                    );
+                    dropped_surfaces.push(renderer.display_id.clone());
+                    continue;
                 }
                 let assigned_id = cfg.assigned(&renderer.display_id);
                 let Some(wp) = cfg.wallpaper(assigned_id) else {
@@ -514,8 +540,20 @@ fn run() -> Result<()> {
                         None
                     };
                 if let Err(err) = renderer.render(gpu_ctx, &uniforms, arena_uniforms.as_ref()) {
-                    append_log("daemon.log", "WARN", &format!("Render frame error: {err}"));
+                    append_log(
+                        "daemon.log",
+                        "WARN",
+                        &format!("Render frame error: {err:#}"),
+                    );
+                    dropped_surfaces.push(renderer.display_id.clone());
                 }
+            }
+            if !dropped_surfaces.is_empty() {
+                let retry_at = Instant::now() + Duration::from_secs(3);
+                for id in &dropped_surfaces {
+                    failed_surfaces.insert(id.clone(), retry_at);
+                }
+                renderers.retain(|r| !dropped_surfaces.iter().any(|id| id == &r.display_id));
             }
             decoders.retain(|id, _| active_video_ids.contains(id));
 
@@ -539,6 +577,38 @@ fn run() -> Result<()> {
         let _ = fs::remove_file(sock);
     }
     Ok(())
+}
+
+fn attach_initial_surfaces(
+    gpu: &Option<GpuContext>,
+    targets: &[display::SurfaceTarget],
+) -> Vec<SurfaceRenderer> {
+    let mut renderers = Vec::new();
+    let Some(gpu_ctx) = gpu.as_ref() else {
+        return renderers;
+    };
+    for target in targets {
+        match unsafe {
+            SurfaceRenderer::new(
+                gpu_ctx,
+                target.info.id.clone(),
+                target.raw_display,
+                target.raw_window,
+                target.info.width,
+                target.info.height,
+            )
+        } {
+            Ok(r) => renderers.push(r),
+            Err(err) => {
+                append_log(
+                    "daemon.log",
+                    "ERROR",
+                    &format!("Surface init failed for {}: {err:#}", target.info.name),
+                );
+            }
+        }
+    }
+    renderers
 }
 
 fn fit_decode_dimensions(media_w: u32, media_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {

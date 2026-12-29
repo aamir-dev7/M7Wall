@@ -70,6 +70,16 @@ fn main() {
     }
 }
 
+fn is_dx12_fallback_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("egui-wgpu")
+        || lower.contains("staging buffer")
+        || lower.contains("device lost")
+        || lower.contains("invalid surface")
+        || lower.contains("surface::configure")
+        || lower.contains("wgpu error")
+}
+
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let message = format!("panic: {info}");
@@ -78,11 +88,7 @@ fn install_panic_hook() {
         if let Ok(dir) = config_dir() {
             let _ = fs::create_dir_all(&dir);
             let _ = fs::write(dir.join("studio-error.log"), &message);
-            let lower = message.to_ascii_lowercase();
-            if lower.contains("egui-wgpu")
-                || lower.contains("staging buffer")
-                || lower.contains("device lost")
-            {
+            if is_dx12_fallback_error(&message) {
                 let _ = fs::write(dir.join("dx12-fallback.flag"), updater::CURRENT_VERSION);
             }
         }
@@ -291,7 +297,8 @@ fn launch() -> eframe::Result {
 
     let remote_flags = diagnostics::load_cached_remote_flags();
     let dwm_enabled = dwm_composition_enabled();
-    let want_transparent = !force_opaque && !remote_flags.disable_acrylic_default && dwm_enabled;
+    let want_transparent =
+        !force_opaque && !safe_gpu && !remote_flags.disable_acrylic_default && dwm_enabled;
     append_log(
         "studio.log",
         "INFO",
@@ -450,6 +457,24 @@ fn run_studio(
                         4,
                     )
                 };
+            }
+            if let Some(render_state) = &cc.wgpu_render_state {
+                let logged = Arc::new(AtomicBool::new(false));
+                render_state
+                    .device
+                    .on_uncaptured_error(Arc::new(move |err| {
+                        let message = format!("Uncaptured wgpu error: {err}");
+                        if !logged.swap(true, Ordering::Relaxed) {
+                            append_log("studio.log", "ERROR", &message);
+                        }
+                        if is_dx12_fallback_error(&message)
+                            && let Ok(dir) = config_dir()
+                        {
+                            let _ = fs::create_dir_all(&dir);
+                            let _ =
+                                fs::write(dir.join("dx12-fallback.flag"), updater::CURRENT_VERSION);
+                        }
+                    }));
             }
             Ok(Box::new(Studio::new(
                 &cc.egui_ctx,
@@ -1741,5 +1766,24 @@ fn update_worker(
             }
         }
         ctx.request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_dx12_fallback_error;
+
+    #[test]
+    fn detects_wgpu_surface_and_device_fallback_errors() {
+        assert!(is_dx12_fallback_error(
+            "wgpu error: Validation Error Caused by: In Surface::configure Invalid surface"
+        ));
+        assert!(is_dx12_fallback_error(
+            "Failed to create staging buffer for index data (egui-wgpu)"
+        ));
+        assert!(is_dx12_fallback_error("DX12 device lost"));
+        assert!(!is_dx12_fallback_error(
+            "Network timeout while checking updates"
+        ));
     }
 }

@@ -727,8 +727,10 @@ impl Daemon {
                 }
                 Err(error) => {
                     let detail = format!("{error:#}");
-                    if detail.to_ascii_lowercase().contains("lost")
-                        || detail.to_ascii_lowercase().contains("device")
+                    let lower = detail.to_ascii_lowercase();
+                    if lower.contains("lost")
+                        || lower.contains("device")
+                        || lower.contains("surface")
                     {
                         self.shared_gpu = None;
                     }
@@ -963,6 +965,10 @@ impl Daemon {
             Ok(false) => {}
             Err(error) => {
                 let detail = format!("{error:#}");
+                let lower = detail.to_ascii_lowercase();
+                if lower.contains("lost") || lower.contains("device") || lower.contains("surface") {
+                    self.shared_gpu = None;
+                }
                 log_error(&format!("Draw error (retrying in 3s): {detail}"));
                 self.error = Some(detail);
                 self.engine.take();

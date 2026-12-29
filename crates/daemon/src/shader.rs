@@ -4,7 +4,11 @@ use std::{
     fs,
     num::NonZeroIsize,
     path::Path,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -26,8 +30,8 @@ use windows::Win32::{
     UI::{
         Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
         WindowsAndMessaging::{
-            GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+            GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, IsWindow, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
             WS_EX_NOREDIRECTIONBITMAP,
         },
     },
@@ -142,6 +146,17 @@ impl Gpu {
                 ..Default::default()
             }))
         })?;
+        let error_logged = Arc::new(AtomicBool::new(false));
+        let flag = error_logged.clone();
+        device.on_uncaptured_error(Arc::new(move |err| {
+            if !flag.swap(true, Ordering::Relaxed) {
+                m7wall_shared::append_log(
+                    "daemon.log",
+                    "ERROR",
+                    &format!("Uncaptured wgpu error: {err}"),
+                );
+            }
+        }));
         let info = adapter.get_info();
         let vram = crate::video::dedicated_vram_mb();
         m7wall_shared::append_log(
@@ -366,6 +381,7 @@ pub struct DesktopShader {
     window_size: [u32; 2],
     occlusion: Cell<(Instant, bool)>,
     arena: Option<RefCell<(arena::Arena, Instant)>>,
+    lite: bool,
 }
 
 fn client_dimensions(hwnd: HWND, fallback: Bounds) -> (u32, u32) {
@@ -414,6 +430,33 @@ fn surface_render_size(
         ((w as f64 * scale).round() as u32).clamp(1, max_dim),
         ((h as f64 * scale).round() as u32).clamp(1, max_dim),
     )
+}
+
+fn configure_surface_checked(
+    gpu: &Gpu,
+    surface: &Surface<'_>,
+    config: &SurfaceConfiguration,
+    hwnd: HWND,
+) -> Result<()> {
+    // SAFETY: Read-only Win32 validity query on the daemon-owned desktop host window.
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        bail!("Invalid surface: desktop host window was destroyed");
+    }
+    if config.width == 0 || config.height == 0 {
+        bail!("Invalid surface: zero-sized swapchain");
+    }
+    let val_scope = gpu.device.push_error_scope(ErrorFilter::Validation);
+    let oom_scope = gpu.device.push_error_scope(ErrorFilter::OutOfMemory);
+    let int_scope = gpu.device.push_error_scope(ErrorFilter::Internal);
+    surface.configure(&gpu.device, config);
+    // Pop in LIFO order so every scope is paired even if an earlier one reported an error.
+    let int_err = pollster::block_on(int_scope.pop());
+    let oom_err = pollster::block_on(oom_scope.pop());
+    let val_err = pollster::block_on(val_scope.pop());
+    if let Some(err) = val_err.or(oom_err).or(int_err) {
+        bail!("Surface::configure failed: {err}");
+    }
+    Ok(())
 }
 
 impl DesktopShader {
@@ -478,13 +521,13 @@ impl DesktopShader {
         }
         surface_config.desired_maximum_frame_latency = 2;
         surface_config.present_mode = PresentMode::Fifo;
-        surface.configure(&gpu.device, &surface_config);
+        configure_surface_checked(&gpu, &surface, &surface_config, hwnd_raw)?;
         let shader = Shader::new(&gpu, item, surface_config.format)?;
         let arena = shader
             .arena_buffer
             .is_some()
             .then(|| RefCell::new((arena::Arena::new(), Instant::now())));
-        let desktop = Self {
+        let mut desktop = Self {
             hwnd: hwnd_raw,
             surface,
             surface_config,
@@ -496,6 +539,7 @@ impl DesktopShader {
             window_size: [bounds.width.max(1), bounds.height.max(1)],
             occlusion: Cell::new((Instant::now() - OCCLUSION_POLL_INTERVAL, false)),
             arena,
+            lite: effective_lite,
         };
         // Present frame 0 before ShowWindow so newly attached surfaces never flash blank.
         desktop.draw_inner(&Config::default(), [0.0; 4], false)?;
@@ -512,11 +556,20 @@ impl DesktopShader {
         occluded
     }
 
-    pub fn draw(&self, config: &Config, audio: [f32; 4]) -> Result<()> {
+    pub fn draw(&mut self, config: &Config, audio: [f32; 4]) -> Result<()> {
         self.draw_inner(config, audio, true)
     }
 
-    fn draw_inner(&self, config: &Config, audio: [f32; 4], check_occlusion: bool) -> Result<()> {
+    fn draw_inner(
+        &mut self,
+        config: &Config,
+        audio: [f32; 4],
+        check_occlusion: bool,
+    ) -> Result<()> {
+        // SAFETY: Read-only Win32 validity query on the daemon-owned desktop host window.
+        if !unsafe { IsWindow(Some(self.hwnd)) }.as_bool() {
+            bail!("Invalid surface: desktop host window was destroyed");
+        }
         if self.surface_config.width == 0
             || self.surface_config.height == 0
             || (check_occlusion && self.is_occluded())
@@ -528,8 +581,21 @@ impl DesktopShader {
             Success(frame) | Suboptimal(frame) => frame,
             Timeout | Occluded => return Ok(()),
             Outdated => {
-                self.surface
-                    .configure(&self.gpu.device, &self.surface_config);
+                let mut next = self.surface_config.clone();
+                let fallback = Bounds {
+                    x: self.origin[0],
+                    y: self.origin[1],
+                    width: self.window_size[0],
+                    height: self.window_size[1],
+                };
+                let (cw, ch) = client_dimensions(self.hwnd, fallback);
+                let max_dim = self.gpu.device.limits().max_texture_dimension_2d;
+                let info = self.gpu.adapter.get_info();
+                let (rw, rh) = surface_render_size(cw, ch, info.backend, self.lite, max_dim);
+                next.width = rw;
+                next.height = rh;
+                configure_surface_checked(&self.gpu, &self.surface, &next, self.hwnd)?;
+                self.surface_config = next;
                 return Ok(());
             }
             Lost => bail!("The desktop graphics surface was lost"),
