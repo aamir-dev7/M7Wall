@@ -96,7 +96,25 @@ fn run() -> Result<()> {
     lower_process_priority();
 
     let server = DisplayServer::detect();
-    let config = Config::load().unwrap_or_default();
+    let mut config = Config::load().unwrap_or_default();
+    let removed = config.prune_missing_files();
+    if !removed.is_empty() {
+        for item in &removed {
+            if let Some(thumb) = item.thumbnail.as_deref() {
+                let _ = fs::remove_file(thumb);
+            }
+            remove_proxy_cache(&item.id);
+            append_log(
+                "daemon.log",
+                "INFO",
+                &format!(
+                    "Removed missing wallpaper '{}' ({}) from library",
+                    item.title, item.id
+                ),
+            );
+        }
+        let _ = config.save();
+    }
     let listener = listen_ipc()?;
     listener.set_nonblocking(true)?;
 
@@ -804,23 +822,55 @@ fn apply_command(state: &mut DaemonState, cmd: Command, audio: &AudioLevels) -> 
     let mut dirty = true;
     match cmd {
         Command::Status => {
-            dirty = false;
+            let removed = state.config.prune_missing_files();
+            if !removed.is_empty() {
+                for item in &removed {
+                    if let Some(thumb) = item.thumbnail.as_deref() {
+                        let _ = fs::remove_file(thumb);
+                    }
+                    remove_proxy_cache(&item.id);
+                }
+                dirty = true;
+            } else {
+                dirty = false;
+            }
         }
         Command::Import(_) => {
             dirty = false;
         }
         Command::Apply { id, display } => {
-            if state.config.wallpaper(&id).is_none() {
-                anyhow::bail!("Wallpaper not found");
-            }
-            if display == ALL_DISPLAYS {
-                state.config.current = id;
-                state.config.assignments.clear();
+            let missing_title = state
+                .config
+                .wallpaper(&id)
+                .filter(|wp| {
+                    wp.kind != Kind::Builtin
+                        && !wp.path.as_deref().is_some_and(|path| path.is_file())
+                })
+                .map(|wp| wp.title.clone());
+            if let Some(title) = missing_title {
+                let removed = state.config.prune_missing_files();
+                for item in &removed {
+                    if let Some(thumb) = item.thumbnail.as_deref() {
+                        let _ = fs::remove_file(thumb);
+                    }
+                    remove_proxy_cache(&item.id);
+                }
+                state.message = Some(format!(
+                    "Removed \"{title}\" from Library because the file was moved or deleted."
+                ));
             } else {
-                state.config.assignments.insert(display, id);
+                if state.config.wallpaper(&id).is_none() {
+                    anyhow::bail!("Wallpaper not found");
+                }
+                if display == ALL_DISPLAYS {
+                    state.config.current = id;
+                    state.config.assignments.clear();
+                } else {
+                    state.config.assignments.insert(display, id);
+                }
+                state.config.paused = false;
+                state.message = Some("Wallpaper applied".to_owned());
             }
-            state.config.paused = false;
-            state.message = Some("Wallpaper applied".to_owned());
         }
         Command::ClearAssignment(display) => {
             state.config.assignments.remove(&display);

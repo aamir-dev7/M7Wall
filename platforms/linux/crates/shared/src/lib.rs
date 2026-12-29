@@ -409,6 +409,32 @@ impl Config {
         changed
     }
 
+    /// Drops non-builtin library items whose source file no longer exists on disk,
+    /// cleaning up `assignments` and `current`, and returns the removed entries.
+    pub fn prune_missing_files(&mut self) -> Vec<Wallpaper> {
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(self.library.len());
+        for item in self.library.drain(..) {
+            let exists = item.kind == Kind::Builtin
+                || item.path.as_deref().is_some_and(|path| path.is_file());
+            if exists {
+                kept.push(item);
+            } else {
+                removed.push(item);
+            }
+        }
+        self.library = kept;
+        if removed.is_empty() {
+            return removed;
+        }
+        self.assignments
+            .retain(|_, id| self.library.iter().any(|item| item.id == *id));
+        if !self.current.is_empty() && !self.library.iter().any(|item| item.id == self.current) {
+            self.current = "ronin_storm".to_owned();
+        }
+        removed
+    }
+
     pub fn load() -> Result<Self> {
         let path = config_path()?;
         let mut config = match File::open(&path) {
@@ -877,6 +903,69 @@ mod tests {
         assert_eq!(cfg.shader_speed, 3.0);
         assert_eq!(cfg.current, "ronin_storm");
         assert_eq!(cfg.library.len(), 3);
+    }
+
+    #[test]
+    fn prune_missing_files_removes_deleted_entries_and_keeps_builtins() {
+        let dir = std::env::temp_dir().join(format!("m7wall-prune-linux-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let existing = dir.join("keep.mp4");
+        fs::write(&existing, b"ok").expect("write keep");
+        let missing = dir.join("gone.mp4");
+
+        let mut cfg = Config {
+            current: "gone-1".to_owned(),
+            library: vec![
+                Wallpaper {
+                    id: "ronin_storm".to_owned(),
+                    title: "Ronin Storm".to_owned(),
+                    kind: Kind::Builtin,
+                    path: None,
+                    shader_id: Some("ronin_storm".to_owned()),
+                    favorite: false,
+                    width: 1920,
+                    height: 1080,
+                    fps: None,
+                    thumbnail: None,
+                },
+                Wallpaper {
+                    id: "gone-1".to_owned(),
+                    title: "Deleted".to_owned(),
+                    kind: Kind::Mp4,
+                    path: Some(missing),
+                    shader_id: None,
+                    favorite: false,
+                    width: 1920,
+                    height: 1080,
+                    fps: None,
+                    thumbnail: None,
+                },
+                Wallpaper {
+                    id: "keep-1".to_owned(),
+                    title: "Keep".to_owned(),
+                    kind: Kind::Mp4,
+                    path: Some(existing),
+                    shader_id: None,
+                    favorite: false,
+                    width: 1920,
+                    height: 1080,
+                    fps: None,
+                    thumbnail: None,
+                },
+            ],
+            ..Default::default()
+        };
+        cfg.assignments
+            .insert("x11-1".to_owned(), "gone-1".to_owned());
+
+        let removed = cfg.prune_missing_files();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].id, "gone-1");
+        assert_eq!(cfg.library.len(), 2);
+        assert_eq!(cfg.current, "ronin_storm");
+        assert!(cfg.assignments.is_empty());
     }
 
     #[test]

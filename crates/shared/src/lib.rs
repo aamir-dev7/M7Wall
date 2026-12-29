@@ -389,6 +389,36 @@ impl Config {
         changed
     }
 
+    /// Drops non-builtin library items whose source file no longer exists on disk,
+    /// cleaning up `assignments` and `current`, and returns the removed items.
+    pub fn prune_missing_files(&mut self) -> Vec<Wallpaper> {
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(self.library.len());
+        for item in self.library.drain(..) {
+            let exists = item.kind == Kind::Builtin
+                || item.path.as_deref().is_some_and(|path| path.is_file());
+            if exists {
+                kept.push(item);
+            } else {
+                removed.push(item);
+            }
+        }
+        self.library = kept;
+        if removed.is_empty() {
+            return removed;
+        }
+        self.assignments
+            .retain(|_, id| self.library.iter().any(|item| item.id == *id));
+        if !self.current.is_empty() && !self.library.iter().any(|item| item.id == self.current) {
+            self.current = self
+                .library
+                .first()
+                .map(|item| item.id.clone())
+                .unwrap_or_default();
+        }
+        removed
+    }
+
     fn remove_starter_wallpapers(&mut self) -> bool {
         let old_len = self.library.len();
         let old_current = self.current.clone();
@@ -1439,6 +1469,59 @@ mod tests {
         assert_eq!(config.library[0].title, "Valid");
         assert_eq!(config.library[0].fps, None);
         assert_eq!(config.library[0].thumbnail, None);
+    }
+
+    #[test]
+    fn prune_missing_files_removes_deleted_entries_and_updates_selection() {
+        let dir = std::env::temp_dir().join(format!("m7wall-prune-win-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let existing = dir.join("keep.wgsl");
+        fs::write(&existing, "// keep").expect("write keep");
+        let missing = dir.join("gone.mp4");
+
+        let mut config = Config {
+            current: "gone-1".into(),
+            library: vec![
+                Wallpaper {
+                    id: "gone-1".into(),
+                    title: "Deleted".into(),
+                    kind: Kind::Mp4,
+                    path: Some(missing),
+                    favorite: false,
+                    width: 1920,
+                    height: 1080,
+                    fps: None,
+                    thumbnail: None,
+                },
+                Wallpaper {
+                    id: "keep-1".into(),
+                    title: "Keep".into(),
+                    kind: Kind::Wgsl,
+                    path: Some(existing),
+                    favorite: true,
+                    width: 1920,
+                    height: 1080,
+                    fps: None,
+                    thumbnail: None,
+                },
+            ],
+            ..Default::default()
+        };
+        config.assignments.insert("mon-1".into(), "gone-1".into());
+        config.assignments.insert("mon-2".into(), "keep-1".into());
+
+        let removed = config.prune_missing_files();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].id, "gone-1");
+        assert_eq!(config.library.len(), 1);
+        assert_eq!(config.current, "keep-1");
+        assert!(!config.assignments.contains_key("mon-1"));
+        assert_eq!(
+            config.assignments.get("mon-2").map(String::as_str),
+            Some("keep-1")
+        );
     }
 
     #[test]

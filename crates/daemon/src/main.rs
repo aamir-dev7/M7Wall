@@ -304,6 +304,7 @@ fn run() -> Result<()> {
         })
         .collect();
     let mut daemon = Daemon::new(config, hwnd, proxy_tx, proxy_paused, endpoint.clone());
+    daemon.prune_missing_library(true);
     daemon.update_hotkey();
     daemon.refresh();
     thread::spawn(move || startup_endpoint.post(Request::Startup(startup_enabled())));
@@ -641,6 +642,7 @@ struct Daemon {
     endpoint: Endpoint,
     catalog_downloads: Arc<Mutex<Vec<CatalogDownloadEntry>>>,
     shared_gpu: Option<Arc<shader::Gpu>>,
+    last_prune_check: Option<Instant>,
 }
 
 impl Daemon {
@@ -678,6 +680,56 @@ impl Daemon {
             endpoint,
             catalog_downloads: Arc::new(Mutex::new(Vec::new())),
             shared_gpu: None,
+            last_prune_check: None,
+        }
+    }
+
+    fn prune_missing_library(&mut self, force: bool) {
+        if !force
+            && self
+                .last_prune_check
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+        {
+            return;
+        }
+        self.last_prune_check = Some(Instant::now());
+        let mut next = self.config.clone();
+        let removed = next.prune_missing_files();
+        if removed.is_empty() {
+            return;
+        }
+        let active_changed = removed.iter().any(|item| {
+            self.config.current == item.id
+                || self
+                    .config
+                    .assignments
+                    .values()
+                    .any(|selected| selected == &item.id)
+        });
+        if next.save().is_err() {
+            return;
+        }
+        for item in &removed {
+            if let Some(thumb) = item.thumbnail.as_deref()
+                && let Some(valid) = validate_thumbnail_path(thumb)
+            {
+                let _ = fs::remove_file(valid);
+            }
+            append_log(
+                "daemon.log",
+                "INFO",
+                &format!(
+                    "Removed missing wallpaper '{}' ({}) from library",
+                    item.title, item.id
+                ),
+            );
+        }
+        self.config = next;
+        if active_changed {
+            self.engine.take();
+            self.error = None;
+            self.retry = None;
+            self.refresh();
         }
     }
 
@@ -1082,7 +1134,11 @@ impl Daemon {
         let mut hotkey_added = false;
         let mut deleted_thumbnail = None;
         let notice = match command {
-            Command::Status | Command::Exit => return Ok(None),
+            Command::Status => {
+                self.prune_missing_library(false);
+                return Ok(None);
+            }
+            Command::Exit => return Ok(None),
             Command::Import(_) => bail!("Import must be prepared by the media worker"),
             Command::DownloadCatalog(item) => {
                 return self.start_catalog_download(item);
@@ -1099,6 +1155,33 @@ impl Daemon {
             Command::Apply { id, display } => {
                 if !validate_safe_id(&id) {
                     bail!("Invalid wallpaper identifier");
+                }
+                let missing_title = config
+                    .wallpaper(&id)
+                    .filter(|item| {
+                        item.kind != Kind::Builtin
+                            && !item.path.as_deref().is_some_and(|path| path.is_file())
+                    })
+                    .map(|item| item.title.clone());
+                if let Some(title) = missing_title {
+                    let removed = config.prune_missing_files();
+                    config.save()?;
+                    for item in &removed {
+                        if let Some(thumb) = item.thumbnail.as_deref()
+                            && let Some(valid) = validate_thumbnail_path(thumb)
+                        {
+                            let _ = fs::remove_file(valid);
+                        }
+                    }
+                    self.config = config;
+                    self.last_prune_check = Some(Instant::now());
+                    self.engine.take();
+                    self.error = None;
+                    self.retry = None;
+                    self.refresh();
+                    return Ok(Some(format!(
+                        "Removed \"{title}\" from Library because the file was moved or deleted."
+                    )));
                 }
                 config
                     .wallpaper(&id)

@@ -34,7 +34,12 @@ class WallpaperStore(private val context: Context) {
 
     fun load(): AppConfig {
         val raw = prefs.getString(KEY_CONFIG, null) ?: return AppConfig()
-        return pruneMissingFiles(parseConfigJson(raw))
+        val parsed = parseConfigJson(raw)
+        val pruned = pruneMissingFiles(parsed)
+        if (pruned !== parsed) {
+            save(pruned)
+        }
+        return pruned
     }
 
     fun save(config: AppConfig) {
@@ -48,13 +53,34 @@ class WallpaperStore(private val context: Context) {
         listeners.clear()
     }
 
-    // Drops entries whose backed file is gone and that have no fallback URI.
-    // Never silently switches the user's active wallpaper unless that entry is truly missing.
+    // Drops entries whose backed file is gone (including deleted localPath or
+    // FileNotFound content:// URIs). Never switches the user's active wallpaper
+    // unless that entry is truly missing.
     private fun pruneMissingFiles(config: AppConfig): AppConfig {
         val kept = config.library.filter { item ->
-            item.kind == WallpaperKind.BUILTIN ||
-                !item.uri.isNullOrBlank() ||
-                item.localPath?.let { File(it).isFile } == true
+            if (item.kind == WallpaperKind.BUILTIN) {
+                true
+            } else {
+                val hasLocal = item.localPath?.let { File(it).isFile } == true
+                if (hasLocal) {
+                    true
+                } else {
+                    val uriStr = item.uri
+                    if (uriStr.isNullOrBlank()) {
+                        false
+                    } else {
+                        try {
+                            context.contentResolver.openFileDescriptor(Uri.parse(uriStr), "r")?.close()
+                            true
+                        } catch (_: java.io.FileNotFoundException) {
+                            false
+                        } catch (_: Exception) {
+                            // Keep on transient/permission errors so valid items are never lost.
+                            true
+                        }
+                    }
+                }
+            }
         }
         if (kept.size == config.library.size) return config
         val current = if (kept.any { it.id == config.currentId }) {
