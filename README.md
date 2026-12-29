@@ -32,7 +32,7 @@ Play videos or interactive GPU shaders right behind your icons with minimal CPU,
 <p>
   <a href="https://github.com/aamir-dev7/M7Wall/releases/latest"><strong>⬇️ Download Latest (All Platforms)</strong></a>
   &nbsp;·&nbsp;
-  <a href="https://discord.gg/wKncq53GpF"><img src="assets/icons/discord-blurple.svg" width="16" alt=""> <strong>Discord</strong></a>
+  <a href="https://discord.com/invite/TNChyf7ZH3"><img src="assets/icons/discord-blurple.svg" width="16" alt=""> <strong>Discord</strong></a>
   &nbsp;·&nbsp;
   <a href="https://www.youtube.com/@Minatodev7"><strong>📺 YouTube</strong></a>
   &nbsp;·&nbsp;
@@ -231,5 +231,5 @@ Licensed under **MIT** — see [LICENSE](LICENSE). Bundled components retain the
 <div align="center">
   <br>
   <strong>Built by <a href="https://github.com/aamir-dev7">Minato Dev7</a></strong><br>
-  <a href="https://github.com/aamir-dev7">GitHub</a> · <a href="https://www.youtube.com/@Minatodev7">YouTube</a> · <a href="https://discord.gg/wKncq53GpF">Discord</a>
+  <a href="https://github.com/aamir-dev7">GitHub</a> · <a href="https://www.youtube.com/@Minatodev7">YouTube</a> · <a href="https://discord.com/invite/TNChyf7ZH3">Discord</a>
 </div>
