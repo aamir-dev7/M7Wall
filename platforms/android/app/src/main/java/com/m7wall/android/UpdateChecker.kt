@@ -18,12 +18,12 @@ import javax.net.ssl.HttpsURLConnection
 object UpdateChecker {
 
     private const val RELEASES_URL =
-        "https://api.github.com/repos/aamir-dev7/M7Wall/releases?per_page=20"
+        "https://api.github.com/repos/aamir-dev7/M7Wall/releases?per_page=50"
     private const val RELEASE_TAG_PREFIX = "android-v"
     private const val CHECKSUM_NAME = "SHA256SUMS.txt"
     private const val PREFS = "m7wall_updates"
     private const val RETRY_COOLDOWN_MS = 15L * 60L * 1000L
-    private const val MAX_API_BYTES = 1024 * 1024
+    private const val MAX_API_BYTES = 4 * 1024 * 1024
     private const val MAX_SUMS_BYTES = 64 * 1024
     private const val MIN_ASSET_BYTES = 256 * 1024L
     private const val MAX_ASSET_BYTES = 150 * 1024 * 1024L

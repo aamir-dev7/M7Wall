@@ -195,11 +195,11 @@ fn task_exists() -> bool {
     task_command(["/Query", "/TN", TASK_NAME]).is_ok_and(|output| output.status.success())
 }
 
-fn has_run_startup_value(name: windows::core::PCWSTR) -> bool {
+fn read_run_startup_value(name: windows::core::PCWSTR) -> Option<String> {
     let mut size = 0u32;
-    // SAFETY: Queries only the byte size of an existing `REG_SZ` value under HKCU Run.
-    let status = unsafe {
-        RegGetValueW(
+    // SAFETY: Queries byte size then reads a `REG_SZ` string under HKCU Run.
+    unsafe {
+        let status = RegGetValueW(
             HKEY_CURRENT_USER,
             RUN_KEY,
             name,
@@ -207,9 +207,63 @@ fn has_run_startup_value(name: windows::core::PCWSTR) -> bool {
             None,
             None,
             Some(&mut size),
-        )
-    };
-    status == WIN32_ERROR(0) && size > 2
+        );
+        if status != WIN32_ERROR(0) || size <= 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_KEY,
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut size),
+        );
+        if status != WIN32_ERROR(0) {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
+    }
+}
+
+fn has_run_startup_value(name: windows::core::PCWSTR) -> bool {
+    read_run_startup_value(name).is_some()
+}
+
+/// Returns true if the existing logon task or HKCU Run entry already points at `exe`,
+/// avoiding unnecessary `schtasks /Create` and registry writes on every daemon boot.
+pub fn startup_points_to(exe: &Path) -> bool {
+    let target = exe.to_string_lossy().to_ascii_lowercase();
+    if let Some(val) = read_run_startup_value(APP_NAME) {
+        let cleaned = val.trim().trim_matches('"').to_ascii_lowercase();
+        if cleaned == target {
+            return true;
+        }
+    }
+    if let Ok(output) = task_command(["/Query", "/TN", TASK_NAME, "/XML"])
+        && output.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+        if stdout.contains(&target) {
+            return true;
+        }
+        // schtasks /XML may emit UTF-16LE bytes on some locales.
+        let utf16_units: Vec<u16> = output
+            .stdout
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        if String::from_utf16_lossy(&utf16_units)
+            .to_ascii_lowercase()
+            .contains(&target)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn set_run_startup_value(exe: &Path) -> anyhow::Result<()> {
@@ -310,7 +364,7 @@ pub fn set_startup(exe: Option<&Path>) -> anyhow::Result<()> {
             Err(task_err) => {
                 set_run_startup_value(&validated_exe).with_context(|| {
                     format!(
-                        "Could not register logon task ({task_err:#}) or HKCU Run startup value"
+                        "Windows security policy blocked startup registration (logon task: {task_err:#}). Check Defender Controlled Folder Access or antivirus settings"
                     )
                 })?;
                 delete_startup_value(LEGACY_APP_NAME)?;

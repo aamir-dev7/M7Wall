@@ -31,7 +31,8 @@ use m7wall_shared::{
     catalog_item_in_library, config_dir, config_path, current_user_sid_ok, displays, dpi_awareness,
     is_elevated, listen_with_fallback, read_message, resolved_pipe_name, send, set_startup,
     shaders::{MAX_SHADER_BYTES, read_hlsl},
-    startup_enabled, validate_local_file, validate_safe_id, validate_thumbnail_path, write_message,
+    startup_enabled, startup_points_to, validate_local_file, validate_safe_id,
+    validate_thumbnail_path, write_message,
 };
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
@@ -199,12 +200,19 @@ fn run() -> Result<()> {
     let _ = unsafe { SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) };
     let config_missing = config_path().map(|path| !path.exists()).unwrap_or(false);
     let config = Config::load()?;
-    // Re-write the logon task when it already exists so upgraded installs
-    // pick up new task settings without reinstalling.
+    // Only rewrite startup registration when the stored path no longer matches this exe;
+    // if Windows security policy/AV denies access during background refresh, warn instead of
+    // emitting a hard daemon error on every boot.
     if startup_enabled()
-        && let Err(error) = set_startup(Some(std::env::current_exe()?.as_path()))
+        && let Ok(exe) = std::env::current_exe()
+        && !startup_points_to(&exe)
+        && let Err(error) = set_startup(Some(exe.as_path()))
     {
-        log_error(&format!("Could not refresh the logon task: {error:#}"));
+        append_log(
+            "daemon.log",
+            "WARN",
+            &format!("Could not refresh startup entry (leaving existing setting): {error:#}"),
+        );
     }
     let events = shell::Events::new()?;
     let hwnd = events.window.0;

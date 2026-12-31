@@ -818,9 +818,10 @@ impl DesktopVideo {
             } else {
                 DXGI_PRESENT_DO_NOT_WAIT
             };
-            // Use SyncInterval=0 on flip-discard desktop swapchains so DWM displays each
-            // decoded Media Foundation frame immediately without VSync-beat hitching.
-            let presented = self.swapchain.Present(0, flags);
+            // VSync-lock desktop flip-discard swapchain (SyncInterval=1) so DWM/MPO/VRR
+            // displays never flicker from un-synced Present(0) flips. Smoothness is preserved
+            // by off-thread PDH telemetry, occlusion hysteresis, and governor pacing.
+            let presented = self.swapchain.Present(1, flags);
             if presented == DXGI_ERROR_WAS_STILL_DRAWING {
                 return Ok(());
             }

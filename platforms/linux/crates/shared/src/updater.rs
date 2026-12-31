@@ -14,10 +14,11 @@ use sha2::{Digest, Sha256};
 use crate::{APP_VERSION, config_dir};
 
 pub const CURRENT_VERSION: &str = APP_VERSION;
-const RELEASES_URL: &str = "https://api.github.com/repos/aamir-dev7/M7Wall/releases?per_page=20";
+const RELEASES_URL: &str = "https://api.github.com/repos/aamir-dev7/M7Wall/releases?per_page=50";
+const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/aamir-dev7/M7Wall/releases/latest";
 const RELEASE_TAG_PREFIX: &str = "linux-v";
 const CHECKSUM_NAME: &str = "SHA256SUMS.txt";
-const MAX_API_BYTES: u64 = 1024 * 1024;
+const MAX_API_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SUMS_BYTES: u64 = 64 * 1024;
 const MIN_ASSET_BYTES: u64 = 256 * 1024;
 const MAX_ASSET_BYTES: u64 = 150 * 1024 * 1024;
@@ -254,6 +255,27 @@ fn parse_checksum(sums_text: &str, file_name: &str) -> Option<String> {
     None
 }
 
+fn version_from_linux_asset_name(name: &str) -> Option<Version> {
+    if let Some(rest) = name.strip_prefix("M7Wallpaper-")
+        && let Some(ver) = rest.strip_suffix("-x86_64.AppImage")
+    {
+        return Version::parse(ver);
+    }
+    if let Some(rest) = name.strip_prefix("m7wall_")
+        && let Some(ver) = rest.strip_suffix("_amd64.deb")
+    {
+        return Version::parse(ver);
+    }
+    None
+}
+
+fn find_linux_asset_version(rel: &ReleasePayload) -> Option<Version> {
+    rel.assets
+        .iter()
+        .filter_map(|a| version_from_linux_asset_name(&a.name))
+        .max()
+}
+
 pub fn check_latest() -> Result<Option<UpdateInfo>> {
     let current = Version::parse(CURRENT_VERSION).context("Invalid local version")?;
     let resp = get_following_trusted_redirects(RELEASES_URL)?;
@@ -278,6 +300,19 @@ pub fn check_latest() -> Result<Option<UpdateInfo>> {
         if best.as_ref().is_none_or(|(b, _)| ver > *b) {
             best = Some((ver, rel));
         }
+    }
+    // Fallback to the unified Latest release (mirrors Linux packages on every release)
+    // in case older linux-v* tags ever fall outside the releases API page.
+    if best.is_none()
+        && let Ok(latest_resp) = get_following_trusted_redirects(LATEST_RELEASE_URL)
+        && latest_resp.status() == 200
+        && let Ok(latest_body) = read_bounded(latest_resp, MAX_API_BYTES)
+        && let Ok(rel) = serde_json::from_slice::<ReleasePayload>(&latest_body)
+        && !rel.draft
+        && let Some(ver) = find_linux_asset_version(&rel)
+        && ver > current
+    {
+        best = Some((ver, rel));
     }
     let Some((ver, rel)) = best else {
         return Ok(None);
@@ -464,5 +499,26 @@ mod tests {
         assert!(is_trusted_github_url(
             "https://github.com/aamir-dev7/M7Wall/releases/tag/linux-v0.1.0"
         ));
+    }
+
+    #[test]
+    fn parses_linux_asset_versions_from_unified_latest() {
+        assert_eq!(
+            version_from_linux_asset_name("M7Wallpaper-0.1.12-x86_64.AppImage"),
+            Some(Version {
+                major: 0,
+                minor: 1,
+                patch: 12
+            })
+        );
+        assert_eq!(
+            version_from_linux_asset_name("m7wall_0.1.13_amd64.deb"),
+            Some(Version {
+                major: 0,
+                minor: 1,
+                patch: 13
+            })
+        );
+        assert!(version_from_linux_asset_name("M7Wallpaper-Setup.exe").is_none());
     }
 }

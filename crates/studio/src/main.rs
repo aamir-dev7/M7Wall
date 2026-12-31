@@ -248,6 +248,7 @@ fn select_best_adapter(
 
 fn launch() -> eframe::Result {
     let force_opaque = std::env::args().any(|arg| arg == "--opaque");
+    let cli_acrylic = std::env::args().any(|arg| arg == "--acrylic");
     let cli_safe_gpu = std::env::args().any(|arg| arg == "--safe-gpu");
     let auto_safe_gpu = !cli_safe_gpu && should_force_safe_gpu();
     let safe_gpu = cli_safe_gpu || auto_safe_gpu;
@@ -297,8 +298,13 @@ fn launch() -> eframe::Result {
 
     let remote_flags = diagnostics::load_cached_remote_flags();
     let dwm_enabled = dwm_composition_enabled();
-    let want_transparent =
-        !force_opaque && !safe_gpu && !remote_flags.disable_acrylic_default && dwm_enabled;
+    // Default to solid opaque dark window so transparent DX12 + Acrylic never causes
+    // DWM/MPO/VRR whole-screen flickering on Intel/AMD/NVIDIA systems. Pass --acrylic to opt in.
+    let want_transparent = cli_acrylic
+        && !force_opaque
+        && !safe_gpu
+        && !remote_flags.disable_acrylic_default
+        && dwm_enabled;
     append_log(
         "studio.log",
         "INFO",
@@ -398,6 +404,7 @@ fn build_native_options(transparent: bool, backends: wgpu::Backends) -> eframe::
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
+    options.wgpu_options.surface.present_mode = wgpu::PresentMode::Fifo;
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) =
         options.wgpu_options.wgpu_setup
     {

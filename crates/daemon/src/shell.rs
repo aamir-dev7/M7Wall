@@ -292,59 +292,69 @@ pub fn desktop_slot() -> Result<DesktopSlot> {
     }
 }
 
-fn request_desktop_msg(wparam: usize, lparam: isize) {
-    struct ClientAreaAnimationGuard(bool);
+struct ClientAreaAnimationGuard(bool);
 
-    impl Drop for ClientAreaAnimationGuard {
-        fn drop(&mut self) {
-            if self.0 {
-                // SAFETY: Restores the user's client-area animation setting to FALSE.
-                let _ = unsafe {
-                    SystemParametersInfoW(
-                        SPI_SETCLIENTAREAANIMATION,
-                        0,
-                        None,
-                        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-                    )
-                };
-            }
+impl Drop for ClientAreaAnimationGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Restores the user's client-area animation setting to FALSE.
+            let _ = unsafe {
+                SystemParametersInfoW(
+                    SPI_SETCLIENTAREAANIMATION,
+                    0,
+                    None,
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                )
+            };
         }
     }
+}
 
-    // SAFETY: Temporarily enables client-area animations if disabled so Explorer
-    // honors 0x052C, then restores the flag immediately after SendMessageTimeoutW.
+fn enable_client_area_animation_temporarily() -> ClientAreaAnimationGuard {
+    // SAFETY: Temporarily enables client-area animations if disabled so Explorer honors 0x052C.
     unsafe {
-        if let Ok(progman) = FindWindowW(w!("Progman"), None) {
-            let mut prev_anim = BOOL(1);
-            let got_anim = SystemParametersInfoW(
-                SPI_GETCLIENTAREAANIMATION,
+        let mut prev_anim = BOOL(1);
+        let got_anim = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut prev_anim as *mut BOOL).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok();
+        let enabled = got_anim
+            && prev_anim == BOOL(0)
+            && SystemParametersInfoW(
+                SPI_SETCLIENTAREAANIMATION,
                 0,
-                Some((&mut prev_anim as *mut BOOL).cast()),
+                Some(1usize as *mut _),
                 SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
             )
             .is_ok();
-            let enabled_temporarily = got_anim
-                && prev_anim == BOOL(0)
-                && SystemParametersInfoW(
-                    SPI_SETCLIENTAREAANIMATION,
-                    0,
-                    Some(1usize as *mut _),
-                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-                )
-                .is_ok();
-            let _anim_guard = ClientAreaAnimationGuard(enabled_temporarily);
+        ClientAreaAnimationGuard(enabled)
+    }
+}
 
-            let mut result = 0usize;
-            let _ = SendMessageTimeoutW(
-                progman,
-                0x052C,
-                WPARAM(wparam),
-                LPARAM(lparam),
-                SMTO_NORMAL | SMTO_ABORTIFHUNG,
-                1000,
-                Some(&mut result),
-            );
-        }
+fn send_desktop_msg(progman: HWND, wparam: usize, lparam: isize) {
+    // SAFETY: Sends 0x052C with timeout so a hung Explorer never blocks the daemon.
+    unsafe {
+        let mut result = 0usize;
+        let _ = SendMessageTimeoutW(
+            progman,
+            0x052C,
+            WPARAM(wparam),
+            LPARAM(lparam),
+            SMTO_NORMAL | SMTO_ABORTIFHUNG,
+            1000,
+            Some(&mut result),
+        );
+    }
+}
+
+fn request_desktop_msg(wparam: usize, lparam: isize) {
+    // SAFETY: Read-only Progman lookup.
+    if let Ok(progman) = unsafe { FindWindowW(w!("Progman"), None) } {
+        let _anim_guard = enable_client_area_animation_temporarily();
+        send_desktop_msg(progman, wparam, lparam);
     }
 }
 
@@ -363,9 +373,11 @@ pub fn ensure_desktop_slot() -> Result<DesktopSlot> {
     }
     // SAFETY: Read-only Progman lookup.
     if let Ok(progman) = unsafe { FindWindowW(w!("Progman"), None) } {
+        // Toggle client-area animation at most ONCE across all 0x052C attempts to avoid screen flashes.
+        let _anim_guard = enable_client_area_animation_temporarily();
         // Try Win 11 24H2+ (0xD, 1), classic Win 10/11 (0xD, 0), and legacy (0, 0).
         for (wparam, lparam) in [(0xD, 1), (0xD, 0), (0, 0)] {
-            request_desktop_msg(wparam, lparam);
+            send_desktop_msg(progman, wparam, lparam);
             for _ in 0..8 {
                 if let Ok(slot) = desktop_slot() {
                     return Ok(slot);
